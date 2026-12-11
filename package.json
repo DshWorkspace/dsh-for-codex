@@ -1,7 +1,7 @@
 {
   "name": "dsh-for-codex",
   "version": "0.1.6",
-  "icon": "./assets/plugin-icon.svg",
+  "icon": "./assets/codex-icon.svg",
   "description": "在 DeepSeek Harness 中展示和操作本机 Codex 会话",
   "repository": {
     "type": "git",
@@ -9,7 +9,7 @@
   },
   "type": "module",
   "files": [
-    "assets/plugin-icon.svg",
+    "assets/codex-icon.svg",
     "locale/",
     "dist/client.js",
     "dist/dsh-schedule-for-codex.mjs",

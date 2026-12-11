@@ -1,4 +1,4 @@
-<h1><img src="assets/logo.svg" alt="Codex on DSH" width="282"></h1>
+<h1><img src="assets/codex-logo.svg" alt="Codex on DSH" width="282"></h1>
 
 > **纯粹的 Codex 展示层。会话数据只来自本机 Codex。**
 
