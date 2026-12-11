@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 26 26" role="img" aria-labelledby="logo-title">
+  <title id="logo-title">Antigravity</title>
+  <style>
+    :root { color: #15171c; }
+    @media (prefers-color-scheme: dark) {
+      :root { color: #f0f0f3; }
+    }
+  </style>
+  <!-- 拱形轮廓来自 Google Antigravity 官方单色图标，等比置入 DSH 的 26 px 画布。 -->
+  <path transform="translate(-.93 -.94) scale(.155)" fill="currentColor"
+    d="M144.248 149.062C151.748 154.688 162.998 150.938 152.685 140.625C121.748 110.625 128.31 28.125 89.8727 28.125C51.4352 28.125 57.9977 110.625 27.0602 140.625C15.8102 151.875 27.9977 154.688 35.4977 149.062C64.5602 129.375 62.6852 94.6875 89.8727 94.6875C117.06 94.6875 115.185 129.375 144.248 149.062Z" />
+</svg>
