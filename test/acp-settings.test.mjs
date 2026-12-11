@@ -3,6 +3,10 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import test from 'node:test'
 import { openAcpSettings } from '../src/host/acp-settings.mjs'
+import { acpAgentMetadata } from '../src/host/acp-configuration.mjs'
+import { acpCapabilities } from '../src/host/acp/extensions.mjs'
+import { sessionMcpServers } from '../src/host/acp/mcp-servers.mjs'
+import { parseAcpMcpServers } from '../src/client/native-acp/settings-state.js'
 
 const settingsUrl = 'http://localhost/api/acp/settings'
 const grok = {
@@ -164,4 +168,62 @@ test('已保存的文件损坏时不重新启用旧配置，也不显示文件�
   await mkdir(path)
   await writeFile(join(path, 'acp-settings.json'), 'legacy-secret')
   await assert.rejects(open(), { message: 'ACP Agent 设置文件格式无效。' })
+})
+
+test('ACP 设置仅返回 MCP 名称，配置随来源持久化，覆盖和清空不会泄露凭据', async t => {
+  const { settings, open, warnings } = await fixture(t)
+  assert.equal(parseAcpMcpServers('   '), null)
+  assert.equal(parseAcpMcpServers('not json'), undefined)
+  const mcpServers = parseAcpMcpServers(JSON.stringify([
+    { name: 'local', command: '/opt/private-tool', args: ['private-arg'], env: [{ name: 'SECRET', value: 'private-token' }] },
+    { name: 'remote', type: 'http', url: 'https://example.org/private', headers: [{ name: 'Authorization', value: 'private-key' }] },
+  ]))
+  const add = await post(settings.route, { action: 'add', name: 'Office', command: 'agent', revision: 0, mcpServers })
+  assert.equal(add.status, 200)
+  const view = await add.json()
+  const [agent] = view.agents
+  assert.deepEqual(agent.mcpServerNames, ['local', 'remote'])
+  assert.doesNotMatch(JSON.stringify(view), /private/)
+  const patch = { action: 'update', id: agent.id, revision: 1 }
+  const conflict = await post(settings.route, { ...patch, revision: 0 })
+  assert.equal(conflict.status, 409)
+  assert.doesNotMatch(await conflict.text(), /private/)
+  const renamed = await post(settings.route, { ...patch, name: 'Renamed' })
+  assert.equal(renamed.status, 200)
+  const restarted = await open()
+  assert.deepEqual(restarted.agents[0].mcpServers, mcpServers)
+  assert.deepEqual(acpAgentMetadata(restarted.agents), [{ id: agent.id, name: 'Renamed' }])
+  assert.doesNotMatch(JSON.stringify(await get(restarted.route)), /private/)
+  for (const invalid of [[...mcpServers, mcpServers[0]], [{ name: 'invalid', type: 'http', url: 'private' }],
+    [{ name: 'invalid', command: 'run', args: [null] }], [{ name: 'invalid', type: 'acp', serverId: 'x' }]]) {
+    const rejected = await post(restarted.route, { ...patch, revision: 2, mcpServers: invalid })
+    assert.equal(rejected.status, 400)
+    assert.doesNotMatch(await rejected.text(), /private/)
+  }
+  const replace = await post(restarted.route, { ...patch, revision: 2, mcpServers: [{ name: 'new', command: 'run' }] })
+  assert.deepEqual((await replace.json()).agents[0].mcpServerNames, ['new'])
+  assert.deepEqual(restarted.agents[0].mcpServers, [{ name: 'new', command: 'run', args: [], env: [] }])
+  const clear = await post(restarted.route, { ...patch, revision: 3, mcpServers: parseAcpMcpServers('[]') })
+  assert.equal((await clear.json()).agents[0].mcpServerNames, undefined)
+  assert.deepEqual(sessionMcpServers((await open()).agents[0], {}), [])
+  assert.deepEqual(warnings, [])
+})
+
+test('客户提供的 MCP 服务按 ACP v1 和 v2 握手选择传输，保留原有服务配置', async t => {
+  const stdio = { name: 'local', type: 'stdio', command: '/bin/tool', args: ['a b'], env: [{ name: 'A', value: 'd' }] }
+  const http = { name: 'web', type: 'http', url: 'https://example.org/http', headers: [{ name: 'K', value: 'secret' }] }
+  const sse = { name: 'events', type: 'sse', url: 'https://example.org/sse', headers: [] }
+  const { settings } = await fixture(t, [{ ...grok, mcpServers: [stdio, http, sse] }])
+  const [startup] = settings.agents
+  const v1 = mcpCapabilities => sessionMcpServers(startup, acpCapabilities({ protocolVersion: 1, agentCapabilities: { mcpCapabilities } }))
+  const v2 = mcp => sessionMcpServers(startup, acpCapabilities({ protocolVersion: 2, capabilities: { session: { mcp } } }))
+  const local = { ...stdio }
+  delete local.type
+  assert.deepEqual(v1(), [local])
+  assert.deepEqual(v1({ http: true, sse: true }), [local, http, sse])
+  assert.deepEqual(v1({ sse: true, http: false }), [local, sse])
+  assert.deepEqual(v2(), [])
+  assert.deepEqual(v2({ http: {} }), [http])
+  assert.deepEqual(v2({ http: {}, stdio: {}, sse: {} }), [stdio, http])
+  assert.deepEqual(startup.mcpServers, [stdio, http, sse])
 })

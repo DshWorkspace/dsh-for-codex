@@ -1,3 +1,4 @@
+import { acpScopePrefix } from '../shared/acp-files.js'
 import { CodexRpcError, withCodexReader } from './app-server.mjs'
 import { withBlankDraft } from './catalog.mjs'
 import { startOnlyQueuedMessage } from './conversation-actions.mjs'
@@ -7,7 +8,7 @@ import { addressableThread, findThreadSubmission, isArchived, readConversationQu
 
 /** 把 Schedule 的投递边界接到共享 App Server。确认目标时只读，实际投递才恢复线程。 */
 export function createScheduleDelivery(submit, ownerSignal, connect = (signal, work) =>
-  withCodexReader(process.env.DSH_CODEX_SOCKET, signal, work)) {
+  withCodexReader(process.env.DSH_CODEX_SOCKET, signal, work), getAcpRuntime) {
   const lifetime = signal => signal ? AbortSignal.any([ownerSignal, signal]) : ownerSignal
 
   async function target(request, threadId) {
@@ -71,5 +72,18 @@ export function createScheduleDelivery(submit, ownerSignal, connect = (signal, w
     })
   }
 
-  return { send, outstanding, validate: (threadId, signal) => connect(lifetime(signal), request => target(request, threadId)) }
+  // 保留已有 Codex 计划的原生 ID。ACP 即使来源停用或被删除也不能回退投给 Codex。
+  function route(method, codex) {
+    return (id, ...args) => {
+      if (!id.startsWith(acpScopePrefix)) return codex(id, ...args)
+      const schedule = getAcpRuntime?.()?.schedule
+      if (!schedule) throw new Error('ACP 定时投递不可用。')
+      return schedule[method](id, ...args)
+    }
+  }
+  return {
+    send: route('send', send),
+    outstanding: route('outstanding', outstanding),
+    validate: route('validate', (threadId, signal) => connect(lifetime(signal), request => target(request, threadId))),
+  }
 }

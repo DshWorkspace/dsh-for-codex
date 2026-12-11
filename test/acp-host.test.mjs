@@ -43,6 +43,10 @@ async function fixture() {
       record('initialize', params)
       const agentCapabilities = capabilityMode === 'partial' ? {}
         : { ...(capabilityMode !== 'resume' && { loadSession: true }), sessionCapabilities: { list: {}, resume: {} } }
+      if (capabilityMode === 'grok') return { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } },
+        _meta: { grokShell: true, availableCommands: [{ name: 'compact' }], hostname: secret } }
+      if (capabilityMode === 'claude') return { protocolVersion: 1, agentCapabilities: { _meta: { claudeCode: { promptQueueing: true } } },
+        _meta: { steering: { supported: true } } }
       return { protocolVersion: PROTOCOL_VERSION, agentCapabilities }
     })
     .onRequest(methods.agent.session.list, ({ params }) => {
@@ -55,8 +59,11 @@ async function fixture() {
         nextCursor: 'next',
       }
     })
-    .onRequest(methods.agent.session.new, ({ params }) => {
+    .onRequest(methods.agent.session.new, async ({ params, client }) => {
       record('new', params)
+      if (capabilityMode === 'grok') await client.notify(methods.client.session.update, {
+        sessionId: 'new-native', update: { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'goal' }] },
+      })
       return { sessionId: 'new-native', configOptions: configOptions() }
     })
     .onRequest(methods.agent.session.load, async ({ params, client }) => {
@@ -80,6 +87,14 @@ async function fixture() {
       else trace = params.value
       return { configOptions: configOptions() }
     })
+    .onRequest('_x.ai/interject', value => value, ({ params }) => {
+      record('steer', params)
+      return { result: { status: 'queued' } }
+    })
+    .onRequest('_session/steering', value => value, ({ params }) => {
+      record('steer', params)
+      return { outcome: 'injected' }
+    })
     .onRequest(methods.agent.session.prompt, async ({ params, client }) => {
       const { sessionId, prompt } = params
       const text = prompt[0].text
@@ -89,7 +104,19 @@ async function fixture() {
         process.exit(5)
       }
       if (text === 'fail') throw new Error(secret)
-      if (text === 'approval') {
+      if (text === 'ask-user') {
+        await client.notify('_x.ai/session/update', { sessionId, update: { sessionUpdate: 'goal_updated', objective: 'answer' } })
+        const result = await client.request('_x.ai/ask_user_question', { sessionId, toolCallId: 'ask', mode: 'plan',
+          questions: [{ question: '选项', multiSelect: true, options: [{ label: 'A' }, { label: 'B' }] }] })
+        record('answered', { result })
+      } else if (text === 'form') {
+        await client.notify('session/update', { sessionId, update: { sessionUpdate: 'subagent_update', sessionId: 'child', state: { state: 'running' } } })
+        const result = await client.request('elicitation/create', { mode: 'form', message: '选择', sessionId: 'child',
+          requestedSchema: { type: 'object', properties: {
+            color: { type: 'string', oneOf: [{ const: 'red', title: 'Red', description: 'first' }] },
+          }, required: ['color'] } })
+        record('answered', { result })
+      } else if (text === 'approval') {
         await client.notify(methods.client.session.update, { sessionId, update: {
           sessionUpdate: 'tool_call', toolCallId: 'tool-1', title: 'Run fixture tool', status: 'pending',
         } })
@@ -493,4 +520,51 @@ test('断线保留请求回执，重开只重放 Agent 原生历史', { timeout:
   const received = await messages()
   assert.equal(received.filter(event => event.method === 'spawn').length, 2)
   assert.deepEqual(received.filter(event => event.method === 'prompt').map(event => event.text), ['disconnect', 'after reconnect'])
+})
+
+test('Grok 提前发布命令、原生问答、带图插话和可编辑的待发消息走同一条连接', { timeout: 7000 }, async t => {
+  const { action, watch, messages, secret } = await host(t, 'grok')
+  const { session: { sessionId } } = await action({ action: 'new', cwd })
+  const until = await watch(sessionId)
+  const initial = await until(state => state.status === 'idle')
+  assert.deepEqual(initial.commands.map(command => command.name), ['goal'])
+  assert.equal(JSON.stringify(initial).includes(secret), false)
+  await action(prompt(sessionId, 'turn', 'ask-user'))
+  const pending = await until(state => state.permissions.length === 1)
+  assert.equal(pending.log.at(-1).update.objective, 'answer')
+  const [{ requestId, form }] = pending.permissions
+  assert.equal(form.fields[0].type, 'array')
+  const steering = { ...prompt(sessionId, 'steer-1', '插话'), mode: 'steer' }
+  steering.content.push({ type: 'image', mimeType: 'image/png', data: 'YWJj' })
+  await Promise.all([action(steering), action(steering)])
+  await action(prompt(sessionId, 'later', '初稿'))
+  await action({ action: 'queue', sessionId, itemId: 'later', change: { kind: 'edit', content: [{ type: 'text', text: '定稿' }] } })
+  await until(state => state.queue[0]?.content[0]?.text === '定稿')
+  await action({ action: 'permission', sessionId, requestId, answer: { action: 'accept', content: { q0: ['A', 'B'], note0: '说明' } } })
+  const result = await until(finished(2))
+  assert.equal(result.queue.length, 0)
+  const sent = await messages()
+  assert.deepEqual(sent.filter(item => item.method === 'prompt').map(item => item.text), ['ask-user', '定稿'])
+  assert.deepEqual(sent.filter(item => item.method === 'steer').map(item => item.content), [steering.content])
+  assert.deepEqual(sent.find(item => item.method === 'answered').result, {
+    outcome: 'accepted', answers: { 选项: ['A', 'B'] }, annotations: { 选项: { notes: '说明' } },
+  })
+})
+
+test('Claude 的子会话表单保留原选项并拒绝伪造回答，插话回执不结束主轮次', { timeout: 7000 }, async t => {
+  const { action, watch, messages } = await host(t, 'claude')
+  const { session: { sessionId } } = await action({ action: 'new', cwd })
+  const until = await watch(sessionId)
+  await action(prompt(sessionId, 'turn', 'form'))
+  const pending = await until(state => state.permissions.length === 1)
+  const [{ requestId }] = pending.permissions
+  await action({ ...prompt(sessionId, 'follow', '补充'), mode: 'steer' })
+  const state = await until(snapshot => snapshot.log.some(entry => entry.kind === 'steer'))
+  assert.equal(state.status, 'running')
+  await action({ action: 'permission', sessionId, requestId, answer: { action: 'accept', content: { color: 'blue' } } }, 400)
+  await action({ action: 'permission', sessionId, requestId, answer: { action: 'accept', content: { color: 'red' } } })
+  await until(finished(1))
+  const sent = await messages()
+  assert.deepEqual(sent.find(item => item.method === 'answered').result, { action: 'accept', content: { color: 'red' } })
+  assert.equal(sent.find(item => item.method === 'steer')._meta.steering.idleBehavior, 'promptRequired')
 })

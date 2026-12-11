@@ -1,15 +1,27 @@
 import { acpAgentBrand } from '../../shared/acp-presets.js'
 import { acpRequest } from './transport.js'
 
-/** 保留 argv 的每个元素，Host 启动 Agent 时不经过 Shell 拆词。 */
-export function parseAcpArguments(text) {
+function parseList(text) {
   if (!text.trim()) return []
   try {
     const value = JSON.parse(text)
-    return Array.isArray(value) && value.every(item => typeof item === 'string') ? value : undefined
+    return Array.isArray(value) ? value : undefined
   } catch {
     return undefined
   }
+}
+
+/** 保留 argv 的每个元素，Host 启动 Agent 时不经过 Shell 拆词。 */
+export function parseAcpArguments(text) {
+  const value = parseList(text)
+  return value?.every(item => typeof item === 'string') ? value : undefined
+}
+
+/** MCP 列表由 Host 按协议校验。编辑器只检查输入形状，空白保留原值，只有 [] 表示清空。 */
+export function parseAcpMcpServers(text) {
+  if (!text.trim()) return null
+  const value = parseList(text)
+  return value?.every(item => typeof item?.name === 'string' && item.name.trim()) ? value : undefined
 }
 
 /** 只有聚合页需要根据已装配的来源目录提示刷新。 */

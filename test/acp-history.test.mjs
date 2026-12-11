@@ -1,0 +1,455 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { AcpSession } from '../src/host/acp/session.mjs'
+import { createAcpHistory } from '../src/host/acp/history.mjs'
+import { attachAcpHistory, searchAcpMessages } from '../src/client/native-acp/history.js'
+import { projectAcpEvents } from '../src/client/native-acp/events.js'
+import { acpHistoryTurns } from '../src/shared/acp-history.js'
+
+const cwd = '/workspace'
+const sessionId = 'same-id'
+const info = { sessionId, cwd }
+const claude = { sessionRead: true, sessionCapabilities: { list: {}, fork: {}, title: {}, delete: {} },
+  air: ['sessionIndex', 'sessionTranscriptText', 'sessionArchive', 'sessionRewind', 'sessionListSubscribe'] }
+const chunk = (role, text, messageId, _meta) => ({
+  sessionUpdate: role + '_message_chunk', messageId, content: { type: 'text', text }, _meta,
+})
+function fixture(capabilities, respond) {
+  const controller = new AbortController()
+  const { signal } = controller
+  const calls = []
+  const record = new AcpSession(info, () => {})
+  const records = new Map([[sessionId, record]])
+  const discovered = new Map([[sessionId, info]])
+  const transport = { signal, ready: Promise.resolve(capabilities), agent: {
+    async request(method, params) {
+      calls.push([method, params])
+      return respond(method, params, update => history.notify(transport, 'session/update', { sessionId, update }))
+    },
+  } }
+  const history = createAcpHistory({ records, discovered, session: id => records.get(id),
+    connect: () => transport, write: (_, operation) => operation(transport), ownerSignal: signal })
+  return { history, record, transport, calls, records, discovered, controller,
+    act: (action, fields) => history.action({ ...info, action, ...fields }, signal) }
+}
+
+test('只读游标在成功后提交，失败丢弃增量，失效后原子替换，v2 同游标也可清空标题', async () => {
+  let step = 0
+  const { history, record, calls } = fixture({ ...claude, v2: true }, (method, params, emit) => {
+    assert.equal(method, '_session/read')
+    switch (++step) {
+      case 1:
+        emit(chunk('user', 'first'))
+        emit({ sessionUpdate: 'session_info_update', title: '旧标题' })
+        return { cursorId: 'one' }
+      case 2:
+        emit(chunk('agent', 'stale'))
+        throw new Error('retry')
+      case 3:
+        emit(chunk('agent', 'second'))
+        return { cursorId: 'two' }
+      case 4:
+        emit({ sessionUpdate: 'session_info_update', title: null })
+        return { cursorId: 'two' }
+      case 5:
+        throw Object.assign(new Error(), { code: -32602, data: { reason: 'invalid_cursor' } })
+      case 6:
+        emit(chunk('user', 'replaced'))
+        return {}
+    }
+  })
+  await history.read(record)
+  assert.equal(record.info.title, '旧标题')
+  await assert.rejects(history.read(record), /retry/u)
+  await history.read(record)
+  assert.deepEqual(record.snapshot.log.map(row => row.update.content.text), ['first', 'second'])
+  await history.read(record)
+  assert.equal(record.info.title, undefined)
+  await history.read(record)
+  assert.deepEqual(record.snapshot.log.map(row => row.update.content.text), ['replaced'])
+  assert.deepEqual(calls.map(([, params]) => params.replayFrom.cursorId), [undefined, 'one', 'one', 'two', 'two', undefined])
+  assert.equal(record.transport, undefined)
+})
+
+test('Grok 先请求尾部整轮再补齐前缀，重叠游标只追加一次，并校验重写后的分支', async () => {
+  const envelope = (text, index) => ({ method: 'session/update', timestamp: 1700000000,
+    params: { update: chunk('user', text, text, { promptIndex: index }) } })
+  const rows = Array.from({ length: 35 }, (_, i) => envelope(String(i), i))
+  const { history, record, calls } = fixture({ grok: true }, (method, { turnIndex, offset, limit }) => {
+    if (method === '_x.ai/session/state') return { summary: { session_summary: 'Grok title' } }
+    assert.equal(method, '_x.ai/session/updates')
+    const updates = turnIndex ? rows.slice(-turnIndex) : rows.slice(offset, limit ? offset + limit : undefined)
+    return { result: { totalCount: rows.length, promptStarts: rows.map((_, index) => index), updates } }
+  })
+  await history.read(record)
+  assert.equal(record.snapshot.log.length, 35)
+  assert.equal(record.snapshot.log[0].time, 1700000000000)
+  assert.equal(record.info.title, 'Grok title')
+  assert.equal(calls[1][1].limit, 3)
+  rows.push(envelope('tail', 35))
+  await history.read(record)
+  await history.read(record)
+  assert.equal(record.snapshot.log.length, 36)
+  rows.splice(2, 34, envelope('replacement', 2))
+  await history.read(record)
+  assert.deepEqual(record.snapshot.log.map(row => row.update.content.text), ['0', '1', 'replacement'])
+})
+
+test('AIR 目录分页、订阅与批量正文按原生工作目录解析，删除只在确认后移除', async () => {
+  const row = { ...info, title: 'original', _meta: { jetbrains: { air: { archived: true, agentWorktree: true } } } }
+  const f = fixture(claude, (method, params) => {
+    switch (method) {
+      case 'session/list':
+        assert.equal(params._meta.jetbrains.air.list.archived, 'all')
+        return params.cursor ? { sessions: [row] } : { sessions: [], nextCursor: 'next' }
+      case '_session/list/subscribe': return { subscriptionId: 'sub' }
+      case '_session/list/unsubscribe': return {}
+      case '_session/read': return {}
+      case '_session/batch_get':
+        assert.equal(params._meta.jetbrains.air.cwd, cwd)
+        return { sessions: [{ ...info, _meta: { jetbrains: { air: {
+          transcriptTextSnapshot: { messages: [{ text: 'needle' }] },
+        } } } }] }
+      case '_session/unarchive': return {}
+      case 'session/set_title': return { title: params.title }
+      case 'session/delete': return {}
+      default: throw new Error(method)
+    }
+  })
+  const watch = new AbortController()
+  const [entry] = await f.history.list(f.transport, undefined, watch.signal)
+  assert.equal(entry.archived, true)
+  assert.equal(entry.worktree, true)
+  await f.history.watch(f.record, watch.signal)
+  f.history.notify(f.transport, '_session/list/changes', { subscriptionId: 'sub', sessions: [{ ...row, title: 'external' }] })
+  assert.equal(f.record.info.title, 'external')
+  const found = await f.act('search', { query: 'needle', filter: 'only' })
+  assert.equal(found.items[0].snippet, 'needle')
+  assert.equal((await f.act('unarchive')).session.archived, false)
+  assert.equal((await f.act('rename', { title: 'changed' })).session.title, 'changed')
+  watch.abort()
+  await f.act('delete')
+  assert.equal(f.records.size, 0)
+  assert.equal(f.discovered.size, 0)
+  assert.ok(f.calls.some(([method]) => method === '_session/list/unsubscribe'))
+})
+
+test('Grok 对话回退核对原生索引，拒绝过期锚点，编辑重发只复用历史中的附件', async () => {
+  const f = fixture({ grok: true }, (method, params) => {
+    if (method === '_x.ai/rewind/points') return { rewind_points: [{ prompt_index: 4 }] }
+    if (method === '_x.ai/rewind/execute') {
+      assert.deepEqual(params, { sessionId, targetPromptIndex: 4, mode: 'conversation_only', force: false })
+      return { success: true }
+    }
+    if (method === 'session/prompt') return { stopReason: 'end_turn' }
+    throw new Error(method)
+  })
+  const file = { type: 'resource_link', uri: 'file:///workspace/keep', name: 'keep' }
+  f.record.useNewSession(f.transport, {}, await f.transport.ready)
+  f.record.update(chunk('user', 'old', 'u', { promptIndex: 4 }))
+  f.record.update({ sessionUpdate: 'user_message_chunk', messageId: 'u', content: file })
+  f.record.update(chunk('agent', 'reply', 'a'))
+  const target = { turn: 0, turnCount: 1, anchor: { targetPromptIndex: 4 } }
+  await assert.rejects(f.act('rewind', { ...target, anchor: { targetPromptIndex: 5 } }), { status: 409 })
+  assert.equal(f.calls.length, 0)
+  await f.act('rewind', { ...target, text: 'edited', requestId: 'edit-1' })
+  assert.deepEqual(f.calls.at(-1)[1].prompt, [{ type: 'text', text: 'edited' }, file])
+  assert.equal(f.record.snapshot.log[0].kind, 'prompt')
+})
+
+test('Claude 精确分支和回退跟随消息锚点，v2 和无锚点首轮不开放回退', async () => {
+  const updates = [chunk('user', 'first', 'u1'), chunk('agent', 'one', 'a1'),
+    { sessionUpdate: 'cursor_update', cursorId: 'second', anchor: { type: 'user_message', position: 'before', messageId: 'u2' },
+      capabilities: { fork: {}, rewind: {} } },
+    chunk('user', 'second', 'u2'), chunk('agent', 'two', 'a2')]
+  const f = fixture(claude, (method, params) => {
+    if (method === 'session/fork') return { sessionId: 'branch' }
+    if (method === '_session/rewind') return { rewound: true }
+    throw new Error(method)
+  })
+  f.record.useNewSession(f.transport, {}, claude)
+  for (const update of updates) f.record.update(update)
+  const log = f.record.snapshot.log
+  const entries = projectAcpEvents(log, 'idle', 'fixture')
+  const binding = { eventSource: { getSnapshot: () => ({ entries }) }, session: {} }
+  let caps = claude
+  const updateHistory = attachAcpHistory(binding, { getSnapshot: () => caps }, f.act)
+  updateHistory(log)
+  const end = entries.find(row => row.event.type === 'turn/end').event.seq
+  const anchor = binding.session.turnAtEnd(end)
+  assert.deepEqual(anchor.anchor, { cursorId: 'second' })
+  assert.equal((await f.act('fork', anchor)).session.sessionId, 'branch')
+  assert.equal(f.calls[0][1].cursorId, 'second')
+  const [first, second] = entries.filter(row => row.event.type === 'user/message').map(row => row.event.seq)
+  assert.equal(binding.session.editableInput(1, first), undefined)
+  const input = binding.session.editableInput(2, second)
+  assert.equal(input.text, 'second')
+  caps = { ...claude, v2: true }
+  assert.equal(binding.session.editableInput(2, second), undefined)
+  await f.act('rewind', input.beforeTurnId)
+  assert.equal(acpHistoryTurns(f.record.snapshot.log, claude).length, 1)
+})
+
+test('消息分页按正文命中并保留 DSH 用户与助手定位身份', () => {
+  const log = [chunk('user', 'x?'.repeat(20)), chunk('agent', 'x?')].map(update => ({ kind: 'update', replay: true, update }))
+  const entries = projectAcpEvents(log, 'idle', 'fixture')
+  const first = searchAcpMessages(entries, 'x?')
+  assert.equal(first.data.length, 20)
+  assert.equal(first.data[0].target.kind, 'input-message')
+  const next = searchAcpMessages(entries, 'x?', first.nextCursor)
+  assert.equal(next.data.length, 1)
+  assert.equal(next.data[0].target.kind, 'assistant-step')
+})
+
+test('多个只读观察者共用订阅，释放一个不会取消另一端，也不重复启动选项查询', async () => {
+  const gate = Promise.withResolvers()
+  const caps = { ...claude, sessionCapabilities: { ...claude.sessionCapabilities, options: {} } }
+  const f = fixture(caps, async (method, params, emit) => {
+    if (method === '_session/list/subscribe') return { subscriptionId: 's1' }
+    if (method === '_session/list/unsubscribe') return {}
+    if (method === '_session/read') {
+      await gate.promise
+      emit(chunk('agent', 'shared'))
+      return { cursorId: '1' }
+    }
+    if (method === 'session/options') {
+      assert.deepEqual(params, info)
+      return { configOptions: [{ id: 'access', type: 'boolean', currentValue: true }] }
+    }
+    throw new Error(method)
+  })
+  const left = new AbortController()
+  const right = new AbortController()
+  const first = f.history.watch(f.record, left.signal)
+  const second = f.history.watch(f.record, right.signal)
+  await Promise.resolve()
+  left.abort()
+  gate.resolve()
+  await Promise.all([first, second])
+  assert.equal(f.record.snapshot.log[0].update.content.text, 'shared')
+  assert.equal(f.record.snapshot.configOptions[0].id, 'access')
+  assert.deepEqual(f.calls.map(([method]) => method), ['_session/list/subscribe', '_session/read', 'session/options'])
+  right.abort()
+  await Promise.resolve()
+  assert.equal(f.calls.at(-1)[0], '_session/list/unsubscribe')
+})
+
+test('Grok 搜索越过被筛掉的分页，按原生提示位置分支且保留来源目录', async () => {
+  const f = fixture({ grok: true }, (method, params) => {
+    if (method === '_x.ai/session/search') return params.offset
+      ? { results: [{ ...info, summary: 'found', snippet: 'text' }] }
+      : { results: [{ sessionId: 'archived', cwd }], nextOffset: 1 }
+    if (method === '_x.ai/session/fork') return { newSessionId: 'forked', newCwd: cwd }
+    throw new Error(method)
+  })
+  const search = await f.act('search', { query: 'text', archived: ['archived'] })
+  assert.equal(search.items.length, 1)
+  assert.equal(search.items[0].snippet, 'text')
+  f.record.useNewSession(f.transport, {}, { grok: true })
+  f.record.update(chunk('user', 'prompt', 'u', { promptIndex: 0 }))
+  f.record.update(chunk('agent', 'reply', 'a'))
+  const result = await f.act('fork', { turnCount: 1, turn: 0, anchor: { targetPromptIndex: 0 } })
+  assert.equal(result.session.sessionId, 'forked')
+  assert.deepEqual(f.calls.at(-1)[1], { sourceSessionId: sessionId, sourceCwd: cwd, newCwd: cwd, targetPromptIndex: 0 })
+})
+
+test('v2 完整消息覆盖增量内容，保留用户附件和精确的助手消息锚点', () => {
+  const file = { type: 'resource_link', uri: 'file:///workspace/ref', name: 'ref' }
+  const log = [chunk('user', 'partial', 'u'), {
+    sessionUpdate: 'user_message', messageId: 'u', content: [{ type: 'text', text: 'full' }, file],
+  }, { sessionUpdate: 'agent_message', messageId: 'a', content: [{ type: 'text', text: 'answer' }] }]
+    .map(update => ({ kind: 'update', update, replay: true }))
+  const [turn] = acpHistoryTurns(log, { ...claude, v2: true })
+  assert.deepEqual(turn.content, [{ type: 'text', text: 'full' }, file])
+  assert.deepEqual(turn.fork, { messageId: 'a' })
+  assert.equal(turn.rewind, undefined)
+})
+
+test('并发目录刷新不能复活已删除的会话，未协商的写操作不投递', async () => {
+  const page = Promise.withResolvers()
+  const f = fixture({ sessionCapabilities: { list: {}, delete: {} } }, method => {
+    if (method === 'session/list') return page.promise
+    if (method === 'session/delete') return {}
+    throw new Error(method)
+  })
+  await assert.rejects(f.act('rename', { title: 'not supported' }), { status: 409 })
+  const refresh = f.history.list(f.transport, undefined, f.controller.signal)
+  await f.act('delete')
+  page.resolve({ sessions: [info] })
+  assert.deepEqual(await refresh, [])
+  assert.deepEqual(f.calls.map(([method]) => method), ['session/list', 'session/delete'])
+  assert.equal(f.discovered.size, 0)
+})
+
+const readable = { sessionRead: true, loadSession: true, air: ['sessionBatchGet', 'asyncTasks'],
+  sessionCapabilities: { close: {}, list: {} } }
+const prompt = [{ type: 'text', text: 'question' }]
+
+function idleClock(t) {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  return async (ms = 5000) => {
+    t.mock.timers.tick(ms)
+    await new Promise(resolve => setImmediate(resolve))
+  }
+}
+
+test('最后一个观察者离开才关闭，短暂重连撤销关闭，再次查看从头读取并保留提交回执', async t => {
+  const advance = idleClock(t)
+  const f = fixture(readable, (method, params, emit) => {
+    if (method === 'session/prompt') return { stopReason: 'end_turn' }
+    if (method === '_session/batch_get') return { sessions: [info] }
+    if (method === 'session/close') return {}
+    if (method === '_session/read') {
+      assert.deepEqual(params.replayFrom, { type: 'start' })
+      emit(chunk('user', 'external'))
+      return { cursorId: 'fresh' }
+    }
+    throw new Error(method)
+  })
+  f.record.useNewSession(f.transport, {}, readable)
+  const left = new AbortController()
+  const right = new AbortController()
+  await f.history.watch(f.record, left.signal)
+  await f.history.watch(f.record, right.signal)
+  await f.history.use(f.record, t.signal, () => f.record.prompt('request', prompt))
+  left.abort()
+  await advance()
+  right.abort()
+  await advance(4900)
+  const reconnect = new AbortController()
+  await f.history.watch(f.record, reconnect.signal)
+  await advance()
+  assert.deepEqual(f.calls.map(([method]) => method), ['session/prompt'])
+  reconnect.abort()
+  await advance()
+  assert.equal(f.record.transport, undefined)
+  assert.equal(f.record.receipt('request', prompt), true)
+  await f.history.watch(f.record, t.signal)
+  assert.equal(f.record.snapshot.log[0].update.content.text, 'external')
+  assert.deepEqual(f.calls.map(([method]) => method), ['session/prompt', '_session/batch_get', 'session/close', '_session/read'])
+})
+
+test('暂停队列、审批及已公布的后台任务都阻止释放，未落盘前不关闭', async t => {
+  const advance = idleClock(t)
+  const done = Promise.withResolvers()
+  let persisted = false
+  const f = fixture(readable, method => {
+    if (method === 'session/prompt') return done.promise
+    if (method === '_session/batch_get') return { sessions: persisted ? [info] : [] }
+    if (method === 'session/close') return {}
+    throw new Error(method)
+  })
+  f.record.useNewSession(f.transport, {}, readable)
+  const view = new AbortController()
+  await f.history.watch(f.record, view.signal)
+  await f.record.prompt('first', prompt)
+  await f.record.prompt('pending', prompt)
+  view.abort()
+  await advance()
+  done.resolve({ stopReason: 'cancelled' })
+  await advance(0)
+  await advance()
+  assert.equal(f.record.snapshot.queue.length, 1)
+  await f.record.changeQueue('pending', { kind: 'remove' })
+  const reply = f.record.requestPermission('session/request_permission', { options: [], toolCall: {} }, t.signal)
+  await advance()
+  f.record.cancelPermissions()
+  await reply
+  f.record.update({ sessionUpdate: 'async_task_spawned', asyncTaskId: 'task' })
+  await advance()
+  assert.deepEqual(f.calls.map(([method]) => method), ['session/prompt'])
+  f.record.update({ sessionUpdate: 'async_task_state_update', asyncTaskId: 'task', state: 'completed' })
+  await advance()
+  assert.equal(f.calls.at(-1)[0], '_session/batch_get')
+  assert.equal(f.record.transport, f.transport)
+  persisted = true
+  f.record.updateInfo({ title: 'saved' })
+  await advance()
+  assert.equal(f.calls.at(-1)[0], 'session/close')
+  assert.equal(f.record.transport, undefined)
+})
+
+test('写入取消尚未确认的释放，已经发出的关闭结束前不启动新的写会话', async t => {
+  const advance = idleClock(t)
+  const saving = Promise.withResolvers()
+  const close = Promise.withResolvers()
+  const write = Promise.withResolvers()
+  const f = fixture(readable, method => {
+    if (method === 'session/prompt') return { stopReason: 'end_turn' }
+    if (method === '_session/batch_get') return saving.promise
+    if (method === 'session/close') return close.promise
+    if (method === 'session/load') return {}
+    throw new Error(method)
+  })
+  f.record.useNewSession(f.transport, {}, readable)
+  await f.history.use(f.record, t.signal, () => f.record.prompt('first', prompt))
+  await advance()
+  const operation = f.history.use(f.record, t.signal, () => write.promise)
+  saving.resolve({ sessions: [info] })
+  await advance(10000)
+  assert.equal(f.calls.at(-1)[0], '_session/batch_get')
+  write.resolve()
+  await operation
+  await advance()
+  assert.equal(f.calls.at(-1)[0], 'session/close')
+  const next = f.history.use(f.record, t.signal, () => f.record.prompt('second', prompt))
+  await advance()
+  assert.equal(f.calls.at(-1)[0], 'session/close')
+  close.resolve({})
+  await next
+  assert.deepEqual(f.calls.slice(-2).map(([method]) => method), ['session/load', 'session/prompt'])
+})
+
+test('只读引用不为普通来源启动写进程，也不把只读错误降级成 load', async t => {
+  const ordinary = fixture({ loadSession: true }, () => assert.fail('不应加载'))
+  await ordinary.history.read(ordinary.record, t.signal, true)
+  assert.deepEqual(ordinary.calls, [])
+  const f = fixture(readable, () => { throw Object.assign(new Error('in use'), { code: -32600, data: { reason: 'session_already_open' } }) })
+  await assert.rejects(f.history.read(f.record, t.signal, true), { code: -32600 })
+  assert.deepEqual(f.calls.map(([method]) => method), ['_session/read'])
+})
+
+test('旧只读游标在写入后失效，关闭过程中新进入的视图等待确认后重新读取', async t => {
+  const advance = idleClock(t)
+  const close = Promise.withResolvers()
+  let stored = 'before'
+  const f = fixture(readable, (method, params, emit) => {
+    if (method === '_session/read') {
+      assert.deepEqual(params.replayFrom, { type: 'start' })
+      emit(chunk('user', stored))
+      return { cursorId: stored }
+    }
+    if (method === 'session/load') {
+      f.record.update(chunk('user', stored))
+      return {}
+    }
+    if (method === 'session/prompt') return { stopReason: 'end_turn' }
+    if (method === 'session/close') return close.promise
+    throw new Error(method)
+  })
+  const first = new AbortController()
+  await f.history.watch(f.record, first.signal)
+  await f.history.use(f.record, t.signal, () => f.record.prompt('new', prompt))
+  first.abort()
+  await advance()
+  const reopening = f.history.watch(f.record, t.signal)
+  await advance()
+  assert.equal(f.calls.at(-1)[0], 'session/close')
+  stored = 'after'
+  close.resolve({})
+  await reopening
+  assert.deepEqual(f.record.snapshot.log.map(entry => entry.update.content.text), ['after'])
+  assert.deepEqual(f.calls.map(([method]) => method), ['_session/read', 'session/load', 'session/prompt', 'session/close', '_session/read'])
+})
+
+test('Claude 原生归档会关闭已加载的会话，取消归档后首次写入重新加载', async () => {
+  const caps = { ...claude, loadSession: true }
+  const fixtureState = fixture(caps, () => ({}))
+  const { record, transport, act, calls, history, controller } = fixtureState
+  record.useNewSession(transport, {}, caps)
+  await act('archive')
+  assert.equal(record.transport, undefined)
+  await act('unarchive')
+  await history.use(record, controller.signal, async () => assert.equal(record.transport, transport))
+  assert.deepEqual(calls.map(([method]) => method), ['_session/archive', '_session/unarchive', 'session/load'])
+})

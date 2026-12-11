@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 import { writeThreadAction } from '../api.js'
 
 const locale = 'codex.backgroundTerminals'
-const labels = {
+export const terminalLabels = {
   zh: {
     title: '后台任务', running: '{count} 个后台进程运行中', stop: '停止', stopCommand: '停止后台命令 {command}',
     confirm: '确认停止', stopping: '正在停止…',
@@ -35,12 +35,17 @@ function SidebarIndicator({ sessionId, useBackgroundTerminals, t }) {
 
 function PanelIndicator({ sessionId, panelShown, useBackgroundTerminals, t }) {
   const count = useBackgroundTerminals(state => state.get(sessionId)?.length ?? 0)
-  return !panelShown && count > 0 && <span style={{ background: runningIndicatorColor }}>
+  return !panelShown && <BackgroundIndicator count={count} t={t} />
+}
+
+export function BackgroundIndicator({ count, t }) {
+  return count > 0 && <span style={{ background: runningIndicatorColor }}>
     <span style={visuallyHidden}>{t('running', { count })}</span>
   </span>
 }
 
-function TerminalRow({ terminal, sessionId, t }) {
+/** 后台任务停止一律经过二次确认，交给该条目所属的会话执行。 */
+export function TerminalRow({ terminal, sessionId, t, stop, children }) {
   const [phase, setPhase] = useState('idle')
   const [error, setError] = useState('')
   useEffect(() => {
@@ -57,7 +62,8 @@ function TerminalRow({ terminal, sessionId, t }) {
     }
     setPhase('stopping')
     try {
-      await writeThreadAction({ action: 'terminate-background-terminal', threadId: sessionId, processId: terminal.processId })
+      if (stop) await stop()
+      else await writeThreadAction({ action: 'terminate-background-terminal', threadId: sessionId, processId: terminal.processId })
     } catch (failure) {
       setError(failure.message)
     } finally {
@@ -74,11 +80,12 @@ function TerminalRow({ terminal, sessionId, t }) {
           {terminal.cwd && <span data-row-part="detail"><PathLabel path={terminal.cwd} /></span>}
         </span>
       </span>
-      <Button data-row-part="trailing" size="sm" variant="outline" onClick={pressStop} disabled={phase === 'stopping'}
+      {terminal.canStop !== false && <Button data-row-part="trailing" size="sm" variant="outline" onClick={pressStop} disabled={phase === 'stopping'}
         aria-label={phase === 'idle' ? t('stopCommand', { command: terminal.command }) : t(phase)}>
         {t(phase === 'idle' ? 'stop' : phase)}
-      </Button>
+      </Button>}
     </div>
+    {children}
     {error && <p role="alert">{error}</p>}
   </div>
 }
@@ -90,7 +97,7 @@ function BackgroundTerminalSection({ sessionId, useBackgroundTerminals, t }) {
 
 /** 共用目录流中的原生进程快照。侧栏的行只读取自己的线程。 */
 export function installBackgroundTerminals(ctx, backgroundTerminals, nativeThreadId = id => id) {
-  ctx.effect(() => ctx.locale.register(locale, labels))
+  ctx.effect(() => ctx.locale.register(locale, terminalLabels))
   const t = ctx.locale.bind(locale)
   const slots = [
     ['sidebar.session.row.trailing', SidebarIndicator],

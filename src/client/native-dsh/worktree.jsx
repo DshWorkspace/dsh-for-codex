@@ -9,7 +9,7 @@ import { readPage, writeWorktreeAction } from '../api.js'
 import { nativeSessionCwd } from './catalog.js'
 
 const locale = 'codex.worktrees'
-const labels = {
+export const worktreeLabels = {
   zh: {
     title: '工作目录', local: '本地目录', worktree: '工作树', new: '新建工作树', existing: '已有工作树', recover: '打开目标会话',
     loading: '正在读取 Git 工作树…', noRepository: '此目录没有 Git 工作树。',
@@ -34,7 +34,8 @@ const menuPathStyle = { maxWidth: 'min(64vw, 18rem)' }
 const composerTriggerStyle = { color: 'var(--dsw-alias-label-secondary)', fontSize: 13, fontWeight: 500, lineHeight: '20px' }
 const triggerLabelStyle = { maxWidth: 'min(36vw, 16rem)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }
 
-function SwitchDirectory({ thread, path, shownPath, name, idleBlock, publishThread, close, t }) {
+/** 使用同一确认框区分原会话切换与另开目录会话。 */
+export function SwitchDirectory({ thread, path, shownPath, name, idleBlock, publishThread, close, t, openDirectory }) {
   const [error, setError] = useState('')
   const [switching, setSwitching] = useState(false)
 
@@ -42,7 +43,8 @@ function SwitchDirectory({ thread, path, shownPath, name, idleBlock, publishThre
     setSwitching(true)
     setError('')
     try {
-      publishThread(await writeWorktreeAction({ threadId: thread.id, cwd: path, expectedCwd: thread.cwd }))
+      if (openDirectory) await openDirectory()
+      else publishThread(await writeWorktreeAction({ threadId: thread.id, cwd: path, expectedCwd: thread.cwd }))
       close()
     } catch (failure) {
       setError(failure.message)
@@ -74,7 +76,8 @@ function checkoutName(checkout, t) {
   return checkout?.branchLabel ?? (checkout?.head && t('detached', { commit: checkout.head.slice(0, 7) }))
 }
 
-function WorktreePicker({ thread, draft, choice, project, home, idleBlock, setDraft, publishThread, openWorktree, disabled, t }) {
+/** 工作树选单的读取和提交独立于当前 Agent 的协议。 */
+export function WorktreePicker({ thread, draft, choice, project, home, idleBlock, setDraft, publishThread, openWorktree, disabled, t, load }) {
   const [open, setOpen] = useState(false)
   const [choices, setChoices] = useState(undefined)
   const [error, setError] = useState('')
@@ -84,13 +87,14 @@ function WorktreePicker({ thread, draft, choice, project, home, idleBlock, setDr
     if (!open) return
     const controller = new AbortController()
     const { signal } = controller
-    readPage('worktrees', { cwd: thread.cwd }, signal).then(value => {
+    const request = load ? load(signal) : readPage('worktrees', { cwd: thread.cwd }, signal)
+    request.then(value => {
       if (!signal.aborted) setChoices(value)
     }, failure => {
       if (!signal.aborted) setError(failure.message)
     })
     return () => controller.abort()
-  }, [open, thread.cwd])
+  }, [open, thread.cwd, load])
 
   const formatPath = path => abbreviateHomePath(relativizeToCwd(path, project ?? thread.cwd), home)
   const checkouts = choices ? [choices.local, ...choices.worktrees].filter(Boolean) : []
@@ -102,7 +106,8 @@ function WorktreePicker({ thread, draft, choice, project, home, idleBlock, setDr
   }
   const entries = draft ? [local] : []
   if (choices) {
-    const worktrees = choices.worktrees.map(tree => ({
+    const existing = load && choices.local ? [choices.local, ...choices.worktrees] : choices.worktrees
+    const worktrees = existing.map(tree => ({
       id: tree.path,
       label: directoryLabel(formatPath(tree.path), checkoutName(tree, t) ?? t('worktree')),
       icon: draft && choice?.path === tree.path ? <IconCheckOutlineRegular size={14} /> : <IconBranchOutlineRegular size={14} />,
@@ -150,7 +155,7 @@ function WorktreePicker({ thread, draft, choice, project, home, idleBlock, setDr
       if (branch) {
         if (choice?.baseRef !== id) setDraft({ kind: 'new', baseRef: id, branchLabel: branch.label, id: randomUUID() })
       } else if (choice?.path !== id) {
-        const tree = choices?.worktrees.find(item => item.path === id)
+        const tree = checkouts.find(item => item.path === id)
         if (tree) setDraft({ kind: 'existing', path: id, branchLabel: tree.branchLabel, head: tree.head, id: randomUUID() })
       }
     }
@@ -206,7 +211,7 @@ function WorktreeButton({ sessionId, threadId, useSession, useProjection, useWor
 
 /** 输入栏为新会话保存启动目录，为已有会话发起目录切换确认。 */
 export function installWorktrees(ctx, catalog, nativeThreadId = id => id) {
-  ctx.effect(() => ctx.locale.register(locale, labels))
+  ctx.effect(() => ctx.locale.register(locale, worktreeLabels))
   ctx.inject(['sessions', 'remote'], scope => {
     const host = { getSnapshot: () => scope.remote.$host, subscribe: listener => scope.on('connection/reset', listener) }
     const name = 'conversation.input.left'

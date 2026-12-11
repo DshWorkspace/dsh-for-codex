@@ -176,3 +176,19 @@ test('卸载 Codex 终端服务后结束其 shell 和订阅，原生路由仍可
   await assert.rejects(invoke('list', 'thread'), { code: 'gateway/definition-unavailable' })
   assert.deepEqual(await nativeList('thread'), [])
 })
+
+test('ACP 同名原生会话分别在自己的工作目录启动 PTY，终端 ID 不能跨来源复用', async t => {
+  const { cwd, checkout, invoke, stream, workspaces, guest } = await fixture(t)
+  const first = 'acp:first:native'
+  const second = 'acp:second:native'
+  workspaces.set(first, cwd)
+  workspaces.set(second, checkout)
+  await assert.rejects(invoke('create', first, { request: terminalRequest('first-shell') }, { peer: guest }), { code: 'remote-access/denied' })
+  assert.equal((await invoke('create', first, { request: terminalRequest('first-shell') })).cwd, cwd)
+  assert.equal((await invoke('create', second, { request: terminalRequest('second-shell') })).cwd, checkout)
+  assert.deepEqual((await invoke('list', first)).map(item => item.id), ['first-shell'])
+  assert.deepEqual((await invoke('list', second)).map(item => item.id), ['second-shell'])
+  await assert.rejects(stream('attach', second, { id: 'first-shell' }), { code: 'terminal/unavailable' })
+  await invoke('close', first, { id: 'first-shell' })
+  assert.equal((await invoke('list', second)).length, 1)
+})

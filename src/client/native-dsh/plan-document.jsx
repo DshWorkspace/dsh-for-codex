@@ -109,7 +109,8 @@ export function installPlanDocuments(ctx, ownsSession = () => true) {
       scope.slots.register({ name: 'sidebar.right.pane.tab.title', key: protocol, locale }, PlanTabTitle))
     adaptSlot(scope, 'conversation.chat.node', entry => entry.options.key === 'assistant-step', (inject, Native) => ({
       inject(sessionId, ...args) {
-        return { ...inject(sessionId, ...args), planSession: ownsSession(sessionId) ? scope.sessions.binding(sessionId)?.session : undefined }
+        const session = scope.sessions.binding(sessionId)?.session
+        return { ...inject(sessionId, ...args), planSession: ownsSession(sessionId) || session?.acpConfigOptions ? session : undefined }
       },
       component({ planSession, ...props }) {
         const { node, groupPart, sessionId } = props

@@ -115,14 +115,19 @@ const settingsStyles = `
   }
 `
 
-/** 挂载由 Codex 提供数据与操作的设置页面。 */
-export function installCodexCapabilities(ctx) {
+/** 单来源页也沿用已有的插件与 MCP 设置布局。 */
+export function installCapabilityStyles(ctx) {
   ctx.effect(() => {
     const style = document.createElement('style')
     style.textContent = settingsStyles
     document.head.append(style)
     return () => style.remove()
   })
+}
+
+/** 挂载由 Codex 提供数据与操作的设置页面。 */
+export function installCodexCapabilities(ctx) {
+  installCapabilityStyles(ctx)
   installCodexPluginSettings(ctx)
   installCodexMcpSettings(ctx)
 }

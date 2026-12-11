@@ -1,10 +1,12 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { isAbsoluteWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
+import { acpDefaults } from './defaults.js'
 import { acpFailure, createAcpSession } from './session.js'
 import { acpRequest } from './transport.js'
 import { createAcpAccountQuota } from './account-quota.js'
-
-const unavailable = async () => { throw new Error('此 ACP Agent 未提供该操作。') }
+import { attachAcpHistory } from './history.js'
+import { searchResultLimit } from '../thread-search.js'
+import { acpHistorySupport } from '../../shared/acp-history.js'
 
 function directoryTitle(cwd) {
   return cwd.split(/[\\/]/u).filter(Boolean).at(-1) ?? cwd
@@ -41,8 +43,46 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   const workspaceList = createSnapshotStore({ items: [], phase: 'pending', state: 'loading', error: null,
     archivedSessionIds: [], pinnedSessionIds: [] })
   const capabilities = createSnapshotStore(undefined)
-  const chosenDirectories = nativeWorkspaces ? undefined
-    : createSnapshotStore([], { persist: { name: `dsh.acp.${agent.id}.workspace-paths` } })
+
+  const preference = (key, initial) => createSnapshotStore(initial, { persist: { name: 'dsh.acp.' + agent.id + '.' + key } })
+  const chosenDirectories = preference('workspace-paths', [])
+  const titles = preference('workspace-titles', {})
+  const pinned = preference('pins', [])
+  const archived = preference('archived', [])
+  const receipts = preference('reading', {})
+  function toggle(store, id, enabled) {
+    const ids = store.getSnapshot().filter(value => value !== id)
+    store.set(enabled ? [...ids, id] : ids)
+    publish()
+  }
+  function isArchived(id) {
+    return acpHistorySupport(capabilities.getSnapshot()).archive
+      ? infos.get(id)?.archived === true : archived.getSnapshot().includes(id)
+  }
+  function mark(id, unread) {
+    receipts.set({ ...receipts.getSnapshot(), [id]: unread ? null : Date.parse(infos.get(id)?.updatedAt) || 0 })
+  }
+  function unreadIds() {
+    const values = receipts.getSnapshot()
+    return [...infos.keys()].filter(id => !isArchived(id) && !infos.get(id).running && Object.hasOwn(values, id)
+      && (values[id] === null || values[id] < Date.parse(infos.get(id).updatedAt)))
+  }
+  async function action(sessionId, action, fields) {
+    const info = infos.get(sessionId)
+    if (!info) throw new Error('找不到 ACP 会话。')
+    const result = await acpRequest('action', {}, signal, { agentId: agent.id, sessionId, action, cwd: info.cwd, ...fields })
+    if (result.session) {
+      remember(result.session.sessionId, result.session)
+      publish()
+    }
+    return result
+  }
+
+  async function setArchived(id, value) {
+    if (isArchived(id) === value) return
+    if (acpHistorySupport(capabilities.getSnapshot()).archive) await action(id, value ? 'archive' : 'unarchive')
+    else toggle(archived, id, value)
+  }
   let refreshWork
   let catalogError = null
   let phase = 'pending'
@@ -51,11 +91,12 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     const native = new Map((nativeWorkspaces?.list.getSnapshot().items ?? []).map(row => [row.path, row]))
     function groupFor(path, timestamp) {
       const time = new Date(timestamp).toISOString()
-      return { workspaceId: path, path, title: native.get(path)?.title ?? directoryTitle(path),
+      return { workspaceId: path, path, title: titles.getSnapshot()[path] ?? native.get(path)?.title ?? directoryTitle(path),
+        registered: chosenDirectories.getSnapshot().includes(path),
         createdAt: time, updatedAt: time, sessionIds: [] }
     }
-    const rows = [...infos.values()].map(({ sessionId, cwd, title, updatedAt, blank, running }) => ({
-      id: sessionId, cwd, ...(title && { title }), displayTitle: title || directoryTitle(cwd),
+    const rows = [...infos.values()].map(({ sessionId, cwd, title, updatedAt, blank, running, worktree, model }) => ({
+      id: sessionId, cwd, ...(worktree && { worktree }), ...(model && { model }), ...(title && { title }), displayTitle: title || directoryTitle(cwd),
       updatedAt: Date.parse(updatedAt) || 0, blank: Boolean(blank), running: Boolean(running),
       retainedBy: retention.get(sessionId)?.getSnapshot().retainedBy ?? {},
     })).sort((a, b) => b.updatedAt - a.updatedAt)
@@ -73,18 +114,24 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     }
     workspaceList.set({ items: [...groups.values()], phase,
       state: catalogError ? 'error' : phase === 'pending' ? 'loading' : 'idle',
-      error: catalogError, archivedSessionIds: [], pinnedSessionIds: [] })
+      error: catalogError, archivedSessionIds: rows.filter(row => isArchived(row.id)).map(row => row.id),
+      pinnedSessionIds: pinned.getSnapshot().filter(id => infos.has(id)) })
     list.set({ ids: rows.map(row => row.id), byId: Object.fromEntries(rows.map(row => [row.id, row])), phase, projectionsBySession: {} })
   }
 
   function remember(sessionId, info, observed) {
     const previous = infos.get(sessionId)
     const next = { ...previous, ...info, ...observed }
+    if (info && !Object.hasOwn(info, 'title')) delete next.title
     // 目录请求和实时快照可能乱序到达，保留已经显示的较新时间。
     const previousTime = Date.parse(previous?.updatedAt)
     const nextTime = Date.parse(next.updatedAt)
     if (Number.isFinite(previousTime) && !(nextTime >= previousTime)) next.updatedAt = previous.updatedAt
-    if (previous && Object.keys(next).every(key => next[key] === previous[key])) return false
+    if (previous && Object.keys({ ...previous, ...next }).every(key => next[key] === previous[key])) return false
+    if (previous && !next.running && (previous.running || nextTime > previousTime)
+      && !Object.hasOwn(receipts.getSnapshot(), sessionId)) {
+      receipts.set({ ...receipts.getSnapshot(), [sessionId]: previous.running ? 0 : previousTime })
+    }
     infos.set(sessionId, next)
     return true
   }
@@ -92,10 +139,20 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   function refresh() {
     return refreshWork ??= (async () => {
       try {
+        const before = new Map(infos)
         const result = await acpRequest('sessions', { agentId: agent.id }, signal)
         signal.throwIfAborted()
         capabilities.set(result.capabilities)
-        for (const info of result.sessions) remember(info.sessionId, info)
+        const ids = new Set()
+        for (const info of result.sessions) {
+          ids.add(info.sessionId)
+          if (infos.get(info.sessionId) === before.get(info.sessionId)) remember(info.sessionId, info)
+        }
+        if (result.capabilities?.sessionCapabilities?.list) {
+          for (const [id, info] of before) {
+            if (!ids.has(id) && !info.blank && !info.running && infos.get(id) === info) infos.delete(id)
+          }
+        }
         catalogError = null
       } catch (error) {
         if (!signal.aborted) catalogError = acpFailure(error)
@@ -123,9 +180,22 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       const token = { id }
       const fiber = ctx.plugin(() => {})
       const session = createAcpSession(fiber.ctx.extend({ [scopeId]: token }), signal, agent.id, info, (latest, observed) => {
-        if (bindings.get(id)?.token !== token) return
-        if (remember(id, latest, observed)) publish()
+        if (bindings.get(id)?.token !== token || !infos.has(id)) return
+        const { log, ...state } = observed
+        if (log) updateHistory(log)
+        if (latest?.running) state.running = true
+        if (remember(id, latest, state)) publish()
       }, open)
+      const updateHistory = attachAcpHistory(session.binding, capabilities, (op, fields) => action(id, op, fields),
+        () => setArchived(id, false))
+      session.binding.session.rename = async title => {
+        try {
+          await action(id, 'rename', { title })
+          return { ok: true }
+        } catch (error) {
+          return { ok: false, error: acpFailure(error) }
+        }
+      }
       record = { ...session, fiber, token, connections: 0 }
       bindings.set(id, record)
     }
@@ -166,20 +236,27 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     if (token && bindings.get(token.id)?.token === token) return token.id
   }
 
-  async function create({ cwd, workspaceId, sessionId } = {}) {
+  async function create({ cwd, workspaceId, sessionId, additionalDirectories = [] } = {}) {
     const directory = cwd ?? workspaceList.getSnapshot().items.find(row => row.workspaceId === workspaceId)?.path
     if (!directory) throw new Error('请先选择新会话的工作目录。')
-    const blank = id => infos.get(id)?.blank && infos.get(id).cwd === directory
+    const roots = capabilities.getSnapshot()?.sessionCapabilities?.additionalDirectories
+      ? [...new Set(additionalDirectories.filter(path => path !== directory && isAbsoluteWorkspacePath(path)))] : []
+    const key = JSON.stringify([directory, roots])
+    const blank = id => infos.get(id)?.blank && !isArchived(id) && infos.get(id).cwd === directory
+      && JSON.stringify(infos.get(id).additionalDirectories ?? []) === JSON.stringify(roots)
     const existing = blank(sessionId) ? sessionId : list.getSnapshot().ids.find(blank)
     if (existing) return existing
-    let work = creating.get(directory)
+    let work = creating.get(key)
     if (!work) {
-      work = acpRequest('action', {}, signal, { agentId: agent.id, action: 'new', cwd: directory }).then(({ session }) => {
+      const defaults = acpDefaults(agent.id).selections.getSnapshot()
+      work = acpRequest('action', {}, signal, { agentId: agent.id, action: 'new', cwd: directory,
+        ...(Object.keys(defaults).length && { defaults }),
+        ...(roots.length && { additionalDirectories: roots }) }).then(({ session }) => {
         remember(session.sessionId, session, { blank: true })
         publish()
         return session.sessionId
-      }).finally(() => creating.delete(directory))
-      creating.set(directory, work)
+      }).finally(() => creating.delete(key))
+      creating.set(key, work)
     }
     return work
   }
@@ -191,9 +268,42 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     sessionOf: scope => bindings.get(scopeOf(scope))?.binding.session,
     subagentAddress: () => undefined,
     refreshProjections: async () => {},
-    searchResultLimit: 0,
-    search: async () => ({ ok: true, value: { items: [], hasMore: false } }),
-    fork: unavailable,
+    searchResultLimit,
+    async search(query, requestSignal, filter = 'default') {
+      try {
+        const combined = requestSignal ? AbortSignal.any([requestSignal, signal]) : signal
+        const nativeArchive = acpHistorySupport(capabilities.getSnapshot()).archive
+        const result = await acpRequest('action', {}, combined, {
+          agentId: agent.id, action: 'search', query, filter, ...(!nativeArchive && { archived: archived.getSnapshot() }),
+        })
+        let changed = false
+        const items = []
+        for (const { sessionId, snippet, info } of result.items) {
+          if (info && !infos.has(sessionId)) changed = remember(sessionId, info) || changed
+          if (filter === 'show' || isArchived(sessionId) === (filter === 'only')) items.push({ sessionId, snippet })
+        }
+        if (changed) publish()
+        return { ok: true, value: { items, hasMore: result.hasMore } }
+      } catch (error) {
+        return { ok: false, error: acpFailure(error) }
+      }
+    },
+    async fork({ sessionId, atSeq, onCreated }) {
+      const anchor = atSeq === undefined ? undefined : sessions.binding(sessionId)?.session.turnAtEnd(atSeq)
+      if (atSeq !== undefined && !anchor) throw new Error('此轮没有可用的分支位置。')
+      const { session } = await action(sessionId, 'fork', anchor)
+      onCreated?.(session.sessionId)
+      return session.sessionId
+    },
+    async deleteSession(id) {
+      await action(id, 'delete')
+      bindings.get(id)?.disconnect()
+      infos.delete(id)
+      toggle(pinned, id, false)
+      toggle(archived, id, false)
+      receipts.update(state => { delete state[id] })
+    },
+    mark, unreadIds, receipts,
     async using(target, options, operation) {
       const reference = retain(target, options)
       try {
@@ -206,7 +316,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   }
   const workspaces = {
     list: workspaceList, initializeDefault: async () => undefined,
-    create: chosenDirectories ? async ({ path }) => {
+    async create({ path }) {
       if (typeof path !== 'string' || !isAbsoluteWorkspacePath(path)) throw new Error('请先选择新会话的工作目录。')
       const previous = chosenDirectories.getSnapshot()
       if (!previous.includes(path)) {
@@ -214,9 +324,27 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
         publish()
       }
       return workspaceList.getSnapshot().items.find(row => row.path === path)
-    } : unavailable,
-    rename: unavailable, delete: unavailable, insertBefore: unavailable,
-    archiveSession: unavailable, unarchiveSession: unavailable, pinSession: unavailable, unpinSession: unavailable,
+    },
+    async rename(path, title) {
+      titles.set({ ...titles.getSnapshot(), [path]: title })
+      publish()
+      return workspaceList.getSnapshot().items.find(row => row.path === path)
+    },
+    async delete(path) {
+      titles.update(state => { delete state[path] })
+      toggle(chosenDirectories, path, false)
+    },
+    archiveSession: id => setArchived(id, true),
+    unarchiveSession: id => setArchived(id, false),
+    pinSession: async id => toggle(pinned, id, true),
+    unpinSession: async id => toggle(pinned, id, false),
+  }
+  // 无活动会话时原生目录也能在别处变化，重新聚焦后立即核对。
+  if (typeof window !== 'undefined') {
+    const update = () => { if (document.visibilityState === 'visible') void refresh().catch(() => {}) }
+    window.addEventListener('focus', update, { signal })
+    const timer = setInterval(update, 30000)
+    signal.addEventListener('abort', () => clearInterval(timer), { once: true })
   }
   if (nativeWorkspaces) ctx.effect(() => nativeWorkspaces.list.subscribe(publish))
   return {

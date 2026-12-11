@@ -16,7 +16,7 @@ import { replaceMethod } from './replace-method.js'
 const overlay = 'conversation.input.overlay'
 const modeSlot = 'conversation.input.plan'
 const locale = 'codex.commands'
-const copy = {
+export const commandLabels = {
   zh: {
     status: '会话状态', 'status.description': '查看会话配置和上下文占用',
     goal: '目标', 'goal.description': '将下一条输入提交为 Codex 目标',
@@ -107,9 +107,26 @@ function CommandDialog({ commandRequest, session, threadId, ...props }) {
     key={`${session.sessionId}:${request.command}`} onClose={onClose} />
 }
 
+/** 和右键菜单使用同一动作及弹窗，沿用所属来源的改名权限检查。 */
+export async function openRenameMenu(scope, sessionId) {
+  const summary = scope.sessions.list.getSnapshot().byId[sessionId]
+  const menu = scope.contextMenus.resolve({ kind: 'session', value: { sessionId, displayTitle: summary?.displayTitle ?? '' } })
+  try {
+    const findRename = () => menu.source.getSnapshot().find(item => item.commandId === 'session.rename')
+    let action = findRename()
+    if (!action) {
+      await menu.ready
+      action = findRename()
+    }
+    if (action) menu.select(action.id)
+  } finally {
+    menu.dispose()
+  }
+}
+
 /** 给 DSH 原生命令菜单贡献 Codex 命令，按触发命令时的会话 ID 执行。 */
 export function installCommands(ctx, nativeThreadId = id => id, aggregate = false) {
-  ctx.effect(() => ctx.locale.register(locale, copy))
+  ctx.effect(() => ctx.locale.register(locale, commandLabels))
   const t = ctx.locale.bind(locale)
   installGoalBar(ctx, t, nativeThreadId)
   installComposerModeLabel(ctx)
@@ -171,22 +188,7 @@ export function installCommands(ctx, nativeThreadId = id => id, aggregate = fals
         name: 'rename', icon: IconEditOutlineRegular,
         available: session => available(session)
           && scope.remoteAccess.source('session', session.sessionId, 'session/rename').getSnapshot(),
-        async run({ sessionId }) {
-          const summary = sessions.list.getSnapshot().byId[sessionId]
-          const menu = scope.contextMenus.resolve({ kind: 'session', value: { sessionId, displayTitle: summary?.displayTitle ?? '' } })
-          try {
-            // 和右键菜单使用同一动作及弹窗，也沿用原生的改名权限检查。
-            const findRename = () => menu.source.getSnapshot().find(item => item.commandId === 'session.rename')
-            let action = findRename()
-            if (!action) {
-              await menu.ready
-              action = findRename()
-            }
-            if (action) menu.select(action.id)
-          } finally {
-            menu.dispose()
-          }
-        },
+        run: ({ sessionId }) => openRenameMenu(scope, sessionId),
       },
     ]
     scope.effect(() => {

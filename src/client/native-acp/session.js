@@ -1,6 +1,9 @@
 import { MutableSessionEventSource } from '@deepseek-ai/dsh-api-session-controller/src/client/contract/events.ts'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
+import { rememberAcpOptions } from './defaults.js'
+import { acpAttachments } from './content.js'
+import { acpProjections } from './projections.js'
 import { projectAcpEvents } from './events.js'
 import { acpRequest, watchAcpSession } from './transport.js'
 
@@ -41,6 +44,9 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open)
   const eventSource = new MutableSessionEventSource()
   const acpPermissions = createSnapshotStore([])
   const acpConfigOptions = createSnapshotStore([])
+  const projections = new Map(['todos', 'inbox', 'goal', 'contextPressure'].map(name => [name, createSnapshotStore(name === 'goal' ? null : undefined)]))
+  let attachments = new Map()
+  let plans = new Map()
   const state = createSnapshotStore({
     sessionId, blank, running: false, subagent: null, removed: false, pendingSubmissions: [],
     openState: 'loading', openError: null, hasMore: false, historyWasPartial: false, loadingOlder: false,
@@ -78,9 +84,15 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open)
     retire(requestId, observed)
   }
 
-  function receive(snapshot) {
+  async function receive(snapshot, signal) {
     const { status, log, permissions, configOptions, error, acceptedRequestIds } = snapshot
     if (snapshot.info?.sessionId !== sessionId || !Array.isArray(log)) return
+    const images = await acpAttachments(log, snapshot.queue ?? [], signal, attachments)
+    if (signal.aborted) return
+    const entries = projectAcpEvents(log, status, agentId, images, cwd)
+    const projected = acpProjections(snapshot, images)
+    attachments = images
+    plans = new Map(entries.flatMap(({ event }) => event.data.acpPlan ? [[event.data.message.id, event.data.acpPlan]] : []))
     hostRunning = status === 'running'
     const received = new Set(acceptedRequestIds)
     for (const entry of log) {
@@ -97,18 +109,32 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open)
       sending = undefined
       for (const [id, item] of submissions) { if (item.accepted) retire(id, failed) }
     }
-    eventSource.replace(projectAcpEvents(log, status, agentId), false)
+    projections.get('inbox').set(projected.inbox)
+    projections.get('todos').set(projected.todos)
+    projections.get('contextPressure').set(projected.contextPressure)
+    projections.get('goal').set(projected.goalState)
     acpPermissions.set(permissions ?? [])
     acpConfigOptions.set(configOptions ?? [])
+    rememberAcpOptions(agentId, configOptions ?? [])
     publishInput(next => {
-      next.blank &&= !log.length
+      next.blank &&= !entries.length
+      next.acpManagement = snapshot.acpManagement
+      next.acpCapabilities = snapshot.capabilities
+      next.commands = snapshot.commands ?? []
+      next.goal = projected.goal
+      next.goalRevision = projected.goalRevision
+      next.tier = snapshot.tier
+      next.usage = projected.usage
+      next.queuePaused = snapshot.queuePaused && snapshot.queue?.length > 0
+      next.archived = snapshot.info.archived === true
       next.openState = status === 'opening' ? 'loading'
         : status === 'unavailable' && !log.length ? 'error' : 'open'
       next.openError = next.openState === 'error' ? acpFailure(error ?? 'ACP 会话不可用。') : null
       next.lastAgentError = error ? acpFailure(error).message : null
     })
     const snapshotState = state.getSnapshot()
-    publish(snapshot.info, { running: snapshotState.running, blank: snapshotState.blank })
+    publish(snapshot.info, { running: snapshotState.running, blank: snapshotState.blank, log })
+    eventSource.replace(entries, false)
     if (status !== 'opening') ready.resolve(binding)
   }
 
@@ -167,10 +193,24 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open)
 
   const session = {
     sessionId, getSnapshot: state.getSnapshot, subscribe: state.subscribe,
-    projections: { faceOf: () => absentProjection },
+    projections: { faceOf: key => projections.get(key) ?? absentProjection },
+    planMarkdown: (_, id) => plans.get(id),
+    readPlanMarkdown: async (_, id) => plans.get(id),
+    manage: (input, signal) => action('manage', { input }, signal),
+    readStatus: signal => action('status', {}, signal),
+    changeGoal(operation, objective) {
+      if (state.getSnapshot().acpCapabilities?.grok) {
+        const command = '/goal ' + (operation === 'set' ? objective : operation)
+        return session.prompt([{ type: 'text', text: command }], 'queue')
+      }
+      return control('goal', { operation, objective })
+    },
+    nativeId: sessionId,
+    commandDialog: createSnapshotStore(null),
     acpPermissions,
     acpConfigOptions,
     replyPermission: (requestId, optionId) => control('permission', { requestId, optionId }),
+    replyForm: (requestId, answer) => action('permission', { requestId, answer }),
     setConfigOption: (configId, value) => control('config', { configId, value }),
     cancel: () => control('cancel'),
     beginSubmission({ mode, text, attachments, onAccept, onRetire }) {
@@ -178,25 +218,26 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open)
       const retry = attachments.length === 0 && receipts.get(key)
       const requestId = retry && retry !== sending ? retry.requestId : randomUUID()
       submissions.set(requestId, { echo: { requestId, time: Date.now(), text, attachments,
-        placement: mode === 'steer' ? 'steering' : 'transcript' }, onAccept, onRetire })
+        placement: mode === 'steer' ? 'steering' : hostRunning ? 'queued' : 'transcript' }, onAccept, onRetire })
       return { requestId, abandon: () => retire(requestId, failed) }
     },
     async prompt(content, mode, signal, requestId = randomUUID()) {
-      const key = JSON.stringify(content)
+      const blocks = content.map(part => part.type === 'image'
+        ? { type: 'image', data: part.data, mimeType: part.mimeType ?? part.mediaType } : part)
+      const key = JSON.stringify(blocks)
       const retry = receipts.get(key)
       const receipt = retry ?? { requestId, confirmation: Promise.withResolvers(), observed: false }
       let attempted = false
       try {
-        if (!content.every(part => part.type === 'text')) throw new Error('此 ACP 会话目前只接受文本。')
         signal?.throwIfAborted()
         ownerSignal.throwIfAborted()
-        if (mode !== 'steer' && receipt.observed) return completePrompt(key, receipt, retry)
-        if (hostRunning || sending !== undefined || mode === 'steer') throw new Error('请等待当前 ACP 轮次结束。')
+        if (receipt.observed) return completePrompt(key, receipt, retry)
+        if (sending !== undefined) throw new Error('请等待当前消息确认。')
         receipts.set(key, receipt)
         sending = receipt
         publishInput(next => { next.promptError = null; next.promptAttempted = true })
         attempted = true
-        const submitting = action('prompt', { content, requestId: receipt.requestId }, signal)
+        const submitting = action('prompt', { content: blocks, requestId: receipt.requestId, ...(mode === 'steer' && { mode }) }, signal)
         const result = await Promise.race([submitting, receipt.confirmation.promise])
         if (!receipt.observed && result?.accepted !== true) throw new TypeError('Agent 暂未确认接收消息。')
         return completePrompt(key, receipt, retry)
@@ -217,8 +258,11 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open)
       }
     },
     rename: async () => unsupported(),
-    readAttachment: async () => unsupported(),
-    updateQueue: async () => unsupported(),
+    async readAttachment({ attachmentId }) {
+      const value = attachments.get(attachmentId)
+      return value ? { ok: true, value: { attachment: value.attachment, data: value.data } } : unsupported()
+    },
+    updateQueue: (itemId, change) => control('queue', { itemId, change }),
     command: async () => ({ ok: true, value: { matched: false } }),
     loadOlder: ignore,
     loadThrough: ignore,

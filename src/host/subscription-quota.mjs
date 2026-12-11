@@ -2,13 +2,13 @@ import { addAbortListener } from 'node:events'
 import { isDeepStrictEqual } from 'node:util'
 import { acpAgentBrand } from '../shared/acp-presets.js'
 import { liveQuotaWindows, nextQuotaReset, staleQuotaMs } from '../shared/account-quota.js'
-import { readSubscriptionQuota } from './subscription-quota-providers.mjs'
+import { acpQuotaWindows, readSubscriptionQuota } from './subscription-quota-providers.mjs'
 
 const refreshMs = 60_000
 const emptyQuota = { windows: [], retryAt: null }
 
 /** 额度随来源的启动配置隔离。页面离开时，共用中的查询仍可为其他页面完成。 */
-export function createSubscriptionQuota(subprocess, ownerSignal, requestGrokBilling) {
+export function createSubscriptionQuota(subprocess, ownerSignal, requestGrokBilling, readAcpQuota) {
   let state
 
   function configure(startup) {
@@ -32,7 +32,7 @@ export function createSubscriptionQuota(subprocess, ownerSignal, requestGrokBill
     const listener = addAbortListener(signal, () => reject(signal.reason))
     try {
       const windows = await Promise.race([
-        readSubscriptionQuota(subprocess, record.startup, signal, requestGrokBilling), promise,
+        readSubscriptionQuota(subprocess, record.startup, signal, requestGrokBilling, readAcpQuota), promise,
       ])
       signal.throwIfAborted()
       record.windows = windows
@@ -59,5 +59,13 @@ export function createSubscriptionQuota(subprocess, ownerSignal, requestGrokBill
     return state.pending = refresh(state)
   }
 
-  return { configure, read }
+  function observe(status) {
+    if (!state || ownerSignal.aborted) return
+    const windows = acpQuotaWindows(status)
+    if (!windows.length) return
+    const now = Date.now()
+    Object.assign(state, { windows, updatedAt: now, stale: false, retryAt: Math.min(now + refreshMs, nextQuotaReset(windows, now)) })
+  }
+
+  return { configure, read, observe }
 }

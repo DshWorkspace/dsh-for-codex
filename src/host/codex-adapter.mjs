@@ -9,11 +9,12 @@ import { createVisualizeRoute, visualizeMaxBytes } from './visualize-preview.mjs
 import { createFileReferenceRoute } from './file-references.mjs'
 import { createSessionExportRoute } from './session-export.mjs'
 import { installCodexSchedule } from './schedule-for-codex.mjs'
-import { resolveWorkspaceFileScope } from './workspace-paths.mjs'
+import { acpScopePrefix } from '../shared/acp-files.js'
+import { resolveAcpFileScope, resolveWorkspaceFileScope } from './workspace-paths.mjs'
 import { codexFileScopePrefix } from '../shared/dual-web-entry.js'
 
 /** 在同一 Host 插件作用域装配 Codex 服务及其共享提交队列。 */
-export async function installCodexHost(ctx, signal, profile, standalone, register, codexAvailable) {
+export async function installCodexHost(ctx, signal, profile, standalone, register, codexAvailable, acpAvailable, getAcpRuntime) {
   // 保留已有 Profile 的偏好和索引，数据目录名独立于插件 ID。
   const cacheDirectory = process.env.DSH_CODEX_CACHE_DIR ?? (profile && join(profile.dir, 'dsh-codex'))
   const loadSessionMedia = async () => {
@@ -23,7 +24,9 @@ export async function installCodexHost(ctx, signal, profile, standalone, registe
     ])
     return createSessionMediaReferences(fileSystem)
   }
+  const readAcpFileScope = id => resolveAcpFileScope(id, acpAvailable() ? getAcpRuntime() : undefined)
   const readWorkspace = async (threadId, operationSignal = signal) => {
+    if (threadId.startsWith(acpScopePrefix)) return readAcpFileScope(threadId)?.workspaceRoot
     const { thread } = await readCodex('thread/read', { threadId }, process.env.DSH_CODEX_SOCKET,
       AbortSignal.any([operationSignal, signal]))
     return thread.cwd
@@ -33,17 +36,17 @@ export async function installCodexHost(ctx, signal, profile, standalone, registe
     // 独立实例通过会话头适配原生文件服务。无法解析的草稿保持无作用域，避免退回默认目录。
     ctx.provide('sessions', { get: () => undefined })
     ctx.provide('sessionPersistence', { async stat(id) {
-      const files = await readCodexFileScope(id)
+      const files = id.startsWith(acpScopePrefix) ? readAcpFileScope(id) : await readCodexFileScope(id)
       if (files) return { header: { cwd: files.workspaceRoot } }
     } })
     ctx.provide('sandboxPolicy', { workspaceRoot: process.cwd() })
   }
   const submit = createThreadSubmissionQueue()
-  installCodexSchedule(ctx, register, submit, signal)
+  installCodexSchedule(ctx, register, submit, signal, getAcpRuntime, acp => acp ? acpAvailable() : codexAvailable())
   const terminalOwners = createSidebarTerminalOwners()
   ctx.inject(['typert', 'subprocess', 'sandboxPolicy'], scope => installCodexSidebarTerminals(scope, {
     owners: terminalOwners,
-    available: codexAvailable,
+    available: id => id.startsWith(acpScopePrefix) ? Boolean(readAcpFileScope(id)) : codexAvailable(),
     readWorkspace,
     // 与首发共享草稿的提交顺序，两个动作可以用同一选择创建并复用 Git 检出。
     resolveDraftWorktree: (draftId, cwd, selection, signal) => submit(draftId, () => resolveWorktreeCwd(cwd, selection, signal)),
@@ -73,11 +76,14 @@ export async function installCodexHost(ctx, signal, profile, standalone, registe
     if (!standalone && workspaceFileScope) {
       // 来源标记只用于浏览器的 Codex 文件请求，原生 DSH 会话继续按自己的规则解析。
       scope.typert.lookups.configure('workspaceFileScope', sessionId => {
+        if (sessionId.startsWith(acpScopePrefix)) return readAcpFileScope(sessionId)
         if (!sessionId.startsWith(codexFileScopePrefix)) return workspaceFileScope.resolve(sessionId)
         if (codexAvailable()) return readFileScope(sessionId.slice(codexFileScopePrefix.length))
       })
     }
-    const references = createFileReferenceRoute(readFileScope, cwd => new WorkspaceFileSearch(cwd, searchConfig), signal)
+    const search = cwd => new WorkspaceFileSearch(cwd, searchConfig)
+    const references = createFileReferenceRoute(readFileScope, search, signal)
+    register(createFileReferenceRoute(readAcpFileScope, search, signal, 'acp'), scope)
     const preview = createVisualizeRoute(async (threadId, path, signal) => {
       const files = await readFileScope(threadId)
       if (!files) throw new Error('找不到 Visualize 引用的工作区。')

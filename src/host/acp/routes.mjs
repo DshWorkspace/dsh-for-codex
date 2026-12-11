@@ -4,8 +4,17 @@ import { isDeepStrictEqual } from 'node:util'
 import { methods } from '@agentclientprotocol/sdk'
 import { acpAgentMetadata, acpAgentSource } from '../acp-configuration.mjs'
 import { createSubscriptionQuota } from '../subscription-quota.mjs'
-import { AcpSession, acpSessionInfo } from './session.mjs'
+import { AcpSession } from './session.mjs'
 import { AcpHostError, openAcpTransport, publicAcpError } from './transport.mjs'
+
+import { isAcpSessionContext } from '../../shared/acp-files.js'
+import { createAcpSchedule } from './schedule.mjs'
+import { createAcpHistory } from './history.mjs'
+import { createAcpFiles } from './files.mjs'
+import { cancelledInteraction } from './interactions.mjs'
+import { manageAcpSession } from './management.mjs'
+import { promptBlocks } from './turns.mjs'
+import { grokRequest } from './extensions.mjs'
 
 const prefix = '/api/acp/'
 const encoder = new TextEncoder()
@@ -24,7 +33,12 @@ function directory(value) {
   return value
 }
 
-function sessionStream(session, signal) {
+// 嵌入的其他会话正文仅发送给 Agent，浏览器保留原消息中的引用链接。
+function publicBlock(key, value) {
+  return isAcpSessionContext(value) ? { type: 'resource', resource: { uri: value.resource.uri } } : value
+}
+
+function sessionStream(session, signal, stop) {
   let dispose
   let flush
   return new Response(new ReadableStream({
@@ -42,7 +56,7 @@ function sessionStream(session, signal) {
         if (sentRevision === snapshot.revision) return
         sentRevision = snapshot.revision
         // 掉线帧须送达并结束当前流，即使读端尚未取完上个快照。
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(snapshot)}\n\n`))
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(snapshot, publicBlock)}\n\n`))
         if (reconnect) close()
       }
       const close = () => { dispose(); controller.close() }
@@ -53,6 +67,7 @@ function sessionStream(session, signal) {
       heartbeat.unref()
       dispose = () => {
         unsubscribe()
+        stop()
         clearInterval(heartbeat)
         signal.removeEventListener('abort', close)
       }
@@ -76,6 +91,7 @@ function createAgent(ownerSignal, subprocess, remove) {
   let startup
   let current
   let pendingWrites = 0
+  const history = createAcpHistory({ records, discovered, session, connect, write, ownerSignal })
   const quota = createSubscriptionQuota(subprocess, ownerSignal, async signal => {
     // 旧轮次可以留在旧进程完成，但其账户数据不能交给新配置。
     if (outdated()) throw new AcpHostError('Agent 启动配置正在切换。', 503)
@@ -83,6 +99,11 @@ function createAgent(ownerSignal, subprocess, remove) {
     await transport.ready
     signal.throwIfAborted()
     return transport.agent.request('_x.ai/billing', {}, { cancellationSignal: signal })
+  }, async signal => {
+    if (!current || outdated()) return
+    const { transport } = current
+    if (!(await transport.ready).quota) return
+    return transport.agent.request('quota/status', {}, { cancellationSignal: signal })
   })
 
   function assertEnabled() {
@@ -94,7 +115,7 @@ function createAgent(ownerSignal, subprocess, remove) {
   }
 
   function runningSessions() {
-    return Array.from(records.values()).filter(record => record.running)
+    return Array.from(records.values()).filter(record => record.busy)
   }
 
   function busy() {
@@ -117,8 +138,8 @@ function createAgent(ownerSignal, subprocess, remove) {
     startup = undefined
     if (next && next.enabled !== false) {
       source = acpAgentSource(next)
-      const { command, args = [], env = {} } = next
-      startup = { command, args, env }
+      const { command, args = [], env = {}, mcpServers } = next
+      startup = { command, args, env, ...(mcpServers && { mcpServers }) }
     }
     quota.configure(startup)
     reconcileTransport()
@@ -127,15 +148,45 @@ function createAgent(ownerSignal, subprocess, remove) {
   function connect() {
     assertEnabled()
     if (current) return current.transport
-    const transport = openAcpTransport(subprocess, startup, ownerSignal, ({ sessionId, update }) => {
-      const session = records.get(sessionId)
-      if (session?.transport === transport) session.update(update)
-    }, (params, signal) => {
-      const session = records.get(params.sessionId)
-      if (session?.transport === transport) return session.requestPermission(params, signal)
-      return { outcome: { outcome: 'cancelled' } }
+    const children = new Map()
+    const creating = new Map()
+    function notify(method, params) {
+      if (!params) return
+      if (method === 'quota/status_update') return !outdated() && quota.observe(params)
+      const { sessionId } = params
+      const parent = children.get(sessionId) ?? sessionId
+      let update = params.update
+      if (method === '_x.ai/queue/changed') update = { ...params, sessionUpdate: 'queue_changed' }
+      if (method === '_x.ai/session/interjection') update = { ...params, sessionUpdate: 'interjection' }
+      if (method === '_x.ai/models/update') {
+        for (const item of records.values()) {
+          if (item.transport === transport) item.modelsChanged(params.modelState ?? params)
+        }
+        return
+      }
+      if (update?.sessionUpdate === 'subagent_update' && update.sessionId) children.set(update.sessionId, parent)
+      if (update?.sessionUpdate === 'subagent_spawned' && update.subagentSessionId) children.set(update.subagentSessionId, parent)
+      if (parent !== sessionId && update) update = { ...update, childSessionId: sessionId }
+      if (history.notify(transport, method, { ...params, sessionId: parent, update })) return
+      const record = records.get(parent)
+      if (method === 'elicitation/complete') {
+        if (record?.transport === transport) record.completeElicitation(params.elicitationId)
+        return
+      }
+      if (!update?.sessionUpdate) return
+      if (record?.transport === transport) record.update(update)
+      else if (current?.creating) {
+        // 命令或配置可能先于 session/new 回执到达，按原生 ID 暂存至对应新会话登记。
+        if (!creating.has(parent)) creating.set(parent, [])
+        creating.get(parent).push(update)
+      }
+    }
+    const transport = openAcpTransport(subprocess, startup, ownerSignal, notify, (method, params, signal) => {
+      const session = records.get(children.get(params?.sessionId) ?? params?.sessionId)
+      if (session?.transport === transport) return session.requestPermission(method, params, signal)
+      return cancelledInteraction(method)
     })
-    current = { transport, startup }
+    current = { transport, startup, creating: 0, updates: creating }
     transport.signal.addEventListener('abort', () => {
       const retired = current?.transport !== transport
       if (!retired) current = undefined
@@ -171,26 +222,9 @@ function createAgent(ownerSignal, subprocess, remove) {
     const capabilities = await transport.ready
     if (!startup) return listDraining(cwd)
     const sessions = new Map()
-    if (capabilities.sessionCapabilities?.list != null) {
-      const cursors = new Set()
-      let cursor
-      do {
-        signal.throwIfAborted()
-        const page = await transport.agent.request(methods.agent.session.list, {
-          ...(cwd !== undefined && { cwd }), ...(cursor && { cursor }),
-        }, { cancellationSignal: signal })
-        if (!startup) return listDraining(cwd)
-        for (const row of page.sessions) {
-          const info = acpSessionInfo(row)
-          discovered.set(info.sessionId, info)
-          if (!sessions.has(info.sessionId)) sessions.set(info.sessionId, info)
-          records.get(info.sessionId)?.updateInfo(info)
-        }
-        cursor = page.nextCursor
-        if (cursors.has(cursor)) throw new AcpHostError('ACP Agent 返回了重复的会话分页游标。')
-        if (cursor) cursors.add(cursor)
-      } while (cursor)
-    }
+    const rows = await history.list(transport, cwd, signal)
+    if (!startup) return listDraining(cwd)
+    for (const row of rows) sessions.set(row.sessionId, row)
     for (const record of records.values()) {
       const { sessionId, cwd: sessionCwd } = record.info
       if (sessions.has(sessionId) || (record.created && (cwd === undefined || cwd === sessionCwd))) {
@@ -217,39 +251,58 @@ function createAgent(ownerSignal, subprocess, remove) {
     }
   }
 
-  function create(cwd, signal) {
+  function create(cwd, signal, additionalDirectories, defaults) {
     return write(signal, async transport => {
       const capabilities = await transport.ready
       signal.throwIfAborted()
       // 一旦发送 session/new，即使浏览器断开也保留 Agent 创建成功的原生会话。
-      const response = await transport.agent.request(methods.agent.session.new, { cwd, mcpServers: [] })
-      transport.signal.throwIfAborted()
-      const record = session(response.sessionId, cwd, true)
-      record.useNewSession(transport, response, capabilities)
-      return record.info
+      const input = { cwd, mcpServers: transport.mcpServers(capabilities) }
+      if (capabilities.grok) input._meta = { askUserQuestion: true }
+      if (additionalDirectories?.length) {
+        if (!capabilities.sessionCapabilities?.additionalDirectories) throw new AcpHostError('Agent 不支持附加目录。', 409)
+        input.additionalDirectories = additionalDirectories.map(directory)
+      }
+      const connection = current
+      connection.creating++
+      try {
+        const response = await transport.agent.request(methods.agent.session.new, input)
+        transport.signal.throwIfAborted()
+        const record = session(response.sessionId, cwd, true)
+        if (input.additionalDirectories) record.info.additionalDirectories = input.additionalDirectories
+        record.useNewSession(transport, response, capabilities)
+        for (const update of connection.updates.get(response.sessionId) ?? []) record.update(update)
+        if (defaults) await record.applyDefaults(defaults)
+        return record.info
+      } finally {
+        if (!--connection.creating) connection.updates.clear()
+      }
     })
   }
 
-  function watch(record) {
+  function watch(record, signal) {
     if (!startup) {
-      if (!record.running) assertEnabled()
+      if (!record.busy) assertEnabled()
       return
     }
     try {
-      Promise.resolve(record.open(connect())).catch(() => { /* 会话状态已经记录协议失败。 */ })
+      void history.watch(record, signal).catch(error => {
+        if (!signal.aborted && record.snapshot.status === 'opening') record.disconnect(error)
+      })
     } catch (error) {
       // spawn 同步错误也要转为会话状态，保留已打开的 SSE。
       record.disconnect(error)
     }
   }
 
-  return { setConfiguration, session, create, list, watch, write, quota: quota.read,
+  return { setConfiguration, session, create, list, watch, write, history, quota: quota.read,
+    info: id => startup && (records.get(id)?.created || discovered.has(id)) ? records.get(id)?.info ?? discovered.get(id) : undefined,
+    snapshot: id => startup && (records.get(id)?.created || discovered.has(id)) ? records.get(id)?.snapshot : undefined,
     get drainingSource() { return !startup && busy() ? source : undefined },
   }
 }
 
 /** 通过 DSH 同源路由公布 Agent 名称及原生操作。订阅提供 Host 保存的完整列表和解除订阅函数。 */
-export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgents) {
+export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgents, attachments, referenceTools) {
   const runtimes = new Map()
   let summaries = []
   function setAgents(configurations) {
@@ -305,7 +358,11 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
     }
   }
 
+  const workspace = (agentId, sessionId) => runtimes.get(agentId)?.info(sessionId)?.cwd
+  const snapshot = (agentId, sessionId) => runtimes.get(agentId)?.snapshot(sessionId)
+  const files = createAcpFiles(attachments, workspace, ownerSignal, snapshot, referenceTools, agent)
   const routes = [
+    ...files.routes,
     route('agents', 'GET', () => json({ agents: summaries })),
     route('quota', 'GET', async request => {
       const { searchParams } = new URL(request.url)
@@ -320,14 +377,17 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
       const query = new URL(request.url).searchParams
       const source = agent(query.get('agentId'))
       const record = source.session(required(query.get('sessionId'), '缺少 ACP 会话 ID。'), query.get('cwd') ?? undefined)
-      source.watch(record)
-      return sessionStream(record, signal)
+      const watch = new AbortController()
+      source.watch(record, AbortSignal.any([signal, watch.signal]))
+      return sessionStream(record, signal, () => watch.abort())
     }),
     route('action', 'POST', async (request, signal) => {
-      const { agentId, action, sessionId, cwd, content, requestId, optionId, configId, value } =
-        await request.json().catch(() => null) ?? {}
+      const body = await request.json().catch(() => null) ?? {}
+      const { agentId, action, sessionId, cwd, content, requestId, optionId, configId, value } = body
       const source = agent(agentId)
-      if (action === 'new') return json({ session: await source.create(directory(cwd), signal) })
+      if (action === 'new') return json({ session: await source.create(directory(cwd), signal, body.additionalDirectories, body.defaults) })
+      const prepare = blocks => files.references(agentId, sessionId, blocks, source.snapshot(sessionId)?.capabilities ?? {}, signal)
+      if (source.history.handles(action)) return json(await source.history.action(body, signal, prepare))
       const record = source.session(required(sessionId, '缺少 ACP 会话 ID。'), cwd)
       switch (action) {
         case 'prompt':
@@ -335,22 +395,53 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
           if (!Array.isArray(content) || !content.length
             || content.some(block => typeof block?.type !== 'string')) throw new AcpHostError('缺少有效的 ACP 输入。', 400)
           if (!record.receipt(requestId, content)) {
-            await source.write(signal, async transport => {
-              await record.open(transport)
+            await source.history.use(record, signal, async () => {
               signal.throwIfAborted()
-              record.prompt(requestId, content)
+              const blocks = await promptBlocks(content, record.capabilities, files, agentId, sessionId, signal)
+              signal.throwIfAborted()
+              await record.prompt(requestId, blocks, body.mode === 'steer' ? 'steer' : 'queue', content)
             })
           }
           break
         case 'permission':
-          record.settlePermission(required(requestId, '缺少 ACP 审批 ID。'), optionId ?? undefined)
+          record.settlePermission(required(requestId, '缺少 ACP 审批 ID。'), optionId ?? undefined, body.answer)
           break
         case 'cancel':
           await record.cancel()
           break
+        case 'queue':
+        case 'manage':
+        case 'goal':
+        case 'status':
+          if (action === 'manage' && !record.transport && ['skills', 'worktrees', 'plugins'].includes(body.input?.operation)) {
+            if (!source.info(sessionId)) throw new AcpHostError('找不到会话。', 404)
+            return json(await source.write(signal, async transport =>
+              manageAcpSession({ info: record.info, transport, capabilities: await transport.ready,
+                snapshot: record.snapshot }, body.input, signal)))
+          }
+          return json(await source.history.use(record, signal, async transport => {
+            const caps = record.capabilities
+            if (action === 'manage') return manageAcpSession(record, body.input, signal)
+            if (action === 'queue') await record.changeQueue(body.itemId, body.change, prepare)
+            if (action === 'goal') {
+              if (!['set', 'clear'].includes(body.operation) || !caps.goalActions?.includes(body.operation)) {
+                throw new AcpHostError('Agent 未提供此目标操作。', 409)
+              }
+              const objective = body.operation === 'set' ? required(body.objective, '请输入目标。') : undefined
+              await record.changeGoal(body.operation, objective)
+            }
+            if (action === 'status' && caps.grok) {
+              const [info, usage, changes] = await Promise.all(['session/info', 'session/usage', 'hunk-tracker/get-hunks']
+                .map(method => grokRequest(transport, method, { sessionId,
+                  ...(method === 'hunk-tracker/get-hunks' && { source: 'agent' }) }, signal).catch(() => undefined)))
+              const hunks = changes?.hunks?.map(({ path, oldText, newText }) => ({ path, oldText, newText }))
+              return { model: info?.model ?? info?.currentModelId, usage: usage?.usage, hunks,
+                context: info?.context && { used: info.context.used, total: info.context.total } }
+            }
+            return { accepted: true }
+          }))
         case 'config':
-          await source.write(signal, async transport => {
-            await record.open(transport)
+          await source.history.use(record, signal, async () => {
             await record.configure(required(configId, '缺少 ACP 配置项 ID。'), value)
           })
           break
@@ -360,5 +451,5 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
       return json({ accepted: true })
     }),
   ]
-  return { routes, drainingAgents }
+  return { routes, drainingAgents, workspace, snapshot, schedule: createAcpSchedule({ agent, ownerSignal, files }) }
 }

@@ -1,7 +1,8 @@
 import { codexDisplaySessionId, codexNativeSessionId } from './codex-session-id.js'
 
 /** 沿用 DSH 的状态源，Codex 会话的未读以原生回执为准。 */
-export function installUnreadStatus(status, catalog, aggregate = false) {
+export function installUnreadStatus(status, catalog, aggregate = false,
+  owns = id => !aggregate || codexNativeSessionId(id) !== undefined) {
   // 当前 DSH 把同一对象给侧栏和搜索，根 Hook 不允许同名注册。
   const { getSnapshot, subscribe } = status
   let previousStatus
@@ -16,7 +17,7 @@ export function installUnreadStatus(status, catalog, aggregate = false) {
     const unread = new Set(aggregate ? unreadIds.map(codexDisplaySessionId) : unreadIds)
     snapshot = new Map()
     for (const [id, value] of base) {
-      if (aggregate && codexNativeSessionId(id) === undefined) {
+      if (!owns(id)) {
         snapshot.set(id, value)
         continue
       }

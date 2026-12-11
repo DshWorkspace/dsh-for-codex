@@ -1,4 +1,5 @@
-import { CodexFileUploadRuntime, installAggregateCodexFileUpload } from './native-dsh/file-upload.js'
+import { acpWorkspaceIdentity } from './native-acp/workspace-id.js'
+import { CodexFileUploadRuntime, installAggregateCodexFileUpload, installDraftFiles } from './native-dsh/file-upload.js'
 import { installCodexFileScope } from './native-dsh/dual-workspace-files.js'
 import { codexDisplaySessionId, codexNativeSessionId } from './native-dsh/codex-session-id.js'
 import { createHistoryCatalog } from './catalog.js'
@@ -57,6 +58,8 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
     installSidebarBrand(ctx)
     installCodexFileScope(ctx, false, aggregate)
   }
+  const ownsWorkspace = id => ownsSession(id) || aggregate && acpWorkspaceIdentity(id)
+  installDraftFiles(ctx, ownsWorkspace)
   installComposer(ctx, catalog.store, ownsSession)
   const moveSidebarTerminals = installSidebarTerminals(ctx, aggregate)
   const controllers = createCodexControllers(ctx, catalog, installForkFeedback(ctx), moveSidebarTerminals, aggregate, open)
@@ -71,19 +74,13 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
     },
     start() {
       controllers.start()
-      if (standalone && aggregate) {
-        // 极简聚合仍管理 Codex 的定时任务。任务选择器只读取其能够投递的会话。
-        const schedule = ctx.isolate('sessions').isolate('workspaces')
-        schedule.provide('sessions', sessions)
-        schedule.provide('workspaces', workspaces)
-        installCodexSchedule(schedule, signal, open)
-      } else if (!aggregate) installCodexSchedule(ctx, signal, open)
+      installCodexSchedule(ctx, signal, open, aggregate && !standalone)
     },
     installControls(aggregateWorkspaces, sources, draftPicker) {
       installTrajectory(ctx, aggregate)
       installProjectWorkspaces(ctx, catalog, aggregate, aggregateWorkspaces, sources, draftPicker)
       installFileReferences(ctx, catalog.store, aggregate)
-      installWorkspaceLinks(ctx, ownsSession)
+      installWorkspaceLinks(ctx, ownsWorkspace)
       installHistoryDetails(ctx)
       installThreadTitleHistory(ctx)
       installThreadReferences(ctx, catalog, signal, displaySessionId)

@@ -1,3 +1,4 @@
+import { codexSchedulePath } from '../shared/schedule-for-codex.js'
 import pkg from '../../package.json' with { type: 'json' }
 import { installDualWebEntry, installStandaloneAcpEntry } from './dual-web-entry.mjs'
 import { createWebModeRoute, openWebModes } from './web-mode.mjs'
@@ -54,11 +55,18 @@ export async function apply(ctx, { sharedWeb = false, acpAgents = [] } = {}) {
     return mode === 'aggregate' || acpModeAgentId(mode) !== undefined
   }
   if (settings) {
+    const [reference, { formatAcpMarkdown }, { formatSessionMarkdown }] = await Promise.all([
+      ctx.loader.import('@deepseek-ai/dsh-session-reference'),
+      import('../../dist/session-markdown.mjs'),
+      ctx.loader.import('@deepseek-ai/dsh-session-log-export'),
+    ])
+    const referenceTools = { ...reference,
+      render: (snapshot, agentId, context) => formatAcpMarkdown(snapshot, agentId, formatSessionMarkdown, context) }
     ctx.effect(() => ctx.connection.fetch.register(settings.route))
     ctx.inject(['subprocess'], scope => {
       const lifetime = new AbortController()
       const signal = AbortSignal.any([owner.signal, lifetime.signal])
-      const runtime = createAcpRuntime(settings.agents, signal, scope.subprocess, settings.subscribe)
+      const runtime = createAcpRuntime(settings.agents, signal, scope.subprocess, settings.subscribe, ctx.attachments, referenceTools)
       acpRuntime = runtime
       scope.effect(() => () => {
         lifetime.abort()
@@ -70,9 +78,12 @@ export async function apply(ctx, { sharedWeb = false, acpAgents = [] } = {}) {
     })
   }
   const codexAvailable = () => !state || state.preferences.coexist || ['codex', 'aggregate'].includes(unifiedMode())
-  const register = (route, scope = ctx) => registerRoute(state ? {
-    ...route,
-    fetch: request => codexAvailable() ? route.fetch(request) : new Response(null, { status: 404 }),
-  } : route, scope)
-  return installCodexHost(ctx, owner.signal, profile, !state, register, codexAvailable)
+  const register = (route, scope = ctx) => {
+    const available = route.path === codexSchedulePath ? () => codexAvailable() || acpAvailable()
+      : route.path.startsWith('/api/acp/') ? acpAvailable : codexAvailable
+    return registerRoute(state ? {
+      ...route, fetch: request => available() ? route.fetch(request) : new Response(null, { status: 404 }),
+    } : route, scope)
+  }
+  return installCodexHost(ctx, owner.signal, profile, !state, register, codexAvailable, acpAvailable, () => acpRuntime)
 }

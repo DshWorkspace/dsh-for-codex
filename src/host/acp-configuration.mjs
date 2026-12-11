@@ -1,4 +1,5 @@
 import { acpAgentBrand } from '../shared/acp-presets.js'
+import { readMcpServers } from './acp/mcp-servers.mjs'
 
 const sourceId = /^[a-z0-9_-]+$/i
 
@@ -11,7 +12,8 @@ export function readAcpAgents(configured, warn) {
   const ids = new Set(['dsh', 'codex'])
   return configured.flatMap((agent, index) => {
     const { id, name, command, args = [], env = {}, enabled } = agent ?? {}
-    if (typeof id !== 'string' || !sourceId.test(id) || ids.has(id)
+    const mcpServers = readMcpServers(agent?.mcpServers)
+    if (!mcpServers || typeof id !== 'string' || !sourceId.test(id) || ids.has(id)
       || typeof name !== 'string' || !name.trim()
       || typeof command !== 'string' || !command.trim()
       || !Array.isArray(args) || args.some(value => typeof value !== 'string')
@@ -22,7 +24,7 @@ export function readAcpAgents(configured, warn) {
       return []
     }
     ids.add(id)
-    return [{ id, name, command, args, env, ...(enabled !== undefined && { enabled }) }]
+    return [{ id, name, command, args, env, ...(mcpServers.length && { mcpServers }), ...(enabled !== undefined && { enabled }) }]
   })
 }
 

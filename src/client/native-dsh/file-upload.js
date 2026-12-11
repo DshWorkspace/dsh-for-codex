@@ -1,6 +1,7 @@
 import { FileUploadRuntime } from '@deepseek-ai/dsh-client-file-upload/src/client/runtime.ts'
 import { FILE_UPLOAD_ROUTE } from '@deepseek-ai/dsh-client-file-upload/src/protocol.ts'
-import { codexFileUploadRoute } from '../../shared/upload-path.js'
+import { acpWorkspaceIdentity } from '../native-acp/workspace-id.js'
+import { acpFileUploadPath, codexFileUploadRoute } from '../../shared/upload-path.js'
 import { codexNativeSessionId } from './codex-session-id.js'
 import { replaceMethod } from './replace-method.js'
 
@@ -14,7 +15,14 @@ function codexUploadRequest(request, aggregate = false) {
   let search = request.path.slice(uploadPrefix.length)
   if (aggregate) {
     const query = new URLSearchParams(search)
-    const sessionId = codexNativeSessionId(query.get('sessionId'))
+    const displayId = query.get('sessionId')
+    const acp = acpWorkspaceIdentity(displayId)
+    if (acp) {
+      query.set('agentId', acp.agentId)
+      query.set('sessionId', acp.sessionId)
+      return { ...request, path: acpFileUploadPath.slice(1) + '?' + query }
+    }
+    const sessionId = codexNativeSessionId(displayId)
     if (sessionId === undefined) return request
     query.set('sessionId', sessionId)
     search = query.toString()
@@ -40,7 +48,8 @@ export function installAggregateCodexFileUpload(ctx, standalone = false) {
     const runtime = scope.fileUpload
     const { upload, post } = runtime
     const restoreUpload = replaceMethod(runtime, 'upload', function (sessionId, data, ...options) {
-      const body = codexNativeSessionId(sessionId) === undefined ? data : codexUploadBody(data)
+      const external = acpWorkspaceIdentity(sessionId) || codexNativeSessionId(sessionId) !== undefined
+      const body = external ? codexUploadBody(data) : data
       return upload.call(this, sessionId, body, ...options)
     })
     const restorePost = replaceMethod(runtime, 'post', function (request) {
@@ -50,5 +59,20 @@ export function installAggregateCodexFileUpload(ctx, standalone = false) {
       restoreUpload()
       restorePost()
     }
+  }))
+}
+
+/** 初次添加和工作区切换都使用原生的内嵌图片分支，普通文件保持流式暂存和回执。 */
+export function installDraftFiles(ctx, ownsSession) {
+  ctx.inject(['conversation', 'sessions'], scope => scope.effect(() => {
+    const { conversation, sessions } = scope
+    const restores = ['createDrafts', 'rebindDraftFiles'].map(name => {
+      const original = conversation[name]
+      return replaceMethod(conversation, name, function (sessionId, files, uploadImages) {
+        const inline = ownsSession(sessionId) && sessions.binding(sessionId)
+        return original.call(this, sessionId, files, inline ? false : uploadImages)
+      })
+    })
+    return () => restores.forEach(restore => restore())
   }))
 }

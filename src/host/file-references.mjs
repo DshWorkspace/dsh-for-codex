@@ -5,7 +5,7 @@ const maximumWorkspaces = 8
 const refreshInterval = 5_000
 
 /** 从编辑器的工作目录或所属的原生线程索引路径，供 DSH 补全使用。 */
-export function createFileReferenceRoute(readScope, createSearch, ownerSignal) {
+export function createFileReferenceRoute(readScope, createSearch, ownerSignal, source = 'codex') {
   const searches = new Map()
   ownerSignal.addEventListener('abort', () => {
     for (const { search } of searches.values()) search.dispose()
@@ -31,13 +31,13 @@ export function createFileReferenceRoute(readScope, createSearch, ownerSignal) {
   }
 
   return {
-    path: '/api/codex/file-references', methods: ['GET'], requestBody: 'buffered',
+    path: '/api/' + source + '/file-references', methods: ['GET'], requestBody: 'buffered',
     async fetch(request) {
       const headers = { 'Cache-Control': 'no-store' }
       const params = new URL(request.url).searchParams
       const threadId = params.get('threadId')
       const cwd = params.get('cwd')
-      if (!threadId && !isAbsolute(cwd ?? '')) {
+      if (!threadId && (source === 'acp' || !isAbsolute(cwd ?? ''))) {
         return Response.json({ error: '请选择有效的工作目录。' }, { status: 400, headers })
       }
       const signal = AbortSignal.any([request.signal, ownerSignal])
@@ -47,11 +47,11 @@ export function createFileReferenceRoute(readScope, createSearch, ownerSignal) {
           : await isWorkspaceDirectory(cwd) ? cwd : undefined
         signal.throwIfAborted()
         if (!isAbsolute(root ?? '')) {
-          return Response.json({ error: '找不到 Codex 工作目录。' }, { status: 404, headers })
+          return Response.json({ error: '找不到会话工作目录。' }, { status: 404, headers })
         }
         return Response.json(await searchFor(root).list(params.get('query') ?? '', signal), { headers })
       } catch {
-        return Response.json({ error: '无法读取 Codex 工作区的路径候选。' }, { status: 503, headers })
+        return Response.json({ error: '无法读取工作区的路径候选。' }, { status: 503, headers })
       }
     },
   }

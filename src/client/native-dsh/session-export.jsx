@@ -4,6 +4,7 @@ import { SessionMarkdownCopyToast } from '@deepseek-ai/dsh-session-log-export/sr
 import { en, es, fr, de, ru, pt, ja, zh } from '@deepseek-ai/dsh-session-log-export/src/client/locales.ts'
 import { useEffect, useState } from 'react'
 import { readSessionMarkdown, requestSessionMarkdown } from '../api.js'
+import { acpWorkspaceScope } from '../native-acp/workspace-id.js'
 import { CommandModal } from './command-action.jsx'
 
 const locale = 'codex.session-export'
@@ -17,7 +18,7 @@ export function downloadMarkdown(markdown, title, prefix = 'codex-') {
   window.setTimeout(() => URL.revokeObjectURL(url), 1_000)
 }
 
-/** 在 DSH 原生标题栏菜单中使用 Codex 历史，复制沿用 DSH 的剪贴板控制器。 */
+/** 在 DSH 原生标题栏菜单中使用所属来源的历史，复制沿用 DSH 的剪贴板控制器。 */
 export function installSessionExport(ctx, t, nativeThreadId = id => id) {
   ctx.inject(['contextMenus', 'sessions'], scope => {
     const downloads = new AbortController()
@@ -44,10 +45,11 @@ export function installSessionExport(ctx, t, nativeThreadId = id => id) {
       id: 'codex.export', target: 'sessionHeader', order: 100,
       observe: () => [scope.locale, copy.store],
       resolve({ sessionId }) {
-        const threadId = nativeThreadId(sessionId)
+        const acp = acpWorkspaceScope(sessionId)
+        const threadId = acp ?? nativeThreadId(sessionId)
         if (threadId === undefined) return []
         const state = scope.sessions.binding(sessionId)?.session.getSnapshot()
-        if (!state || state.localDraft) return []
+        if (!state || state.localDraft || acp && (state.blank || state.openState !== 'open')) return []
         const title = scope.sessions.list.getSnapshot().byId[sessionId]?.displayTitle || sessionId
         return [
           {
@@ -56,12 +58,12 @@ export function installSessionExport(ctx, t, nativeThreadId = id => id) {
             run: () => copy.copy(threadId),
           },
           {
-            id: 'download', label: t('export.download'), icon: { key: 'codex.export.download' },
-            failureLabel: t('export.downloadFailed'),
+            id: 'download', label: t?.('export.download') ?? exportText('menu.download') + ' (Markdown)', icon: { key: 'codex.export.download' },
+            failureLabel: t?.('export.downloadFailed') ?? exportText('dialog.errorTitle'),
             async run() {
               try {
                 const markdown = await readSessionMarkdown(threadId, downloads.signal)
-                if (!downloads.signal.aborted) downloadMarkdown(markdown, title)
+                if (!downloads.signal.aborted) downloadMarkdown(markdown, title, acp ? 'acp-' : 'codex-')
               } catch (error) {
                 if (!downloads.signal.aborted) throw error
               }

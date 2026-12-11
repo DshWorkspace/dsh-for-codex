@@ -218,12 +218,6 @@ export function installComposer(ctx, catalog, ownsSession = () => true) {
 
   ctx.inject(['conversation', 'sessions'], scope => scope.effect(() => {
     const { conversation, sessions } = scope
-    const rebindDraftFiles = conversation.rebindDraftFiles
-    // 工作区切换也要沿用内嵌图片路径，避免原生输入栏尝试向 DSH 暂存 Codex 草稿。
-    const rebindImages = function (sessionId, ids, uploadImages) {
-      return rebindDraftFiles.call(this, sessionId, ids, ownsSession(sessionId) && sessions.binding(sessionId) ? false : uploadImages)
-    }
-    conversation.rebindDraftFiles = rebindImages
     let native
     let restore
     function sync() {
@@ -270,7 +264,6 @@ export function installComposer(ctx, catalog, ownsSession = () => true) {
     return () => {
       unsubscribe()
       restore?.()
-      if (conversation.rebindDraftFiles === rebindImages) conversation.rebindDraftFiles = rebindDraftFiles
     }
   }))
 }

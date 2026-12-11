@@ -115,7 +115,7 @@ export function projectAggregateWorkspaceGroups(sources, workspaceSnapshots, ses
     for (const { row, implicit } of workspaceRows(items, snapshot)) {
       const { workspaceId: nativeId, path } = row
       const codexProject = source.id === 'codex' && workspaceProjectId(nativeId) !== undefined
-      const registered = !implicit && (source.id === 'dsh' || codexProject)
+      const registered = !implicit && (source.id === 'dsh' || codexProject || (source.kind === 'acp' && row.registered === true))
       const identity = Object.hasOwn(confirmedPaths, path) ? confirmedPaths[path] : undefined
       const canonicalPath = identity ?? path
       // 多根项目的首根仅用于显示，整个项目不能用这一个路径标识。

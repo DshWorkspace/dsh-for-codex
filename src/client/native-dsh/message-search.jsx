@@ -42,7 +42,7 @@ const searchStyles = `
   ::highlight(${matchHighlight}) { background-color: var(--dsw-alias-state-warn-secondary); }
 `
 
-function MessageSearch({ sessionId, threadId, findMessage, useSession, t }) {
+function MessageSearch({ sessionId, threadId, searchMessages, findMessage, useSession, t }) {
   const historyMode = useSession(state => state.historyMode)
   const [open, setOpen] = useState(false)
   const [text, setText] = useState('')
@@ -56,7 +56,7 @@ function MessageSearch({ sessionId, threadId, findMessage, useSession, t }) {
     operation.current?.abort()
     clearJump.current?.()
   }, [])
-  if (historyMode !== 'paginated') return null
+  if (!searchMessages && historyMode !== 'paginated') return null
 
   function close() {
     operation.current?.abort()
@@ -83,7 +83,7 @@ function MessageSearch({ sessionId, threadId, findMessage, useSession, t }) {
     if (!searchTerm) return
     if (!cursor) setPage(null)
     void run(async signal => {
-      const result = await readPage('search-occurrences', { threadId, searchTerm, ...(cursor && { cursor }) }, signal)
+      const result = searchMessages ? searchMessages(searchTerm, cursor) : await readPage('search-occurrences', { threadId, searchTerm, ...(cursor && { cursor }) }, signal)
       signal.throwIfAborted()
       setPage(previous => ({ ...result, searchTerm, data: cursor ? [...previous.data, ...result.data] : result.data }))
     })
@@ -182,7 +182,9 @@ export function installMessageSearch(ctx, nativeThreadId = id => id) {
       inject: () => ({ findMessage: (id, hit, signal) => scope.sessions.binding(id)?.session.findMessage(hit, signal) }),
     }, props => {
       const threadId = nativeThreadId(props.sessionId)
-      return threadId === undefined ? null : <MessageSearch {...props} threadId={threadId} />
+      const searchMessages = scope.sessions.binding(props.sessionId)?.session.searchMessages
+      return threadId === undefined && !searchMessages ? null
+        : <MessageSearch {...props} threadId={threadId} searchMessages={searchMessages} />
     }))
   })
 }

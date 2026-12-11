@@ -1,13 +1,11 @@
+import { acpWorkspaceIdentity } from '../native-acp/workspace-id.js'
 import { codexFileScopePrefix, standaloneExternalWorkspacePrefix } from '../../shared/dual-web-entry.js'
 
 /** 从聚合会话身份取得 Codex 原生 ID，其他来源保留各自的路由。 */
 export function codexNativeSessionId(displayId) {
   if (typeof displayId !== 'string') return undefined
   const mode = globalThis.__DSH_CODEX_WEB_MODE__
-  if (mode?.standalone) {
-    const owns = ({ id }) => displayId.startsWith(id + ':')
-    return mode.acpAgents?.some(owns) || mode.drainingAcpAgents?.some(owns) ? undefined : displayId
-  }
+  if (mode?.standalone) return acpWorkspaceIdentity(displayId) ? undefined : displayId
   return displayId.startsWith(codexFileScopePrefix) ? displayId.slice(codexFileScopePrefix.length) || undefined : undefined
 }
 

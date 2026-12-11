@@ -11,7 +11,7 @@ const slot = 'conversation.chat.turnTail'
 const toolView = 'tool.call.toolview'
 const initiallyVisibleFiles = 4
 const stackStyle = { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.5rem' }
-const labels = {
+export const changeLabels = {
   zh: { files: '{count} 个文件有改动', showAllFiles: '显示全部 {count} 个文件', collapseFiles: '收起文件列表',
     code: '补丁', wrap: '换行', unwrap: '取消换行', copy: '复制', copied: '已复制', collapse: '收起', expand: '展开 {count} 行' },
   en: { files: '{count} files changed', showAllFiles: 'Show all {count} files', collapseFiles: 'Collapse file list',
@@ -60,7 +60,7 @@ function ChangedFileList({ files, copy, t }) {
   </div>
 }
 
-function FileChangesRow({ files, t, open, onToggle, headerAccessory }) {
+export function FileChangesRow({ files, t, open, onToggle, headerAccessory }) {
   const copy = open && {
     codeLabel: t('code'), wrapLabel: t('wrap'), unwrapLabel: t('unwrap'), copy: t('copy'), copied: t('copied'),
     collapse: t('collapse'), collapseAria: t('collapse'), expand: count => t('expand', { count }),
@@ -92,7 +92,7 @@ function ToolFileChanges({ changes, filesText, t, useDisclosure, inspect }) {
 
 /** 轮次尾部和单次多文件编辑复用文件列表，普通编辑继续由原生工具行显示。 */
 export function installTurnChanges(ctx) {
-  ctx.effect(() => ctx.locale.register(locale, labels))
+  ctx.effect(() => ctx.locale.register(locale, changeLabels))
   ctx.inject(['uiConversation'], scope => {
     scope.uiConversation.events.register(codexTurnChanges)
     scope.slots.inject(slot, () => scope.slots.register({ name: slot, id: 'codex-file-changes', locale }, TurnChanges))

@@ -16,7 +16,7 @@ function Terminals({ terminals, t }) {
   </li>)}</ul>
 }
 
-function Status({ info, sessionId, threadId, useSessions, useProjection, t }) {
+export function Status({ info, sessionId, threadId, useSessions, useProjection, t }) {
   const cwd = useSessions(sessions => nativeSessionCwd(sessions.byId[sessionId]))
   const usage = useProjection('contextPressure')
   return <dl>

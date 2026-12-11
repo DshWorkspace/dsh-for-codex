@@ -28,13 +28,14 @@ function matchNativeActionStyle(button) {
   if (copy && copy !== button) button.className = copy.className
 }
 
-function TurnRevert({ messageId, useSession, requestRevert, t }) {
+function TurnRevert({ messageId, useSession, requestRevert, acp, t }) {
   const paginated = useSession(state => state.historyMode === 'paginated' && !state.subagent)
-  const unavailable = useSession(({ live, canAcceptDirectInput }) => {
+  const unavailable = useSession(({ live, canAcceptDirectInput, running, openState }) => {
+    if (acp) return running || openState !== 'open' ? 'unavailable' : null
     if (live.status?.type === 'active') return 'running'
     return ['idle', 'notLoaded'].includes(live.status?.type) && canAcceptDirectInput !== false ? null : 'unavailable'
   })
-  if (!paginated) return null
+  if (acp ? unavailable || !acp.finishedTurnOfReply(messageId) : !paginated) return null
   return <Tooltip label={t(unavailable ?? 'revert')} side="bottom" openOnClick={Boolean(unavailable)}>
     <button type="button" ref={matchNativeActionStyle} aria-label={t('revert')} aria-disabled={Boolean(unavailable) || undefined}
       data-unavailable={Boolean(unavailable) || undefined} onClick={unavailable ? undefined : () => requestRevert(messageId)}>
@@ -51,7 +52,8 @@ function RevertDialog({ request, close, t }) {
     setPending(true)
     setError('')
     try {
-      await writeThreadAction({ ...request, action: 'revert' })
+      if (request.rewind) await request.rewind(request.beforeTurnId)
+      else await writeThreadAction({ ...request, action: 'revert' })
       close()
     } catch (failure) {
       setError(failure.message)
@@ -88,6 +90,7 @@ export function installTurnRevert(ctx, nativeThreadId = id => id) {
       name: actions, id: 'codex-turn-revert', locale,
       inject: sessionId => ({
         threadId: nativeThreadId(sessionId),
+        acp: scope.sessions.binding(sessionId)?.session.rewindHistory && scope.sessions.binding(sessionId).session,
         requestRevert(messageId) {
           const threadId = nativeThreadId(sessionId)
           const session = scope.sessions.binding(sessionId)?.session
@@ -95,11 +98,12 @@ export function installTurnRevert(ctx, nativeThreadId = id => id) {
           const headTurnId = session?.latestTurnId()
           if (beforeTurnId && headTurnId) {
             const { archived } = session.getSnapshot()
-            request.set({ threadId, beforeTurnId, headTurnId, ...(archived && { unarchive: true }) })
+            request.set({ threadId, beforeTurnId, headTurnId, ...(session.rewindHistory
+              ? { rewind: session.rewindHistory } : archived && { unarchive: true }) })
           }
         },
       }),
-    }, props => props.threadId === undefined ? null : <TurnRevert {...props} />))
+    }, props => props.threadId === undefined && !props.acp ? null : <TurnRevert {...props} />))
   })
   ctx.slots.inject(overlay, () => ctx.slots.register({
     name: overlay, id: 'codex-turn-revert-confirm', locale,

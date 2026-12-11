@@ -298,6 +298,10 @@ export function createHarnessControllers(sources, restore, baseId,
 
   const sessions = {
     list: sessionList,
+    acpSession(id) {
+      const [source, raw] = own(id)
+      if (source?.kind === 'acp') return { source, raw }
+    },
     binding(id) {
       const [source, raw] = own(id)
       return source.projectBinding(source.sessions.binding(raw))
@@ -360,6 +364,7 @@ export function createHarnessControllers(sources, restore, baseId,
       const blank = reuseBlank(source, workspace, directory, namedOwner === source ? namedId : undefined, preset)
       const created = await source.sessions.create({
         ...(targetWorkspaceId !== undefined && { workspaceId: targetWorkspaceId }),
+        ...(source.kind === 'acp' && entry?.group.row.roots?.length > 1 && { additionalDirectories: entry.group.row.roots }),
         ...((cwd !== undefined || targetWorkspaceId === undefined) && directory !== undefined && { cwd: directory }),
         ...(blank !== undefined && { sessionId: blank }),
         ...(preset !== undefined && { agentPreset: preset }),
@@ -372,7 +377,7 @@ export function createHarnessControllers(sources, restore, baseId,
       const candidates = sourceIds === undefined ? all : all.filter(source => sourceIds.has(source.id))
       if (!candidates.length) return { ok: true, value: { items: [], hasMore: false } }
       const results = await Promise.allSettled(candidates.map(async source => {
-        const result = source.id === 'codex' && archivedFilter !== undefined
+        const result = (source.id === 'codex' || source.kind === 'acp') && archivedFilter !== undefined
           ? await source.sessions.search(query, signal, archivedFilter) : await source.sessions.search(query, signal)
         if (!result.ok) return result
         return { ok: true, value: { ...result.value, items: result.value.items.map(item => ({

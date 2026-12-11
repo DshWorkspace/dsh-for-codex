@@ -28,10 +28,10 @@ const labels = {
 
 function EditableUserMessage({ Native, session, threadId, reportFailure, tEdit, ...props }) {
   const { node, renderFactorySlot } = props
-  const { archived, canAcceptDirectInput, historyMode, live, subagent } = useSyncExternalStore(session.subscribe, session.getSnapshot)
-  const source = node.kind === 'user' && !subagent && historyMode === 'paginated'
+  const { archived, canAcceptDirectInput, historyMode, live, subagent, running, openState } = useSyncExternalStore(session.subscribe, session.getSnapshot)
+  const source = node.kind === 'user' && !subagent && (historyMode === 'paginated' || session.rewindHistory)
     ? session.editableInput(node.location.turn?.turn, node.data.seq) : undefined
-  const editable = ['idle', 'notLoaded'].includes(live.status?.type) && canAcceptDirectInput !== false
+  const editable = session.rewindHistory ? !running && openState === 'open' : ['idle', 'notLoaded'].includes(live.status?.type) && canAcceptDirectInput !== false
   const anchor = useRef(null)
   const headAtEdit = useRef(null)
   const [chrome, setChrome] = useState(null)
@@ -64,11 +64,16 @@ function EditableUserMessage({ Native, session, threadId, reportFailure, tEdit, 
   async function send() {
     if (!canSend) return
     const { beforeTurnId, itemId } = source
-    const modelDraft = session.modelDraft.getSnapshot()
-    const permissionDraft = session.permissionDraft.getSnapshot()
+    const modelDraft = session.modelDraft?.getSnapshot()
+    const permissionDraft = session.permissionDraft?.getSnapshot()
     const before = permissionDraft && session.projections.faceOf('permissions').getSnapshot()
     setSaving(true)
     try {
+      if (session.rewindHistory) {
+        await session.rewindHistory(headAtEdit.current, draft)
+        setDraft(null)
+        return
+      }
       const result = await writeThreadAction({ threadId, action: 'edit', beforeTurnId, itemId, text: draft, headTurnId: headAtEdit.current,
         modelDraft, permissionDraft, ...(archived && { unarchive: true }) })
       session.acceptSubmittedSettings(modelDraft, permissionDraft, before, result)
@@ -116,7 +121,7 @@ function EditableUserMessage({ Native, session, threadId, reportFailure, tEdit, 
       </Tooltip>}
       {source && <Tooltip label={t('edit')} side="bottom">
         <button type="button" className={chrome.querySelector('button')?.className} aria-label={t('edit')} disabled={!editable}
-          onClick={() => { headAtEdit.current = source.headTurnId; setDraft(source.text) }}><IconEditOutlineRegular /></button>
+          onClick={() => { headAtEdit.current = session.rewindHistory ? source.beforeTurnId : source.headTurnId; setDraft(source.text) }}><IconEditOutlineRegular /></button>
       </Tooltip>}
     </>, chrome)}
   </>
@@ -156,8 +161,9 @@ export function installMessageEdit(ctx, nativeThreadId = id => id) {
         const editBinding = (id, ...args) => {
           const native = inject?.(id, ...args) ?? {}
           const editThreadId = nativeThreadId(id)
-          return editThreadId === undefined ? native
-            : { ...native, editSession: scope.sessions.binding(id)?.session, editThreadId }
+          const editSession = scope.sessions.binding(id)?.session
+          return editThreadId === undefined && !editSession?.rewindHistory ? native
+            : { ...native, editSession, editThreadId }
         }
         function UserMessage({ editSession: session, editThreadId: threadId, ...props }) {
           if (!session || (kind === 'steering' && !props.node.data.source?.codexGoal)) return <Component {...props} />

@@ -4,7 +4,7 @@ import { writeMcpElicitation } from '../api.js'
 import { mcpFieldInput } from './mcp-field-input.js'
 
 const locale = 'codex.mcpInteraction'
-const labels = {
+export const mcpInteractionLabels = {
   zh: {
     title: 'MCP 请求', from: '来自 {server}', close: '关闭 MCP 请求', choose: '选择 MCP 请求',
     accept: '提交表单', continue: '已完成，继续', decline: '拒绝', cancel: '取消', open: '打开授权页面',
@@ -31,7 +31,7 @@ function RequestField({ field, value, update, disabled, t }) {
     return <fieldset disabled={disabled} style={{ margin: 0, display: 'grid', gap: 4 }}>
       <legend>{label}</legend>
       {field.description && <span>{field.description}</span>}
-      {field.options.map(({ value: choice, label: optionLabel }, index) => <Checkbox key={index} label={optionLabel}
+      {field.options.map(({ value: choice, label: optionLabel }, index) => <Checkbox key={index} label={[optionLabel, field.options[index].description].filter(Boolean).join(' · ')}
         checked={selected.includes(choice)} disabled={disabled}
         onChange={checked => update(checked ? [...selected, choice] : selected.filter(entry => entry !== choice))} />)}
     </fieldset>
@@ -47,7 +47,7 @@ function RequestField({ field, value, update, disabled, t }) {
       aria-describedby={field.description ? `${id}-description` : undefined}
       onChange={event => update(options[Number(event.target.value)]?.value)}>
       <option value="-1">{t('unset')}</option>
-      {options.map((option, index) => <option key={index} value={index}>{option.label}</option>)}
+      {options.map((option, index) => <option key={index} value={index}>{[option.label, option.description].filter(Boolean).join(' · ')}</option>)}
     </select> : <Input id={id} type={inputType} value={value ?? ''} disabled={disabled} autoComplete="off" spellCheck={false}
       min={field.minimum ?? undefined} max={field.maximum ?? undefined} step={field.type === 'integer' ? 1 : 'any'}
       aria-required={field.required} aria-describedby={field.description ? `${id}-description` : undefined}
@@ -56,7 +56,7 @@ function RequestField({ field, value, update, disabled, t }) {
   </div>
 }
 
-function McpRequestCard({ request, t }) {
+export function McpRequestCard({ request, t, submit = writeMcpElicitation }) {
   // 表单值随卡片和原生请求一起销毁，不接入 DSH 的草稿存储。
   const [values, setValues] = useState(() => Object.fromEntries((request.fields ?? []).flatMap(field => {
     if (Object.hasOwn(field, 'default')) return [[field.name, field.default]]
@@ -75,7 +75,7 @@ function McpRequestCard({ request, t }) {
     setBusy(true)
     setError('')
     try {
-      await writeMcpElicitation({ key, threadId, requestId, action, ...(action === 'accept' && request.mode === 'form' && { content: values }) })
+      await submit({ key, threadId, requestId, action, ...(action === 'accept' && request.mode === 'form' && { content: values }) })
       setValues({})
     } catch (failure) {
       sending.current = false
@@ -135,7 +135,7 @@ function McpUtilities({ useProjection, t }) {
 
 /** 复用会话待处理交互投影，在输入栏与标题栏呈现原生 MCP 请求。 */
 export function installCodexMcpInteractions(ctx) {
-  ctx.effect(() => ctx.locale.register(locale, labels))
+  ctx.effect(() => ctx.locale.register(locale, mcpInteractionLabels))
   const name = 'conversation.composer'
   const utilities = 'conversation.session.header.utilities'
   ctx.slots.inject(name, () => ctx.slots.register({ name, id: 'codex-mcp-interaction', locale,

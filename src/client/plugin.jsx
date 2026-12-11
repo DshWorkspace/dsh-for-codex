@@ -2,6 +2,12 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { FileUploadRuntime } from '@deepseek-ai/dsh-client-file-upload/src/client/runtime.ts'
 import { createCodexAdapter } from './codex-adapter.js'
 import { createAcpAdapter } from './native-acp/adapter.js'
+import { installAcpWorkspace } from './native-acp/workspace.js'
+import { installAcpCatalog } from './native-acp/catalog.jsx'
+import { installAcpManagement } from './native-acp/management.jsx'
+import { installCodexSchedule } from './native-dsh/schedule.js'
+import { installTurnChanges } from './native-dsh/turn-changes.jsx'
+import { installPlanDocuments } from './native-dsh/plan-document.jsx'
 import { installAcpControls } from './native-acp/controls.jsx'
 import { installAcpSettings } from './native-acp/settings.jsx'
 import { installStartupPage, provideSessionSource } from './native-dsh/session-source.jsx'
@@ -15,7 +21,6 @@ import { clearUnavailableChildSelection, readAggregateSelection } from './native
 import { installWebMode } from './web-mode.jsx'
 import { acpModeAgentId, webModePath } from '../shared/web-mode.js'
 import { installClientSubscriptions } from './web-subscriptions.js'
-import { replaceMethod } from './native-dsh/replace-method.js'
 
 export const inject = ['slots', 'locale', 'remote']
 
@@ -70,7 +75,10 @@ function installAggregatePage(ctx, signal, mode, open, native) {
   codex.installControls(combined, sources, draftPicker)
   if (agents.length) {
     const ids = new Set(agents.map(agent => agent.id))
-    installAcpControls(ctx, id => ids.has(combined.sessionIdentity(id).sourceId))
+    const owns = id => ids.has(combined.sessionIdentity(id).sourceId)
+    installAcpCatalog(ctx, combined, agents)
+    installAcpControls(ctx, owns)
+    installAcpManagement(ctx, owns)
   }
 }
 
@@ -85,20 +93,15 @@ function installAcpPage(ctx, signal, agent, open) {
   const ready = createSnapshotStore(false)
   provideSessionSource(ctx, single)
   if (source.accountQuota) installAccountQuota(ctx, () => source.accountQuota)
-  const nativeOnlyActions = new Set(['workspace/rename', 'workspace/delete',
-    'workspace/pinSession', 'workspace/unpinSession', 'workspace/archiveSession', 'workspace/unarchiveSession',
-    'session/rename', 'session/fork', 'sessionStatus/mark'])
-  ctx.inject(['remoteAccess'], scope => scope.effect(() => {
-    const access = scope.remoteAccess
-    const original = access.source
-    const unavailable = createSnapshotStore(false)
-    return replaceMethod(access, 'source', function sourceAccess(kind, id, action) {
-      return (kind === 'session' || kind === 'workspace') && nativeOnlyActions.has(action)
-        ? unavailable : original.call(this, kind, id, action)
-    })
-  }))
+  const owns = id => typeof id === 'string' && id.startsWith(source.id + ':')
   installStartupPage(ctx, ready)
-  installAcpControls(ctx, id => typeof id === 'string' && id.startsWith(source.id + ':'))
+  installAcpWorkspace(ctx)
+  installCodexSchedule(ctx, signal, open)
+  installTurnChanges(ctx)
+  installPlanDocuments(ctx, owns)
+  installAcpCatalog(ctx, single, [source], true)
+  installAcpControls(ctx, owns)
+  installAcpManagement(ctx, owns)
   void source.start().finally(() => ready.set(true))
 }
 

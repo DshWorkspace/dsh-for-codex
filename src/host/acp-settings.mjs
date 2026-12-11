@@ -34,7 +34,7 @@ async function readSettings(path) {
 function patchAgent(id, previous, patch) {
   const {
     name = previous?.name, command = previous?.command, args = previous?.args,
-    enabled = previous?.enabled ?? true, env = {},
+    enabled = previous?.enabled ?? true, env = {}, mcpServers = previous?.mcpServers,
   } = patch
   if (!isObject(env)) return
   // 未提交的环境变量由 Host 保留，编辑器用 null 显式请求删除。
@@ -43,7 +43,7 @@ function patchAgent(id, previous, patch) {
     if (value === null) variables.delete(key)
     else variables.set(key, value)
   }
-  return readAcpAgents([{ id, name, command, args, env: Object.fromEntries(variables), enabled }], () => {})[0]
+  return readAcpAgents([{ id, name, command, args, env: Object.fromEntries(variables), enabled, mcpServers }], () => {})[0]
 }
 
 /** 打开当前 Profile 的 ACP 启动设置，成功持久化后才向运行时发布新配置。 */
@@ -58,8 +58,10 @@ export async function openAcpSettings(profile, legacyAgents = [], warn = () => {
   let writes = Promise.resolve()
 
   function publicSnapshot() {
-    const agents = current.agents.map(({ id, name, command, args, env, enabled }) => ({
+    // MCP 的 URL、参数、环境和请求头都可能含凭据。只返回名称，未提交新列表时完整保留原值。
+    const agents = current.agents.map(({ id, name, command, args, env, enabled, mcpServers }) => ({
       id, name, command, args, envKeys: Object.keys(env), enabled,
+      ...(mcpServers && { mcpServerNames: mcpServers.map(server => server.name) }),
     }))
     return { revision: current.revision, agents }
   }

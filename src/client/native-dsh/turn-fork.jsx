@@ -18,12 +18,20 @@ export function installTurnFork(ctx) {
         const Native = next.component
         const inject = next.inject
         const injectBoundary = (sessionId, ...args) => ({
-          ...inject?.(sessionId, ...args), turnAtEnd: scope.sessions.binding(sessionId)?.session.turnAtEnd,
+          ...inject?.(sessionId, ...args), acp: Boolean(scope.sessions.binding(sessionId)?.session.rewindHistory),
+          turnAtEnd: scope.sessions.binding(sessionId)?.session.turnAtEnd,
         })
-        function TurnTail({ turnAtEnd, node, renderSlot, ...props }) {
+        function TurnTail({ turnAtEnd, acp, node, renderSlot, ...props }) {
           const { data } = node
           const { closing, seq } = data
-          if (!closing?.finalNode || !turnAtEnd?.(seq)) return <Native {...props} node={node} renderSlot={renderSlot} />
+          if (!closing?.finalNode || !turnAtEnd?.(seq)) {
+            // 仅支持整条分支的 Agent 仍有侧栏菜单，不能让回复按钮意外分支到末尾。
+            const access = acp ? action => {
+              const allowed = props.useAccess(action)
+              return action !== 'session/fork' && allowed
+            } : props.useAccess
+            return <Native {...props} useAccess={access} node={node} renderSlot={renderSlot} />
+          }
 
           // DSH 会比较最后的回复与它之后的记录。Codex 按整轮分支，包括回复之后的记录。
           const forkView = { ...node, data: { ...data, branchUnavailable: false,

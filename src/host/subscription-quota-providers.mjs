@@ -128,14 +128,28 @@ async function readClaude(subprocess, startup, signal) {
   throw new Error('Claude Code 未完成额度查询。')
 }
 
-export async function readSubscriptionQuota(subprocess, startup, signal, requestGrokBilling) {
+/** 仅订阅池的周期读数进入余额组件。金额上限与模型 token 不当作剩余百分比。 */
+export function acpQuotaWindows(status) {
+  return (status?.pools ?? []).flatMap(pool => (pool.meters ?? []).flatMap(meter => {
+    const minutes = meter.window === 'PT5H' ? fiveHourMinutes : meter.window === 'P7D' ? weeklyMinutes : null
+    const remaining = fromUsedPercent(meter.usedPercent)
+    if (!minutes || remaining === undefined) return []
+    return [{ key: pool.poolId + ':' + meter.meterId, minutes, remaining, resetsAt: resetSeconds(meter.resetsAt),
+      ...(pool.poolId !== 'plan' && { group: pool.label }) }]
+  }))
+}
+
+export async function readSubscriptionQuota(subprocess, startup, signal, requestGrokBilling, readAcpQuota) {
   switch (acpAgentBrand(startup.command)) {
     case 'grok': return readGrok(subprocess, startup, signal, requestGrokBilling)
     case 'antigravity': {
       const stdout = await readCommand(subprocess, startup.env, signal, [startup.command, 'usage', '--json'])
       return stdout && !unavailable(stdout) ? antigravityWindows(JSON.parse(stdout)) : []
     }
-    case 'claude': return readClaude(subprocess, startup, signal)
+    case 'claude': {
+      const windows = acpQuotaWindows(await readAcpQuota?.(signal).catch(() => undefined))
+      return windows.length ? windows : readClaude(subprocess, startup, signal)
+    }
     default: return []
   }
 }

@@ -173,7 +173,7 @@ test('共存草稿首发把标签交接到 Codex 展示会话，同时按原生�
   assert.deepEqual(decodeTerminalScope(address), { id: draftId, cwd, worktree })
 })
 
-test('共存上传由发起会话选择传输，只有 Codex 字节转换为 Blob', async t => {
+async function loadUploadRuntime() {
   const { outputFiles } = await build({
     stdin: { contents: `export * from './src/client/native-dsh/file-upload.js';
       export { Context } from '@deepseek-ai/cordis';
@@ -181,8 +181,11 @@ test('共存上传由发起会话选择传输，只有 Codex 字节转换为 Blo
       resolveDir: process.cwd() },
     bundle: true, format: 'esm', platform: 'node', write: false,
   })
-  const { Context, FileUploadRuntime, installAggregateCodexFileUpload } =
-    await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString('base64')}`)
+  return import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString('base64')}`)
+}
+
+test('共存上传由发起会话选择传输，只有 Codex 字节转换为 Blob', async t => {
+  const { Context, FileUploadRuntime, installAggregateCodexFileUpload } = await loadUploadRuntime()
   const posts = []
   const fallback = []
   const previous = globalThis.__DSH_FILE_UPLOAD__
@@ -228,4 +231,67 @@ test('共存上传由发起会话选择传输，只有 Codex 字节转换为 Blo
   assert.ok(posts[0][4] instanceof Blob)
   assert.equal(await posts[0][4].text(), 'abc')
   assert.ok(posts.every(post => post[5] === signal))
+})
+
+test('独立和聚合 ACP 以完整来源身份读取文件、预览字节并挂接终端，停用中的来源不会落到 Codex', async t => {
+  const previous = globalThis.__DSH_CODEX_WEB_MODE__
+  t.after(() => { globalThis.__DSH_CODEX_WEB_MODE__ = previous })
+  for (const standalone of [true, false]) {
+    globalThis.__DSH_CODEX_WEB_MODE__ = { standalone, acpAgents: [{ id: 'first' }], drainingAcpAgents: [{ id: 'second' }] }
+    const nativeId = 'same:session'
+    const { native, calls, finishMount } = terminalFixture(t)
+    const files = { list: (...args) => args, readBytes: (...args) => args }
+    installCodexFileScope({ inject(_keys, apply) {
+      apply({ remote: { workspaceFiles: files }, sessions, effect: install => t.after(install()) })
+    } }, !standalone, true)
+    const pendingClose = native.close('second:' + nativeId, 'terminal-id')
+    await finishMount()
+    await pendingClose
+    for (const source of ['first', 'second']) {
+      const id = source + ':' + nativeId
+      assert.deepEqual(files.list(id, 'src'), ['acp:' + id, 'src'])
+      assert.deepEqual(files.readBytes(id, 'src/main.txt'), ['acp:' + id, 'src/main.txt'])
+      native.watch(id)
+      native.create(id, { id: 'shell' })
+    }
+    assert.deepEqual(calls.map(([, method, id]) => [method, id]), [
+      ['close', 'acp:second:same:session'],
+      ['watch', 'acp:first:same:session'], ['create', 'acp:first:same:session'],
+      ['watch', 'acp:second:same:session'], ['create', 'acp:second:same:session'],
+    ])
+  }
+})
+
+test('ACP 原生上传传输保留文件字节与来源，图片添加和草稿切换均走内嵌提交', async t => {
+  const { Context, FileUploadRuntime, installAggregateCodexFileUpload, installDraftFiles } = await loadUploadRuntime()
+  const ctx = new Context()
+  const mode = globalThis.__DSH_CODEX_WEB_MODE__
+  const upload = globalThis.__DSH_FILE_UPLOAD__
+  t.after(async () => {
+    await ctx.fiber.dispose()
+    globalThis.__DSH_CODEX_WEB_MODE__ = mode
+    globalThis.__DSH_FILE_UPLOAD__ = upload
+  })
+  globalThis.__DSH_CODEX_WEB_MODE__ = { acpAgents: [{ id: 'first' }] }
+  globalThis.__DSH_FILE_UPLOAD__ = { async fetch(path, init) {
+    const url = new URL(path, 'http://localhost')
+    assert.equal(url.pathname, '/api/acp/file-upload')
+    assert.deepEqual(Object.fromEntries(url.searchParams), { agentId: 'first', sessionId: 'same:1', name: 'sample.txt' })
+    assert.equal(await init.body.text(), 'abc')
+    return Response.json({ ok: true, value: { receiptId: 'verified', file: { name: 'sample.txt', bytes: 3, attachmentId: 'id' } } })
+  } }
+  ctx.provide('remote', { fileUploads: { upload() { assert.fail('ACP 不能回退到 DSH 会话上传') } } })
+  ctx.provide('sessions', { binding: () => ({}) })
+  const receive = (_session, _files, uploadImages) => uploadImages
+  ctx.provide('conversation', { createDrafts: receive, rebindDraftFiles: receive })
+  await ctx.plugin(FileUploadRuntime)
+  await installAggregateCodexFileUpload(ctx)
+  const id = 'first:same:1'
+  installDraftFiles(ctx, sessionId => sessionId === id)
+  const result = await ctx.fileUpload.upload(id, new Uint8Array([97, 98, 99]), 'sample.txt', t.signal)
+  assert.equal(result.value.receiptId, 'verified')
+  for (const name of ['createDrafts', 'rebindDraftFiles']) {
+    assert.equal(ctx.conversation[name](id, [], true), false)
+    assert.equal(ctx.conversation[name]('other', [], true), true)
+  }
 })

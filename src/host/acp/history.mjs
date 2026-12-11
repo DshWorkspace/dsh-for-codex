@@ -1,0 +1,314 @@
+import { AcpHostError } from './transport.mjs'
+import { catalogInfo, listHistory, searchHistory } from './history-catalog.mjs'
+import { readGrokHistory, readTranscript, readHistoryOptions } from './history-read.mjs'
+import { mutateHistory } from './history-actions.mjs'
+
+const actions = new Set(['search', 'rename', 'archive', 'unarchive', 'delete', 'fork', 'rewind'])
+
+/** 每个来源独立保管游标、目录及待提交的重放。只读查阅不启动会话写进程。 */
+export function createAcpHistory({ records, discovered, session, connect, write, ownerSignal }) {
+  const snapshots = new WeakMap()
+  const pending = new Map()
+  const writing = new Set()
+  const subscriptions = new WeakMap()
+  const options = new WeakMap()
+  const observers = new WeakMap()
+  const users = new WeakMap()
+  const releases = new WeakMap()
+  const closing = new WeakMap()
+
+  /** 新会话在首个有效轮次落盘前不能关闭。只凭 Host 收到 prompt 并不能证明已保存。 */
+  async function stored(record, transport, log) {
+    if (log.some(entry => entry.replay && !entry.update?.childSessionId
+      && ['user_message', 'user_message_chunk'].includes(entry.update?.sessionUpdate))) return true
+    if (!log.some(entry => entry.kind === 'prompt')) return false
+    const { sessionId, cwd } = record.info
+    const { air, sessionCapabilities } = record.capabilities
+    let rows
+    if (air?.includes('sessionBatchGet')) {
+      const page = await transport.agent.request('_session/batch_get', { sessionIds: [sessionId] })
+      rows = page.sessions
+    } else if (sessionCapabilities?.list) {
+      rows = await listHistory(transport, cwd, transport.signal)
+    }
+    return rows?.some(row => row.sessionId === sessionId)
+  }
+
+  /** 最后一个视图离开后给重连留出窗口。等队列、交互与后台任务全都结束才释放写入者。 */
+  function releaseWhenIdle(record) {
+    const { transport, capabilities } = record
+    if (!transport || transport.signal.aborted || !capabilities.sessionRead || !capabilities.sessionCapabilities?.close
+      || observers.has(record) || users.has(record) || writing.has(record) || releases.has(record)
+      || closing.has(record) || records.get(record.info.sessionId) !== record) return
+
+    let timer
+    const stop = record.subscribe(schedule)
+    function cancel() {
+      clearTimeout(timer)
+      stop()
+      releases.delete(record)
+    }
+    function schedule() {
+      clearTimeout(timer)
+      if (record.transport !== transport || transport.signal.aborted) return cancel()
+      if (record.busy) return
+      timer = setTimeout(() => { void closeIdle().catch(() => {}) }, 5000)
+      timer.unref()
+    }
+    async function closeIdle() {
+      const { status, acpManagement, queue, log, revision } = record.snapshot
+      if (record.busy || status !== 'idle' || queue.length || acpManagement.tasks.length) return
+      if (!await stored(record, transport, log)) return
+      // 落盘核对期间重新进入的页面或写操作会撤销本次释放。已发出的 close 则必须等响应。
+      if (releases.get(record) !== cancel || transport.signal.aborted || record.snapshot.revision !== revision) return
+      cancel()
+      const task = transport.agent.request('session/close', { sessionId: record.info.sessionId }).then(() => {
+        if (transport.signal.aborted || record.transport !== transport) return
+        snapshots.delete(record)
+        options.delete(record)
+        record.detach(transport)
+      }).catch(() => {
+        // 关闭被 Agent 拒绝时保留原绑定，不让后台回收失败连带拒绝新视图和输入。
+      }).finally(() => closing.delete(record))
+      closing.set(record, task)
+      await task
+    }
+    releases.set(record, cancel)
+    schedule()
+  }
+
+  function remember(info) {
+    discovered.set(info.sessionId, info)
+    records.get(info.sessionId)?.updateInfo(info)
+  }
+
+  async function list(transport, cwd, signal) {
+    const before = new Map(discovered)
+    const rows = await listHistory(transport, cwd, signal)
+    transport.signal.throwIfAborted()
+    const ids = new Set(rows.map(row => row.sessionId))
+    if ((await transport.ready).sessionCapabilities?.list) {
+      for (const [id, item] of before) {
+        if ((cwd === undefined || item.cwd === cwd) && !ids.has(id) && discovered.get(id) === item) discovered.delete(id)
+      }
+    }
+    const current = []
+    for (const row of rows) {
+      // 分页中收到的订阅变更和本机删除优先于较旧的清单。
+      const previous = before.get(row.sessionId)
+      const latest = discovered.get(row.sessionId)
+      if (previous !== latest) {
+        if (latest) current.push(latest)
+      } else {
+        remember(row)
+        current.push(row)
+      }
+    }
+    return current
+  }
+
+  function notify(transport, method, params) {
+    if (method === '_session/list/changes') {
+      const active = subscriptions.get(transport)
+      if (!active || ![...active.values()].some(item => item.id === params.subscriptionId)) return true
+      for (const row of params.sessions ?? []) remember(catalogInfo(row))
+      for (const id of params.removed ?? []) discovered.delete(id)
+      return true
+    }
+    if (method !== 'session/update') return false
+    const read = pending.get(params.sessionId)
+    if (read?.transport !== transport || !read.stage) return false
+    read.stage.push(params.update)
+    return true
+  }
+
+  function followDirectory(transport, cwd, signal) {
+    // 同一目录的多个浏览器与会话共用原生订阅，最后一个观察者离开时释放。
+    let active = subscriptions.get(transport)
+    if (!active) subscriptions.set(transport, active = new Map())
+    let item = active.get(cwd)
+    if (!item) {
+      item = { count: 0 }
+      active.set(cwd, item)
+      item.ready = transport.agent.request('_session/list/subscribe', { cwd })
+        .then(({ subscriptionId }) => { item.id = subscriptionId })
+        .catch(() => { active.delete(cwd) })
+    }
+    item.count++
+    signal.addEventListener('abort', () => {
+      if (--item.count) return
+      if (active.get(cwd) === item) active.delete(cwd)
+      void item.ready.then(() => {
+        if (!item.id || transport.signal.aborted) return
+        return transport.agent.request('_session/list/unsubscribe', { subscriptionId: item.id })
+      }).catch(() => {})
+    }, { once: true })
+  }
+
+  /** 引用和导出只能读取已有记录，不能因此启动写会话。 */
+  async function read(record, signal = ownerSignal, readOnly = false) {
+    const transport = connect()
+    const capabilities = await transport.ready
+    if (closing.has(record)) await closing.get(record)
+    signal.throwIfAborted()
+    transport.signal.throwIfAborted()
+    record.capabilities = capabilities
+    if (record.running || writing.has(record) || users.has(record)) return
+    if (record.transport === transport || (!capabilities.sessionRead && !capabilities.grok)) {
+      if (!readOnly) return record.open(transport)
+      return
+    }
+    const { sessionId } = record.info
+    const inProgress = pending.get(sessionId)
+    if (inProgress?.transport === transport) return inProgress.promise
+    const work = { transport, stage: capabilities.sessionRead ? [] : undefined }
+    const previous = snapshots.get(record)
+    const combined = AbortSignal.any([signal, transport.signal])
+    pending.set(sessionId, work)
+    work.promise = (async () => {
+      try {
+        const next = capabilities.sessionRead
+          ? await readTranscript(transport, record, previous, work.stage, combined)
+          : await readGrokHistory(transport, record, previous, combined)
+        combined.throwIfAborted()
+        if (record.transport || record.running || records.get(sessionId) !== record) return
+        if (next.log !== previous?.log || record.snapshot.status !== 'idle') record.applyHistory(transport, next.log, next.info)
+        else if (next.info) record.updateInfo(next.info)
+        snapshots.set(record, next)
+      } catch (error) {
+        if (readOnly) throw error
+        if (combined.aborted) return
+        // 标准 fork 可以直接打开新会话。只读请求不能在同一连接读已打开的会话。
+        if ((capabilities.grok && error.code === -32601 && !previous)
+          || (error.code === -32600 && error.data?.reason === 'session_already_open')) {
+          pending.delete(sessionId)
+          return record.open(transport)
+        }
+        if (!previous) record.disconnect(error)
+        throw error
+      } finally {
+        if (pending.get(sessionId) === work) pending.delete(sessionId)
+      }
+    })()
+    return work.promise
+  }
+
+  /** 整个原生写操作共用一次占用。包括准备附件、保存投递身份和等待配置回执。 */
+  function use(record, signal, operation) {
+    return write(signal, async transport => {
+      if (writing.has(record)) throw new AcpHostError('正在修改会话历史，请稍后重试。', 409)
+      releases.get(record)?.()
+      users.set(record, (users.get(record) ?? 0) + 1)
+      try {
+        if (closing.has(record)) await closing.get(record)
+        await pending.get(record.info.sessionId)?.promise
+        signal.throwIfAborted()
+        transport.signal.throwIfAborted()
+        snapshots.delete(record)
+        await record.open(transport)
+        signal.throwIfAborted()
+        return await operation(transport)
+      } finally {
+        const count = users.get(record) - 1
+        if (count) users.set(record, count)
+        else users.delete(record)
+        releaseWhenIdle(record)
+      }
+    })
+  }
+
+  async function watch(record, signal = ownerSignal) {
+    const transport = connect()
+    const capabilities = await transport.ready
+    signal.throwIfAborted()
+    releases.get(record)?.()
+    let observer = observers.get(record)
+    if (!observer || observer.transport !== transport) {
+      observer = { count: 0, controller: new AbortController(), transport }
+      observers.set(record, observer)
+    }
+    observer.count++
+    signal.addEventListener('abort', () => {
+      if (--observer.count) return
+      observer.controller.abort()
+      if (observers.get(record) === observer) {
+        observers.delete(record)
+        releaseWhenIdle(record)
+      }
+    }, { once: true })
+    if (observer.count > 1) return observer.ready
+    return observer.ready = observe(record, transport, capabilities, observer.controller.signal)
+  }
+
+  async function observe(record, transport, capabilities, signal) {
+    const lifecycle = AbortSignal.any([signal, transport.signal, ownerSignal])
+    lifecycle.throwIfAborted()
+    if (capabilities.air?.includes('sessionListSubscribe')) followDirectory(transport, record.info.cwd, lifecycle)
+    if (capabilities.sessionRead || capabilities.grok) {
+      const refresh = setInterval(() => {
+        if (!lifecycle.aborted && !record.transport && records.get(record.info.sessionId) === record) {
+          void read(record, lifecycle).catch(() => {})
+        }
+      }, 4000)
+      refresh.unref()
+      lifecycle.addEventListener('abort', () => clearInterval(refresh), { once: true })
+      transport.signal.addEventListener('abort', () => {
+        if (!signal.aborted && !record.transport && record.snapshot.status !== 'unavailable') record.disconnect(transport.signal.reason)
+      }, { once: true, signal })
+    }
+    await read(record, lifecycle)
+    if (record.transport || record.info.running || lifecycle.aborted || users.has(record) || writing.has(record)
+      || options.get(record) === transport) return
+    options.set(record, transport)
+    const response = await readHistoryOptions(transport, record, lifecycle).catch(() => undefined)
+    if (lifecycle.aborted || !response) {
+      if (options.get(record) === transport) options.delete(record)
+      return
+    }
+    if (!record.transport && records.get(record.info.sessionId) === record) record.applyOptions(transport, response)
+  }
+
+  async function action(body, signal, prepare) {
+    if (!actions.has(body.action)) throw new AcpHostError('未知的会话操作。', 400)
+    if (body.action === 'search') {
+      const transport = connect()
+      const result = await searchHistory(transport, discovered, records, body, signal)
+      transport.signal.throwIfAborted()
+      for (const { info } of result.items) discovered.set(info.sessionId, info)
+      return result
+    }
+    const { sessionId, cwd } = body
+    if (!records.has(sessionId) && !discovered.has(sessionId)) throw new AcpHostError('找不到此 Agent 的会话。', 404)
+    const record = session(sessionId, cwd)
+    return write(signal, async transport => {
+      if (writing.has(record) || users.has(record)) throw new AcpHostError('正在修改会话，请稍后重试。', 409)
+      releases.get(record)?.()
+      writing.add(record)
+      try {
+        if (closing.has(record)) await closing.get(record)
+        await pending.get(sessionId)?.promise
+        const result = await mutateHistory(transport, record, body, signal, prepare)
+        transport.signal.throwIfAborted()
+        if (result.deleted) {
+          observers.get(record)?.controller.abort()
+          records.delete(sessionId)
+          discovered.delete(sessionId)
+          record.disconnect(new AcpHostError('会话已删除。', 404), false)
+        } else if (result.session) {
+          if (!result.session.sessionId) throw new AcpHostError('Agent 没有返回会话 ID。')
+          remember(result.session)
+        }
+        if (['rewind', 'archive', 'unarchive'].includes(body.action)) {
+          snapshots.delete(record)
+          options.delete(record)
+        }
+        return result
+      } finally {
+        writing.delete(record)
+        releaseWhenIdle(record)
+      }
+    })
+  }
+
+  return { list, read, watch, notify, use, action, handles: action => actions.has(action) }
+}

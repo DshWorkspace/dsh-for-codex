@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { methods } from '@agentclientprotocol/sdk'
 import { AcpHostError, publicAcpError } from './transport.mjs'
-
-const cancelled = { outcome: 'cancelled' }
+import { acpCommands, sessionOptions } from './extensions.mjs'
+import { acpInteraction, cancelledInteraction } from './interactions.mjs'
+import { AcpQueue, sendAcpPrompt, turnFailure } from './turns.mjs'
+import { acpManagement } from './management.mjs'
 
 function contentDigest(content) {
   return createHash('sha256').update(JSON.stringify(content)).digest('hex')
@@ -12,8 +14,12 @@ function canResumeSession(capabilities) {
   return Boolean(capabilities.loadSession || capabilities.sessionCapabilities?.resume != null)
 }
 
-export function acpSessionInfo({ sessionId, cwd, title, updatedAt }) {
-  return { sessionId, cwd, ...(title != null && { title }), ...(updatedAt != null && { updatedAt }) }
+export function acpSessionInfo({ sessionId, cwd, title, updatedAt, archived, running, worktree, model, additionalDirectories, blank }) {
+  const info = { sessionId, cwd }
+  for (const [key, value] of Object.entries({ title, updatedAt, archived, running, worktree, model, additionalDirectories, blank })) {
+    if (value != null) info[key] = value
+  }
+  return info
 }
 
 /** 保存单个 Agent 会话的展示状态和本 Host 已接收的提交 ID。历史重连后以原生重放为准。 */
@@ -22,6 +28,10 @@ export class AcpSession {
   transport
   created = false
   recoveryGeneration = 0
+  capabilities = {}
+  #queue = new AcpQueue()
+  #commands
+  #tier
   #canReopen = false
   #status = 'opening'
   #revision = 0
@@ -33,6 +43,7 @@ export class AcpSession {
   #configRevision = 0
   #configQueue = Promise.resolve()
   #receipts = new Map()
+  #steering = new Map()
   #permissions = new Map()
   #listeners = new Set()
   #onTurnEnded
@@ -46,9 +57,14 @@ export class AcpSession {
     return this.#running !== undefined
   }
 
+  get busy() { return this.running || this.#permissions.size > 0 }
+
   get snapshot() {
     return {
       info: this.info, status: this.#status, revision: this.#revision, log: this.#log,
+      capabilities: this.capabilities, commands: this.#commands ?? this.capabilities.commands ?? [],
+      acpManagement: acpManagement(this.capabilities, this.#log, Boolean(this.transport)), tier: this.#tier,
+      queue: this.#queue.items, queuePaused: this.#queue.paused,
       permissions: Array.from(this.#permissions.values(), ({ view }) => view),
       configOptions: this.#configOptions, acceptedRequestIds: Array.from(this.#receipts.keys()),
       ...(this.#error && { error: this.#error }),
@@ -65,12 +81,13 @@ export class AcpSession {
     for (const listener of this.#listeners) listener()
   }
 
-  #setInfo({ title = this.info.title, updatedAt }) {
+  #setInfo({ title = this.info.title, updatedAt, archived, running, model, worktree }) {
     const incomingTime = Date.parse(updatedAt)
     // 原生目录可能晚于会话流写入，仅采纳至少同样新的时间。
     if (Number.isNaN(incomingTime) || incomingTime < Date.parse(this.info.updatedAt)) updatedAt = this.info.updatedAt
-    const info = acpSessionInfo({ ...this.info, title, updatedAt })
-    if (info.title === this.info.title && info.updatedAt === this.info.updatedAt) return false
+    const info = acpSessionInfo({ ...this.info, title, updatedAt, archived: archived ?? this.info.archived,
+      running: running ?? this.info.running, model: model ?? this.info.model, worktree: worktree ?? this.info.worktree })
+    if (Object.keys({ ...info, ...this.info }).every(key => info[key] === this.info[key])) return false
     this.info = info
     return true
   }
@@ -92,13 +109,42 @@ export class AcpSession {
   useNewSession(transport, response, capabilities) {
     this.transport = transport
     this.created = true
+    this.info = { ...this.info, blank: true }
     this.#recordActivity(Date.now())
     this.#ready(response, capabilities)
   }
 
+  /** 对端确认关闭后回到可只读重放状态。保留最近历史及提交回执，避免重连重复投递。 */
+  detach(transport, archived = false) {
+    if (this.transport !== transport) return
+    if (archived) {
+      this.#queue.paused = true
+      this.cancelPermissions(false)
+    }
+    this.transport = undefined
+    this.#status = archived ? 'idle' : 'opening'
+    this.#commands = undefined
+    this.#configOptions = []
+    this.#configRevision++
+    this.#publish()
+  }
+
+  applyHistory(transport, log, info) {
+    if (this.running || transport.signal.aborted || (this.transport && this.transport !== transport)) return
+    this.#log = log
+    this.#setInfo(info ?? {})
+    this.#status = 'idle'
+    this.#canReopen = true
+    this.#error = undefined
+    this.#publish()
+  }
+
   #ready(response, capabilities, configRevision = this.#configRevision) {
+    this.capabilities = capabilities
+    this.#commands = response?.availableCommands ? acpCommands(response.availableCommands) : this.#commands ?? capabilities.commands
+    this.#tier = response?._meta?.antigravity?.tier?.name
     if (response?.configOptions || configRevision === this.#configRevision) {
-      this.#configOptions = response?.configOptions ?? []
+      this.#configOptions = sessionOptions(response, capabilities)
       this.#configRevision++
     }
     this.#status = 'idle'
@@ -130,11 +176,16 @@ export class AcpSession {
       const capabilities = await transport.ready
       transport.signal.throwIfAborted()
       const { sessionId, cwd } = this.info
-      const input = { sessionId, cwd, mcpServers: [] }
+      this.capabilities = capabilities
+      const { additionalDirectories } = this.info
+      const input = { sessionId, cwd, mcpServers: transport.mcpServers?.(capabilities) ?? [], ...(additionalDirectories && { additionalDirectories }),
+        ...(capabilities.grok && { _meta: { askUserQuestion: true } }) }
       let response
-      if (capabilities.loadSession) {
+      if (capabilities.v2 || capabilities.loadSession) {
         opening.replay = []
-        response = await transport.agent.request(methods.agent.session.load, input)
+        response = capabilities.v2
+          ? await transport.agent.request(methods.agent.session.resume, { ...input, replayFrom: { type: 'start' } })
+          : await transport.agent.request(methods.agent.session.load, input)
         transport.signal.throwIfAborted()
         this.#log = opening.replay
         opening.replay = undefined
@@ -153,23 +204,61 @@ export class AcpSession {
     }
   }
 
+  applyOptions(transport, response) {
+    if (transport.signal.aborted || this.transport) return
+    this.#configOptions = sessionOptions(response, this.capabilities)
+    this.#configRevision++
+    if (response.availableCommands) this.#commands = acpCommands(response.availableCommands)
+    this.#publish()
+  }
+
+  modelsChanged(models) {
+    if (!models?.availableModels) return
+    const fallback = sessionOptions({ models }, { grok: true }).filter(option => option.category !== 'mode')
+    this.capabilities = { ...this.capabilities, models: fallback }
+    this.#configOptions = this.#configOptions.filter(option => !['model', 'thought_level'].includes(option.category)).concat(fallback)
+    this.#configRevision++
+    this.#publish()
+  }
+
   update(update) {
-    const infoChanged = update.sessionUpdate === 'session_info_update' && this.#setInfo(update)
-    if (update.sessionUpdate === 'config_option_update') {
-      this.#configOptions = update.configOptions
+    const type = update.sessionUpdate
+    const root = !update.childSessionId
+    const infoChanged = root && (type === 'session_info_update' && this.#setInfo(update)
+      || type === 'session_summary_generated' && this.#setInfo({ title: update.session_summary }))
+    if (root && type === 'available_commands_update') this.#commands = acpCommands(update.availableCommands)
+    if (root && type === 'config_option_update') {
+      this.#configOptions = sessionOptions(update, this.capabilities, this.#configOptions)
       this.#configRevision++
     }
+    if (root && (type === 'current_mode_update' || type === 'model_changed')) {
+      const values = { mode: update.currentModeId, model: update.model_id, thought_level: update.reasoning_effort }
+      this.#configOptions = this.#configOptions.map(item => values[item.category] == null ? item
+        : { ...item, currentValue: values[item.category] })
+    }
+    if (root && type === 'queue_changed' && this.capabilities.grok) this.#queue.observe(update.entries ?? [])
     const historical = this.#opening?.replay
     const replay = historical !== undefined
     const entries = historical ?? this.#log
     const time = Date.now()
-    if (!replay && this.#running) this.#recordActivity(time)
+    if (!replay && (this.#running || ['agent_message_chunk', 'user_message_chunk', 'tool_call'].includes(type))) this.#recordActivity(time)
     entries.push({ kind: 'update', time, replay, update })
+    if (!replay && root && type === 'state_update') {
+      if (update.state === 'idle' && this.#running) return this.#finish(this.#running, { stopReason: update.stopReason })
+      if (['running', 'requires_action'].includes(update.state) && !this.#running) {
+        this.#running = { cancelling: false }
+        this.#status = 'running'
+      }
+    }
     if (!replay || infoChanged) this.#publish()
   }
 
   #unavailable(message) {
     this.transport = undefined
+    this.#queue.paused = true
+    this.#queue.native = []
+    this.#commands = undefined
+    this.#configOptions = []
     this.#status = 'unavailable'
     this.#error = message
     if (this.#running) {
@@ -194,76 +283,181 @@ export class AcpSession {
     return true
   }
 
-  /** 登记回执后再调用原生协议。连接不明时保留回执并等用户重开原生历史。 */
-  prompt(requestId, content) {
-    if (this.receipt(requestId, content)) return
-    if (this.#status !== 'idle') throw new AcpHostError('当前 ACP 会话正在运行或尚未就绪。', 409)
-    const transport = this.transport
-    transport.signal.throwIfAborted()
-    const { sessionId } = this.info
-    this.#receipts.set(requestId, contentDigest(content))
-    this.#appendTurnActivity({ kind: 'prompt', requestId, content })
-    const running = { cancelling: false }
+  /** 用浏览器原始提交做去重。上传收据和引用解析后的正文可以随历史变化。 */
+  async prompt(requestId, content, mode = 'queue', submitted = content) {
+    if (this.receipt(requestId, submitted)) return
+    if (this.#queue.waiting.some(item => item.requestId === requestId)) {
+      throw new AcpHostError('此条输入已暂停，请在队列中核对。', 409)
+    }
+    if (!['idle', 'running'].includes(this.#status)) throw new AcpHostError('当前 ACP 会话尚未就绪。', 409)
+    this.transport.signal.throwIfAborted()
+    const entry = { requestId, content, ...(mode === 'scheduled' && { scheduled: true }) }
+    if (mode === 'steer') {
+      const pending = this.#steering.get(requestId)
+      if (pending) {
+        if (pending.digest !== contentDigest(submitted)) throw new AcpHostError('ACP 插话 ID 已经用于不同内容。', 409)
+        return pending.promise
+      }
+      if (!this.running) throw new AcpHostError('当前轮次已结束，插话未送达。', 409)
+      const promise = this.steer(entry)
+      this.#steering.set(requestId, { digest: contentDigest(submitted), promise })
+      try { await promise } finally { this.#steering.delete(requestId) }
+    } else if (this.running || this.#queue.waiting.length) {
+      this.#queue.waiting.push(entry)
+    } else this.#start(entry)
+    this.#receipts.set(requestId, contentDigest(submitted))
+    this.#publish()
+  }
+
+  #start(entry) {
+    this.info = { ...this.info, blank: false }
+    this.#error = undefined
+    this.#appendTurnActivity({ kind: 'prompt', ...entry })
+    if (entry.rejected) {
+      this.#receipts.set(entry.requestId, contentDigest(entry.content))
+      delete entry.rejected
+    }
+    this.#queue.paused = false
+    const running = { cancelling: false, entry }
     this.#running = running
     this.#status = 'running'
-    this.#publish()
-    const done = result => {
-      if (this.transport !== transport || this.#running !== running) return
-      this.#running = undefined
-      this.#appendTurnActivity({ kind: 'done', ...result })
-      this.#status = 'idle'
-      this.cancelPermissions(false)
-      this.#publish()
-      this.#onTurnEnded()
-    }
-    void transport.agent.request(methods.agent.session.prompt, { sessionId, prompt: content }).then(
-      result => done({ stopReason: result.stopReason }),
-      error => done({ error: publicAcpError(error).message }),
+    void sendAcpPrompt(this, entry, false).then(
+      result => { if (result) this.#finish(running, result) },
+      error => this.#finish(running, turnFailure(error)),
     )
   }
 
-  requestPermission({ toolCall, options }, signal) {
-    if (signal.aborted || !this.#running || this.#running.cancelling) return { outcome: cancelled }
+  #finish(running, result) {
+    if (this.#running !== running) return
+    this.#running = undefined
+    this.#appendTurnActivity({ kind: 'done', ...result })
+    this.#status = 'idle'
+    // 子任务可能继续等待回答。只撤销当前根轮次发起的交互，其他请求遵循各自的取消信号。
+    for (const pending of this.#permissions.values()) {
+      if (pending.turn === running || result.rejected) pending.settle(pending.cancelled, false)
+    }
+    if (result.rejected) {
+      // Claude 的写入者保护会撤销已加载的会话，下一次查看重新走只读历史。
+      const { entry } = running
+      if (entry) {
+        this.#receipts.delete(entry.requestId)
+        // 已从编辑器交接的输入保留在暂停队列，等待用户处理，不会因重放而消失。
+        if (!entry.scheduled) this.#queue.waiting.unshift({ ...entry, rejected: true })
+      }
+      this.transport = undefined
+      this.#error = result.error
+    }
+    if (result.error || result.stopReason === 'cancelled') this.#queue.paused = true
+    if (!this.#queue.paused && this.#queue.waiting.length) this.#start(this.#queue.waiting.shift())
+    this.#publish()
+    this.#onTurnEnded()
+  }
+
+  async steer(entry) {
+    const running = this.#running
+    if (!running || running.cancelling) throw new AcpHostError('当前轮次无法接收插话。', 409)
+    const transport = this.transport
+    // agy 的第二次 prompt 和首次一样在轮次结束才答复。插话回执不能抢先结束主轮次。
+    const sending = sendAcpPrompt(this, entry, true)
+    if (this.capabilities.antigravity) {
+      void sending.catch(error => {
+        if (this.transport === transport) { this.#error = publicAcpError(error).message; this.#publish() }
+      })
+    } else await sending
+    transport.signal.throwIfAborted()
+    this.#appendTurnActivity({ kind: 'steer', ...entry })
+    this.#publish()
+  }
+
+  /** Claude 的空闲目标请求会占用完整的 prompt 周期，需像普通提交一样允许停止和审批。 */
+  async changeGoal(action, objective) {
+    const sessionId = this.info.sessionId
+    const operation = { sessionId, action, ...(objective && { objective }) }
+    if (this.running) return this.transport.agent.request('_session/goal', operation)
+    if (this.#queue.waiting.length) throw new AcpHostError('请先处理尚未发送的消息。', 409)
+    this.#start({ requestId: randomUUID(), content: [{ type: 'text', text: '/goal ' + (objective ?? 'clear') }], goal: operation })
+    this.#publish()
+  }
+
+  async changeQueue(id, action, prepare) {
+    if (action?.kind === 'resume') this.#queue.paused = false
+    else await this.#queue.change(this, id, action, prepare)
+    if (!this.running && !this.#queue.paused && this.#queue.waiting.length) this.#start(this.#queue.waiting.shift())
+    this.#publish()
+  }
+
+  requestPermission(method, params, signal) {
+    const cancelled = cancelledInteraction(method)
+    if (signal.aborted || this.#running?.cancelling) return cancelled
+    const interaction = acpInteraction(method, params)
+    if (!interaction) return cancelled
     const requestId = randomUUID()
     const { promise, resolve } = Promise.withResolvers()
     const abort = () => settle(cancelled)
     const settle = (outcome, publish = true) => {
       if (!this.#permissions.delete(requestId)) return
       signal.removeEventListener('abort', abort)
-      resolve({ outcome })
-      if (publish) this.#publish()
+      resolve(outcome)
+      if (publish) { this.#publish(); this.#onTurnEnded() }
     }
-    this.#permissions.set(requestId, { view: { requestId, toolCall, options }, settle })
+    const turn = params.sessionId === this.info.sessionId ? this.#running : undefined
+    this.#permissions.set(requestId, { turn, view: { requestId, ...interaction.view }, settle, cancelled,
+      answer: interaction.answer, elicitationId: params.elicitationId })
     signal.addEventListener('abort', abort, { once: true })
     this.#publish()
     return promise
   }
 
-  settlePermission(requestId, optionId) {
+  settlePermission(requestId, optionId, answer) {
     const pending = this.#permissions.get(requestId)
     if (!pending) throw new AcpHostError('ACP 审批已结束。', 404)
-    if (optionId === undefined) pending.settle(cancelled)
-    else if (pending.view.options.some(option => option.optionId === optionId)) pending.settle({ outcome: 'selected', optionId })
-    else throw new AcpHostError('请选择 Agent 提供的审批选项。', 400)
+    pending.settle(pending.answer(optionId, answer))
+  }
+
+  completeElicitation(id) {
+    if (id != null) for (const item of this.#permissions.values()) {
+      if (item.elicitationId === id) item.settle({ action: 'accept' })
+    }
   }
 
   cancelPermissions(publish = true) {
     const pending = this.#permissions.size > 0
-    for (const { settle } of this.#permissions.values()) settle(cancelled, false)
+    for (const { settle, cancelled } of this.#permissions.values()) settle(cancelled, false)
     if (publish && pending) this.#publish()
   }
 
   async cancel() {
     const running = this.#running
-    if (!running || running.cancelling) return
+    if ((!running && !this.#permissions.size) || running?.cancelling) return
+    this.#queue.paused = true
     const transport = this.transport
-    running.cancelling = true
+    if (running) running.cancelling = true
     try {
       await transport.agent.notify(methods.agent.session.cancel, { sessionId: this.info.sessionId })
       if (this.#running === running) this.cancelPermissions()
     } catch (error) {
-      running.cancelling = false
+      if (running) running.cancelling = false
       throw error
+    }
+  }
+
+  /** 先选模型再读取其余可用值。新会话已创建时不能因旧偏好失效而重复创建。 */
+  async applyDefaults(defaults) {
+    for (const category of ['model', 'thought_level', 'mode']) {
+      const option = this.#configOptions.find(item => item.category === category && item.type === 'select')
+      if (!option || !Object.hasOwn(defaults, option.id)) continue
+      const value = defaults[option.id]
+      if (value === option.currentValue) continue
+      try {
+        if (!option.options.flatMap(item => item.options ?? [item]).some(item => item.value === value)) {
+          throw new AcpHostError('此会话没有对应的默认选项。', 409)
+        }
+        await this.configure(option.id, value)
+      } catch (error) {
+        this.#error = '新会话默认值未全部应用。' + publicAcpError(error).message
+        this.#publish()
+        break
+      }
     }
   }
 
@@ -282,11 +476,15 @@ export class AcpSession {
       throw new AcpHostError('ACP 配置值类型不符。', 400)
     }
     const revision = this.#configRevision
-    const response = await transport.agent.request(methods.agent.session.setConfigOption, {
-      sessionId: this.info.sessionId, configId, value, ...(option.type === 'boolean' && { type: 'boolean' }),
-    })
+    const { sessionId } = this.info
+    const method = option.method ?? methods.agent.session.setConfigOption
+    const params = method === 'session/set_mode' ? { sessionId, modeId: value }
+      : method === 'session/set_model' ? { sessionId, modelId: value }
+        : { sessionId, configId, value, ...(option.type === 'boolean' ? { type: 'boolean' } : this.capabilities.v2 && { type: 'id' }) }
+    const response = await transport.agent.request(method, params)
     if (this.transport === transport && this.#configRevision === revision) {
-      this.#configOptions = response.configOptions
+      this.#configOptions = response?.configOptions ? sessionOptions(response, this.capabilities, this.#configOptions)
+        : this.#configOptions.map(item => item.id === configId ? { ...item, currentValue: value } : item)
       this.#configRevision++
       this.#publish()
     }

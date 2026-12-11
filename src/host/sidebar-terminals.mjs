@@ -130,62 +130,62 @@ export async function installCodexSidebarTerminals(ctx, { owners, readWorkspace,
   class CodexTerminalService extends TypertRemoteService {
     constructor() { super(ctx, codexTerminalNamespace) }
 
-    controller() {
+    controller(id) {
       const invocation = this.ctx.invocation
       if (invocation?.peer.principal.kind !== 'owner') {
         throw new RemoteError('remote-access/denied', '只有 Host 所有者可以使用终端。', {
           action: `${codexTerminalNamespace}/${invocation?.request.method ?? ''}`, reason: 'owner-required',
         })
       }
-      if (!available()) throw new RemoteError('terminal/unavailable', 'Codex 终端不可用。', {})
+      if (!available(id)) throw new RemoteError('terminal/unavailable', '当前会话的终端不可用。', {})
       // 在当前调用作用域取控制器，让 attach 继续读取 Gateway 的上行流。
       return this.ctx.isolate('terminalController', isolation).get('terminalController')
     }
 
     async environment(value, signal) {
-      const controller = this.controller()
       const scope = decodeTerminalScope(value)
+      const controller = this.controller(scope.id)
       const cwd = await readCwd(scope, signal)
       return controller.environment(agent(scope.id, { cwd }), signal)
     }
 
     async shells(value, signal) {
-      const controller = this.controller()
       const scope = decodeTerminalScope(value)
+      const controller = this.controller(scope.id)
       await readCwd(scope, signal)
       return controller.shells(agent(scope.id), signal)
     }
 
     create(value, request, signal) {
-      const controller = this.controller()
       const scope = decodeTerminalScope(value)
+      const controller = this.controller(scope.id)
       const owner = owners.owner(scope.id, request.id)
       owners.remember(owner, request.id)
       return controller.create(agent(owner, scope), request, signal)
     }
 
     list(id) {
-      return listTerminals(this.controller(), owners, id)
+      return listTerminals(this.controller(id), owners, id)
     }
 
     watch(id, signal) {
-      return watchTerminals(this.controller(), owners, id, AbortSignal.any([signal, lifetime.signal]))
+      return watchTerminals(this.controller(id), owners, id, AbortSignal.any([signal, lifetime.signal]))
     }
 
     attach(id, terminalId, signal) {
-      return this.controller().attach(agent(owners.owner(id, terminalId)), terminalId, signal)
+      return this.controller(id).attach(agent(owners.owner(id, terminalId)), terminalId, signal)
     }
 
     retain(id, terminalId, signal) {
-      return this.controller().retain(owners.owner(id, terminalId), terminalId, signal)
+      return this.controller(id).retain(owners.owner(id, terminalId), terminalId, signal)
     }
 
     rename(id, terminalId, title) {
-      return this.controller().rename(agent(owners.owner(id, terminalId)), terminalId, title)
+      return this.controller(id).rename(agent(owners.owner(id, terminalId)), terminalId, title)
     }
 
     close(id, terminalId) {
-      const controller = this.controller()
+      const controller = this.controller(id)
       const owner = owners.owner(id, terminalId)
       owners.remember(owner, terminalId)
       return controller.close(agent(owner), terminalId)

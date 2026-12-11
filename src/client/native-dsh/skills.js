@@ -15,23 +15,29 @@ function skillHit(draft, caret, draftRev) {
 
 /** 将 Codex 的 $ 输入交给 DSH 原生候选菜单和编辑器选取流程。 */
 export function installCodexSkills(ctx, aggregate = false) {
+  const native = id => aggregate ? codexNativeSessionId(id) : id
+  return installSkillSource(ctx, aggregate ? 'codex-skill' : 'skill', aggregate ? id => native(id) !== undefined : null,
+    async (sessions, id, signal) => {
+      const target = sessionReadScope(sessions, id, undefined, native(id))
+      return target ? (await readPage('skills', target, signal)).skills : []
+    }, '$')
+}
+
+/** 复用原生菜单和选区校验。选中后插入来源自己能识别的可编辑文本。 */
+export function installSkillSource(ctx, name, ownsSession, load, prefix) {
   return ctx.inject(['inputTriggers', 'sessions'], scope => scope.effect(() => {
     const triggers = scope.inputTriggers
     const source = {
       trigger: '$',
-      name: aggregate ? 'codex-skill' : 'skill',
+      name,
       async candidates({ sessionId }, { query, signal }) {
-        const threadId = aggregate ? codexNativeSessionId(sessionId) : sessionId
-        if (aggregate && threadId === undefined) return []
-        const target = sessionReadScope(scope.sessions, sessionId, undefined, threadId)
-        if (!target) return []
-        const { skills } = await readPage('skills', target, signal)
+        if (ownsSession && !ownsSession(sessionId)) return []
+        const skills = await load(scope.sessions, sessionId, signal)
         const search = query.toLowerCase()
         return skills.filter(({ name, label }) => name.toLowerCase().includes(search) || label?.toLowerCase().includes(search))
       },
       onPick({ candidate }) {
-        // 选择和手输使用同一可编辑文本。发送时由 Host 根据当前目录查找原生技能。
-        return { text: `$${candidate.name} ` }
+        return { text: `${prefix}${candidate.name} ` }
       },
     }
     const unregister = triggers.registerSource(source)
@@ -39,7 +45,7 @@ export function installCodexSkills(ctx, aggregate = false) {
     const controllers = new Map()
     function withSkillTrigger(actx) {
       const controller = sessionOf.call(this, actx)
-      if (aggregate && codexNativeSessionId(scope.sessions.scopeOf(actx)) === undefined) return controller
+      if (ownsSession && !ownsSession(scope.sessions.scopeOf(actx))) return controller
       if (controllers.has(controller)) return controller
       const track = controller.track
       let previousHit

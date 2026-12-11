@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
+import { acpScopePrefix } from '../shared/acp-files.js'
 import { codexSchedulePath } from '../shared/schedule-for-codex.js'
 import { createScheduleDelivery } from './schedule-delivery.mjs'
 
@@ -67,7 +68,7 @@ function scheduleEvents(changes, signal) {
 }
 
 /** 复用 DSH 已认证的同源传输。原生任务接口与任务资料都由官方插件持有。 */
-export function createCodexScheduleRoute(schedule, changes, ownerSignal) {
+export function createCodexScheduleRoute(schedule, changes, ownerSignal, available = () => true) {
   return {
     path: codexSchedulePath,
     methods: ['GET', 'POST'],
@@ -86,7 +87,15 @@ export function createCodexScheduleRoute(schedule, changes, ownerSignal) {
       const input = schema.safeParse(params)
       if (!input.success) return failed('schedule/input-invalid', 400, { code: 'invalid_rule' })
       try {
-        return json({ ok: true, value: await run(schedule, input.data, signal) })
+        // 共用计划域也要遵守入口可用性。已有计划按存储里的目标校验，不能靠改写请求切换来源。
+        const permitted = target => !target || available(target.sessionId?.startsWith(acpScopePrefix) === true)
+        if (!permitted(params?.target ?? params?.patch?.target)
+          || params?.id && !permitted((await schedule.view({ id: params.id })).target)
+          || method === 'deleteInactive' && (!available(true) || !available(false))) {
+          return failed('schedule/method-not-found', 404)
+        }
+        const value = await run(schedule, input.data, signal)
+        return json({ ok: true, value: method === 'catalog' ? value.filter(item => permitted(item.target)) : value })
       } catch (error) {
         return error?.code === 'schedule/input-invalid' ? failed(error.code, 400, error.details) : failed('schedule/unavailable', 503)
       }
@@ -95,7 +104,7 @@ export function createCodexScheduleRoute(schedule, changes, ownerSignal) {
 }
 
 /** 共存页面切换不卸载 Host 插件，计划只随 DSH Profile 的生命周期运行。 */
-export function installCodexSchedule(ctx, register, submit, ownerSignal) {
+export function installCodexSchedule(ctx, register, submit, ownerSignal, getAcpRuntime, available) {
   ctx.plugin({
     name: 'dsh-schedule-for-codex',
     inject: ['storageDomain'],
@@ -108,9 +117,9 @@ export function installCodexSchedule(ctx, register, submit, ownerSignal) {
       // DSH 的存储根是 Home 级别。不同 Profile 各自持有任务域，避免两个 Host 投递同一个计划。
       const profile = scope.get('profileContext')?.name ?? 'default'
       const key = createHash('sha256').update(profile).digest('hex').slice(0, 16)
-      const schedule = createScheduleForCodex(storage, scope, createScheduleDelivery(submit, ownerSignal),
+      const schedule = createScheduleForCodex(storage, scope, createScheduleDelivery(submit, ownerSignal, undefined, getAcpRuntime),
         () => changes.dispatchEvent(new Event('changed')), `codex_schedule_${key}`)
-      register(createCodexScheduleRoute(schedule, changes, ownerSignal), scope)
+      register(createCodexScheduleRoute(schedule, changes, ownerSignal, available), scope)
     },
   })
 }

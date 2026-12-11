@@ -9,7 +9,7 @@ import { readPage, writeCodexCapability } from '../api.js'
 import { selectedLoadedThreadId } from './catalog.js'
 
 const locale = 'codex.plugins'
-const labels = {
+export const pluginLabels = {
   zh: {
     title: 'Codex 插件', installed: '已安装', available: '可发现的插件', disabled: '已停用', refresh: '刷新', loading: '正在读取插件…',
     empty: 'Codex 当前未返回插件。', search: '搜索插件', noResults: '没有匹配的插件。', back: '返回插件列表',
@@ -36,7 +36,7 @@ const pluginName = plugin => plugin.interface?.displayName || plugin.name
 const batchSize = 40
 const cacheLifetime = 2 * 60_000
 
-function usePluginPage(cache, page, parameters, refresh) {
+function usePluginPage(cache, page, parameters, refresh, read = readPage) {
   const query = parameters && new URLSearchParams(parameters).toString()
   const previousRefresh = useRef(refresh)
   const [state, setState] = useState(null)
@@ -58,7 +58,7 @@ function usePluginPage(cache, page, parameters, refresh) {
     const params = Object.fromEntries(new URLSearchParams(query))
     if (changed && refresh?.force) params.fresh = 1
     setState({ query, loading: true })
-    void readPage(page, params, signal).then(value => {
+    void read(page, params, signal).then(value => {
       if (controller.signal.aborted) return
       cache.delete(query)
       cache.set(query, { value, expiresAt: Date.now() + cacheLifetime })
@@ -68,7 +68,7 @@ function usePluginPage(cache, page, parameters, refresh) {
       if (!controller.signal.aborted) setState({ query, error: error.message })
     })
     return () => controller.abort()
-  }, [cache, page, query, refresh])
+  }, [cache, page, query, refresh, read])
   return { value: cached?.value, loading: query != null && (current ? Boolean(current.loading) : !cached), error: current?.error }
 }
 
@@ -171,7 +171,7 @@ function PluginNames({ title, values }) {
   </section>
 }
 
-function PluginDetail({ selection, detail, apps, installResult, busy, change, rememberLink, t }) {
+function PluginDetail({ selection, detail, apps, installResult, busy, change, rememberLink, t, readOnly }) {
   const [confirm, setConfirm] = useState(null)
   const plugin = detail.value?.plugin
   const summary = plugin?.summary ?? selection.plugin
@@ -193,15 +193,15 @@ function PluginDetail({ selection, detail, apps, installResult, busy, change, re
           </Tag>
         </div>}
       </div>
-      <div className="codex-settings-actions">
+      {!readOnly && <div className="codex-settings-actions">
         {pluginCanToggle(summary) && <Button variant="outline" size="sm" disabled={busy || Boolean(confirm)}
           onClick={() => { void change(toggle, selection.source) }}>{t(toggle)}</Button>}
         {canChange && confirm !== action && <Button variant="outline" size="sm" disabled={busy}
           onClick={() => setConfirm(action)}>{t(action)}</Button>}
-      </div>
+      </div>}
     </header>
-    {!canChange && <p className="codex-settings-notice">{t('unavailable')}</p>}
-    {confirm === action && <div className="codex-settings-card codex-settings-toolbar">
+    {!readOnly && !canChange && <p className="codex-settings-notice">{t('unavailable')}</p>}
+    {!readOnly && confirm === action && <div className="codex-settings-card codex-settings-toolbar">
       <p>{t(`confirm.${action}`, { name })}</p>
       <div className="codex-settings-actions">
         <Button variant="outline" size="sm" disabled={busy} onClick={() => setConfirm(null)}>{t('cancel')}</Button>
@@ -227,9 +227,8 @@ function PluginDetail({ selection, detail, apps, installResult, busy, change, re
   </>
 }
 
-function PluginSettings({ useCodexHistory, cache, t }) {
-  const cwd = useCodexHistory(state => state.selected?.cwd)
-  const threadId = useCodexHistory(selectedLoadedThreadId)
+/** 插件目录只经指定来源加载，缓存由调用方绑定在该来源下。 */
+export function PluginSettings({ cwd, threadId, cache, t, read, write = writeCodexCapability, reload, readOnly }) {
   const [selection, setSelection] = useState(null)
   const [search, setSearch] = useState('')
   const [actionError, setActionError] = useState('')
@@ -242,12 +241,12 @@ function PluginSettings({ useCodexHistory, cache, t }) {
   const changing = useRef(false)
   const header = useRef(null)
   const scope = cwd ? { cwd } : {}
-  const installed = usePluginPage(cache.inventory, 'plugins', { ...scope, part: 'installed' }, inventoryRefresh)
-  const catalog = usePluginPage(cache.inventory, 'plugins', { ...scope, part: 'catalog' }, inventoryRefresh)
-  const detail = usePluginPage(cache.detail, 'plugin', selection?.source, detailRefresh)
+  const installed = usePluginPage(cache.inventory, 'plugins', { ...scope, part: 'installed' }, inventoryRefresh, read)
+  const catalog = usePluginPage(cache.inventory, 'plugins', { ...scope, part: 'catalog' }, inventoryRefresh, read)
+  const detail = usePluginPage(cache.detail, 'plugin', selection?.source, detailRefresh, read)
   const appIds = detail.value?.plugin.apps?.map(app => app.id)
   const apps = usePluginPage(cache.apps, 'plugin-apps', appIds?.length
-    ? { appIds: JSON.stringify(appIds), ...(threadId && { threadId }) } : null, appsRefresh)
+    ? { appIds: JSON.stringify(appIds), ...(threadId && { threadId }) } : null, appsRefresh, read)
   const loading = selection ? detail.loading || apps.loading : installed.loading || catalog.loading
   useEffect(() => {
     function returnFromAuth() {
@@ -276,12 +275,13 @@ function PluginSettings({ useCodexHistory, cache, t }) {
     }
   }
   async function change(action, target) {
-    if (changing.current) return
+    if (readOnly || changing.current) return
     changing.current = true
     setBusy(true)
     setActionError('')
     try {
-      const result = await writeCodexCapability('plugins', { action, ...target })
+      const result = await write('plugins', { action, ...target })
+      if (reload) choose(null)
       setInstallResult(action === 'install' ? result : null)
       for (const table of Object.values(cache)) {
         for (const entry of table.values()) entry.expiresAt = 0
@@ -302,12 +302,15 @@ function PluginSettings({ useCodexHistory, cache, t }) {
         ? <Button variant="ghost" size="sm" icon={<IconChevronLeftOutlineMedium size={14} />} disabled={busy}
             onClick={() => choose(null)}>{t('back')}</Button>
         : <h2>{t('title')}</h2>}
+      {reload && !readOnly && <Button variant="outline" size="sm" disabled={loading || busy}
+        onClick={() => void change('reload')}>{t('reload')}</Button>}
       <Button variant="outline" size="sm" icon={<IconRefreshOutlineRegular size={14} />} disabled={loading || busy}
         onClick={refresh}>{t('refresh')}</Button>
     </header>
+    {readOnly && <p role="status" className="codex-settings-notice">{t('readOnly')}</p>}
     {actionError && <p role="alert" className="codex-settings-notice">{actionError}</p>}
     {selection
-      ? <PluginDetail key={selection.key} {...{ selection, detail, apps, installResult, change, t }} busy={busy || detail.loading}
+      ? <PluginDetail key={selection.key} {...{ selection, detail, apps, installResult, change, t, readOnly }} busy={busy || detail.loading}
           rememberLink={() => { expectingReturn.current = true }} />
       : <>
         {installed.loading && !installed.value && <p role="status" className="codex-settings-notice">{t('loading')}</p>}
@@ -326,9 +329,10 @@ export function installCodexPluginSettings(ctx) {
   const id = 'codex-plugins'
   // 设置切页会卸载组件，缓存随插件实例保留，并按目录、插件来源和会话隔离。
   const cache = { inventory: new Map(), detail: new Map(), apps: new Map() }
-  ctx.effect(() => ctx.locale.register(locale, labels))
+  ctx.effect(() => ctx.locale.register(locale, pluginLabels))
   const t = ctx.locale.bind(locale)
   ctx.slots.inject(name, () => ctx.slots.register({ name, id, order: 80, label: () => t('title'), locale },
-    props => <PluginSettings {...props} cache={cache} />))
+    ({ useCodexHistory, t }) => <PluginSettings t={t} cache={cache}
+      cwd={useCodexHistory(state => state.selected?.cwd)} threadId={useCodexHistory(selectedLoadedThreadId)} />))
   ctx.slots.inject(icon, () => ctx.slots.register({ name: icon, id }, ({ size }) => <IconPluginPinwheelOutlineRegular size={size} />))
 }

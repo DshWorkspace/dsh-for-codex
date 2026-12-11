@@ -13,9 +13,9 @@ function choicesOf(schema) {
     return schema.enum.map((value, index) => ({ value, label: schema.enumNames?.[index] ?? value }))
   }
   const entries = schema.oneOf ?? schema.anyOf
-  if (Array.isArray(entries) && entries.every(entry => isObject(entry) && uses(entry, ['const', 'title'])
+  if (Array.isArray(entries) && entries.every(entry => isObject(entry) && uses(entry, ['const', 'title', 'description', '_meta'])
     && typeof entry.const === 'string' && typeof entry.title === 'string')) {
-    return entries.map(({ const: value, title: label }) => ({ value, label }))
+    return entries.map(({ const: value, title: label, description }) => ({ value, label, ...(description && { description }) }))
   }
 }
 
@@ -23,7 +23,7 @@ function fieldOf(name, schema, required) {
   if (!isObject(schema)) return
   const { type, title, description, format, minLength, maxLength, minimum, maximum, minItems, maxItems } = schema
   if (title != null && typeof title !== 'string' || description != null && typeof description !== 'string') return
-  const common = ['type', 'title', 'description', 'default']
+  const common = ['type', 'title', 'description', 'default', '_meta']
   const field = { name, type, title, description, required }
   let constraints
   const hasChoices = Object.hasOwn(schema, 'enum') || Object.hasOwn(schema, 'oneOf')
@@ -52,7 +52,7 @@ function fieldOf(name, schema, required) {
 
 function fieldsOf(schema) {
   if (!isObject(schema) || schema.type !== 'object' || !isObject(schema.properties)
-    || !uses(schema, ['type', 'properties', 'required', '$schema'])) return
+    || !uses(schema, ['type', 'properties', 'required', '$schema', '_meta', 'additionalProperties'])) return
   const { properties, required } = schema
   if (required != null && (!strings(required) || required.some(key => !Object.hasOwn(properties, key)))) return
   const fields = Object.entries(properties).map(([name, field]) => fieldOf(name, field, required?.includes(name) ?? false))

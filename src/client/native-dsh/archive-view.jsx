@@ -1,5 +1,6 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { Button, IconPinFillRegular, IconTrashOutlineRegular, MenuItemButton, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
+import { acpHistorySupport } from '../../shared/acp-history.js'
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 
 const locale = 'codex.archive'
@@ -194,7 +195,23 @@ function DeleteDialog({ request, deleteSession, close, t }) {
 
 /** 归档行提供原生导航的直接阅读入口。永久删除须在独立于菜单的弹窗内确认。 */
 export function installArchiveView(ctx, deleteSession, nativeThreadId = id => id) {
-  const ownsSession = id => nativeThreadId(id) !== undefined
+  const acpSession = id => ctx.get('sessions')?.acpSession?.(id)
+  const ownsSession = id => nativeThreadId(id) !== undefined || Boolean(acpSession(id))
+  const canDelete = id => {
+    const target = acpSession(id)
+    return target
+      ? acpHistorySupport(target.source.capabilities.getSnapshot()).delete
+        && ctx.get('remoteAccess')?.source('session', id, 'workspace/archiveSession').getSnapshot()
+      : nativeThreadId(id) !== undefined
+  }
+  async function remove(id) {
+    const target = acpSession(id)
+    if (!target) return deleteSession(nativeThreadId(id))
+    if (!canDelete(id)) throw new Error('此会话不允许删除。')
+    await target.source.sessions.deleteSession(target.raw)
+    const navigation = ctx.get('uiWorkspace')
+    if (navigation?.mainReference?.sessionId === id) navigation.clearMain()
+  }
   const deleteRequest = createSnapshotStore(null)
   ctx.effect(() => ctx.locale.register(locale, labels))
   ctx.inject(['uiWorkspace', 'workspaces'], scope => {
@@ -206,13 +223,13 @@ export function installArchiveView(ctx, deleteSession, nativeThreadId = id => id
     }, props => ownsSession(props.sessionId) ? <ArchivedRowNavigation {...props} /> : null))
   })
   ctx.inject(['uiWorkspace', 'workspaces', 'contextMenus', 'remoteAccess'], scope => registerArchivedPinMenu(scope, ownsSession))
-  ctx.inject(['sessions', 'workspaces'], scope => scope.effect(() => adaptRenameDialog(scope, ownsSession)))
+  ctx.inject(['sessions', 'workspaces'], scope => scope.effect(() => adaptRenameDialog(scope, id => nativeThreadId(id) !== undefined)))
   ctx.slots.inject(menu, () => ctx.slots.register({
     name: menu, id: 'codex-delete-session', order: 500, locale,
     inject: () => ({ requestDelete: request => deleteRequest.set(request) }),
-  }, props => ownsSession(props.sessionId) ? <DeleteMenuAction {...props} /> : null))
+  }, props => canDelete(props.sessionId) ? <DeleteMenuAction {...props} /> : null))
   ctx.slots.inject(overlay, () => ctx.slots.register({
     name: overlay, id: 'codex-delete-session-confirm', locale,
-    inject: () => ({ hooks: { deleteRequest }, deleteSession: id => deleteSession(nativeThreadId(id)), close: () => deleteRequest.set(null) }),
+    inject: () => ({ hooks: { deleteRequest }, deleteSession: remove, close: () => deleteRequest.set(null) }),
   }, DeleteConfirmation))
 }

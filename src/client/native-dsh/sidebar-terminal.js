@@ -1,3 +1,4 @@
+import { acpWorkspaceScope } from '../native-acp/workspace-id.js'
 import { isLocalSessionId, worktreeSelection } from '../../shared/local-session.js'
 import { codexTerminalDescriptors, codexTerminalNamespace, encodeTerminalScope } from '../../shared/sidebar-terminals.js'
 import { codexDisplaySessionId, codexNativeSessionId } from './codex-session-id.js'
@@ -8,7 +9,7 @@ const launchMethods = new Set(['environment', 'shells', 'create'])
 /** 原生终端界面持有会话模型，Codex 终端使用独立的 Host 服务。 */
 export function installSidebarTerminals(ctx, aggregate = false) {
   const handoffs = new Map()
-  const sourceId = id => aggregate ? codexNativeSessionId(id) : id
+  const sourceId = id => aggregate ? acpWorkspaceScope(id) ?? codexNativeSessionId(id) : id
   const displayId = id => aggregate ? codexDisplaySessionId(id) : id
   ctx.inject(['remote', 'remote.terminal', 'typert'], async scope => {
     const native = scope.remote.terminal

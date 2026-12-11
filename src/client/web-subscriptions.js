@@ -57,7 +57,7 @@ export function watchSubscription(open, kind, query, signal, receive, disconnect
       const frames = response.body.pipeThrough(new TextDecoderStream()).pipeThrough(new EventSourceParserStream())
       for await (const { event, data } of frames) {
         active.throwIfAborted()
-        receive(data, event)
+        await receive(data, event)
       }
       if (!signal.aborted) disconnected?.(new Error('实时订阅已断开。'))
     } catch (error) {

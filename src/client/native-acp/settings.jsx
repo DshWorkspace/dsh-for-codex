@@ -4,7 +4,8 @@ import css from '@deepseek-ai/dsh-client-ui-settings-models/src/client/ModelsSec
 import { useEffect, useId, useState, useSyncExternalStore } from 'react'
 import { acpAgentPresets } from '../../shared/acp-presets.js'
 import { leaveBlock } from '../web-mode.jsx'
-import { acpSourcesChanged, createAcpSettingsRequests, parseAcpArguments } from './settings-state.js'
+import { AcpDefaults } from './defaults.jsx'
+import { acpSourcesChanged, createAcpSettingsRequests, parseAcpArguments, parseAcpMcpServers } from './settings-state.js'
 
 const locale = 'acp.settings'
 const labels = {
@@ -17,6 +18,10 @@ const labels = {
     grokHelp: '在 DSH Host 上安装并登录 Grok Build。命令可填写绝对路径。',
     claudeHelp: '在 DSH Host 上安装 Claude Agent ACP 适配器并配置认证。命令可填写绝对路径。',
     antigravityHelp: '在 DSH Host 上安装 Antigravity CLI 1.5.0 或更新版本。尚未登录时运行 agy acp --login。',
+    agentDefault: '跟随 Agent', newSessionDefaults: '此浏览器中的新会话默认值',
+    mcpServers: 'MCP 服务（可选）', invalidServers: '请输入包含服务名称的 JSON 数组。',
+    serversHelp: '仅填写可信的 stdio、HTTP 或 SSE 服务。使用 ACP JSON 数组，Agent 只接收支持的类型。',
+    replaceServers: '填写完整数组替换全部服务，留空保留原值，输入 [] 清空。已保存的配置只显示名称。',
     invalidArguments: '请输入 JSON 字符串数组。', required: '此项不能为空。',
     environment: '环境变量', envKey: '变量名', envValue: '变量值', addEnv: '添加变量', removeEnv: '移除变量',
     removeEnvKey: '移除变量 {key}', replaceEnv: '输入新值以替换，留空保留原值。', duplicateEnv: '变量名必须唯一。',
@@ -32,6 +37,10 @@ const labels = {
     grokHelp: 'Install and sign in to Grok Build on the DSH host. You can enter an absolute path.',
     claudeHelp: 'Install and configure authentication for Claude Agent ACP on the DSH host. You can enter an absolute path.',
     antigravityHelp: 'Install Antigravity CLI 1.5.0 or later on the DSH host. If needed, sign in with agy acp --login.',
+    agentDefault: 'Agent default', newSessionDefaults: 'Defaults for new sessions in this browser',
+    mcpServers: 'MCP servers (optional)', invalidServers: 'Enter a JSON array of named servers.',
+    serversHelp: 'Use an ACP JSON array of trusted stdio, HTTP or SSE servers. Only supported transports are sent.',
+    replaceServers: 'Replace the full list, leave blank to keep it, or enter [] to clear it. Only saved names are visible.',
     invalidArguments: 'Enter a JSON array of strings.', required: 'This field is required.',
     environment: 'Environment variables', envKey: 'Variable name', envValue: 'Variable value', addEnv: 'Add variable', removeEnv: 'Remove variable',
     removeEnvKey: 'Remove variable {key}', replaceEnv: 'Enter a replacement or leave the field blank to keep the current value.', duplicateEnv: 'Each variable name must be unique.',
@@ -82,6 +91,16 @@ function AutoField({ value, parse = requiredText, apply, invalid, disabled, ...f
         }
       }} />
   </div>
+}
+
+function McpServersField({ names, t, disabled, apply, value, onChange }) {
+  const label = names?.length ? t('mcpServers') + ' · ' + names.join(', ') : t('mcpServers')
+  const props = { ...secretInput, label, disabled, placeholder: '[{"name":"docs","type":"http","url":"https://example.org/mcp"}]' }
+  return apply
+    ? <AutoField {...props} value="" parse={parseAcpMcpServers} hint={t('replaceServers')} invalid={t('invalidServers')}
+        apply={servers => servers === null || apply(servers)} />
+    : <TextField {...props} value={value} onChange={onChange} hint={t('serversHelp')}
+        invalid={parseAcpMcpServers(value) === undefined ? t('invalidServers') : undefined} />
 }
 
 function EnvironmentPair({ entry, setEntry, invalid, disabled, t }) {
@@ -162,6 +181,8 @@ function AgentRow({ agent, mutate, disabled, t }) {
           disabled={disabled} apply={command => update({ command })} />
         <AutoField label={t('arguments')} value={JSON.stringify(agent.args)} parse={parseAcpArguments} hint={t('argsHelp')}
           invalid={t('invalidArguments')} disabled={disabled} apply={args => update({ args })} />
+        <AcpDefaults agent={agent} t={t} />
+        <McpServersField names={agent.mcpServerNames} apply={mcpServers => update({ mcpServers })} {...{ disabled, t }} />
         <EnvironmentEditor keys={agent.envKeys} apply={env => update({ env })} {...{ disabled, t }} />
         <div><Button size="sm" className={css.dangerButton} disabled={disabled} onClick={() => setConfirm(true)}>{t('remove')}</Button></div>
       </div>
@@ -191,21 +212,25 @@ function AddAgent({ preset, mutate, close, disabled, t }) {
   const [name, setName] = useState(preset?.name ?? '')
   const [command, setCommand] = useState(preset?.command ?? '')
   const [argsText, setArgsText] = useState(preset ? JSON.stringify(preset.args) : '')
+  const [serversText, setServersText] = useState('')
   const [enabled, setEnabled] = useState(true)
   const [env, setEnv] = useState([])
   const [nextEnvId, setNextEnvId] = useState(0)
   const [adding, setAdding] = useState(false)
   const args = parseAcpArguments(argsText)
+  const mcpServers = parseAcpMcpServers(serversText)
   const keys = env.map(entry => entry.key.trim())
   const unavailable = adding || disabled
-  const dirty = name || command || argsText || !enabled || env.some(({ key, value }) => key || value)
-  const invalid = !name.trim() || !command.trim() || !args || keys.some(key => !key) || new Set(keys).size !== keys.length
+  const dirty = name || command || argsText || serversText || !enabled || env.some(({ key, value }) => key || value)
+  const invalid = !name.trim() || !command.trim() || !args || mcpServers === undefined
+    || keys.some(key => !key) || new Set(keys).size !== keys.length
 
   async function add(event) {
     event.preventDefault()
     if (unavailable || invalid) return
     setAdding(true)
     const added = await mutate({ action: 'add', name: name.trim(), command: command.trim(), args, enabled,
+      ...(mcpServers?.length && { mcpServers }),
       ...(env.length && { env: Object.fromEntries(env.map((entry, index) => [keys[index], entry.value])) }) })
     if (added) close()
     else setAdding(false)
@@ -218,6 +243,7 @@ function AddAgent({ preset, mutate, close, disabled, t }) {
       onChange={event => setCommand(event.target.value)} />
     <TextField label={t('arguments')} value={argsText} hint={t('argsHelp')} invalid={!args ? t('invalidArguments') : undefined}
       disabled={unavailable} onChange={event => setArgsText(event.target.value)} />
+    <McpServersField value={serversText} disabled={unavailable} t={t} onChange={event => setServersText(event.target.value)} />
     <div className={css.rowHead}>
       <span className={css.fieldLabel}>{t('enabled')}</span>
       <Switch label={t('enabled')} checked={enabled} disabled={unavailable} onChange={setEnabled} />

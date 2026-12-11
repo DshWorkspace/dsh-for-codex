@@ -1,18 +1,25 @@
 import { Button, Menu, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useRef, useState, useSyncExternalStore } from 'react'
+import { McpRequestCard, mcpInteractionLabels } from '../native-dsh/mcp-interaction.jsx'
+import { FileChangesRow, changeLabels } from '../native-dsh/turn-changes.jsx'
+import { acpChanges } from './content.js'
+import { optionChoices } from './defaults.js'
+import { installAcpCommands } from './commands.jsx'
 import { ApprovalFallback } from '../native-dsh/approval-ui.jsx'
+import { replaceMethod } from '../native-dsh/replace-method.js'
 import { adaptSlot } from '../native-dsh/slot-adapter.js'
 import { observeAcpPermission } from './permission-view.js'
 
 const locale = 'harness.approval'
 const labels = {
-  zh: { waiting: '等待审批', permissions: '允许此工具操作？', cancel: '取消' },
-  en: { waiting: 'Waiting for approval', permissions: 'Allow this tool operation?', cancel: 'Cancel' },
+  zh: { ...changeLabels.zh, ...mcpInteractionLabels.zh, resume: '继续队列', recommended: '推荐', waiting: '等待审批', permissions: '允许此工具操作？', cancel: '取消' },
+  en: { ...changeLabels.en, ...mcpInteractionLabels.en, resume: 'Resume queue', recommended: 'Recommended', waiting: 'Waiting for approval', permissions: 'Allow this tool operation?', cancel: 'Cancel' },
 }
 const composer = 'conversation.composer'
 const configSlot = 'conversation.input.left'
 
 function PermissionCard({ request, session, t }) {
+  const [open, setOpen] = useState(false)
   const active = useRef(false)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
@@ -31,8 +38,19 @@ function PermissionCard({ request, session, t }) {
     active.current = false
     setPending(false)
   }
+  const { permission, toolCall, review } = request
+  const input = toolCall.rawInput
+  const changes = acpChanges(toolCall.content)
+  const heading = <>
+    {permission?.title ?? toolCall.title}
+    {permission?.description && <p>{permission.description}</p>}
+    {review && <p>{typeof review === 'string' ? review : review.reason ?? review.description ?? JSON.stringify(review)}</p>}
+    {input && <pre>{typeof input === 'string' ? input : JSON.stringify(input, null, 2)}</pre>}
+    {changes.length > 0 && <FileChangesRow files={changes.map(change => ({ path: change.path, edits: [change] }))}
+      open={open} onToggle={() => setOpen(!open)} t={t} />}
+  </>
   return <section data-acp-approval="">
-    <ApprovalFallback request={{ kind: 'permissions', reason: request.toolCall.title }} pending={pending} t={t}>
+    <ApprovalFallback request={{ kind: 'permissions', reason: heading }} pending={pending} t={t}>
       {request.options.map(option => <Button key={option.optionId} size="sm" variant="outline" disabled={pending}
         onClick={() => void decide(option.optionId)}>{option.name}</Button>)}
       <Button size="sm" variant="ghost" disabled={pending} onClick={() => void decide()}>{t('cancel')}</Button>
@@ -45,10 +63,13 @@ function PermissionComposer({ matched, acpSourceSession: session, t }) {
   const requests = session.acpPermissions
   const pending = useSyncExternalStore(requests.subscribe, requests.getSnapshot)
   const request = pending.find(item => item.requestId === matched.key)
+  if (request?.form) return <McpRequestCard key={request.requestId} t={t}
+    request={{ ...request.form, key: request.requestId, requestId: request.requestId }}
+    submit={({ action, content }) => session.replyForm(request.requestId, { action, content })} />
   return request && <PermissionCard key={request.requestId} {...{ request, session, t }} />
 }
 
-function ConfigOption({ option, session }) {
+function ConfigOption({ option, session, t }) {
   const [open, setOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -65,13 +86,14 @@ function ConfigOption({ option, session }) {
       setSaving(false)
     }
   }
-  const values = option.type === 'select' ? option.options.flatMap(item => item.options ?? [item]) : []
+  const values = optionChoices(option)
   const current = values.find(item => item.value === option.currentValue)?.name
   return <>
     {option.type === 'boolean' ? <Switch checked={option.currentValue} disabled={saving} label={option.name}
       title={option.description ?? option.name} onChange={value => void select(value)} /> :
       <Menu open={open} onClose={() => setOpen(false)} portal autoFocus side="top"
-        items={values.map(item => ({ id: item.value, label: item.name }))}
+        items={values.map(item => ({ id: item.value, label: item.value === option._meta?.jetbrains?.air?.recommendedValue
+          ? item.name + ' · ' + t('recommended') : item.name }))}
         selectedId={option.currentValue} onSelect={value => void select(value)}
         anchor={<Button size="sm" variant="ghost" disabled={saving} aria-haspopup="menu" aria-expanded={open}
           title={option.description ?? option.name} onClick={() => setOpen(!open)}>
@@ -81,15 +103,33 @@ function ConfigOption({ option, session }) {
   </>
 }
 
-function ConfigControls({ acpSourceSession: session }) {
+function ConfigControls({ acpSourceSession: session, t, useSession }) {
   const directory = session.acpConfigOptions
   const options = useSyncExternalStore(directory.subscribe, directory.getSnapshot)
-  return options.filter(option => option.type === 'boolean' || option.type === 'select')
-    .map(option => <ConfigOption key={option.id} {...{ option, session }} />)
+  const paused = useSession(state => state.queuePaused)
+  return <>
+    {paused && <Button size="sm" variant="outline" onClick={() => session.updateQueue(null, { kind: 'resume' })}>{t('resume')}</Button>}
+    {options.filter(option => option.type === 'boolean' || option.type === 'select')
+      .map(option => <ConfigOption key={option.id} {...{ option, session, t }} />)}
+  </>
 }
 
 /** 把 ACP 来源的原生选项和审批装到 DSH 现成的会话插槽。 */
 export function installAcpControls(ctx, ownsSession) {
+  installAcpCommands(ctx, ownsSession)
+  // 极简 Host 没有原生 DSH 模型和权限服务。全局预热读取空目录，各会话按来源查询真实选项。
+  if (globalThis.__DSH_CODEX_WEB_MODE__?.standalone) {
+    ctx.inject(['remote.session'], scope => scope.effect(() =>
+      replaceMethod(scope.get('remote.session'), 'modelCatalog', async () => ({
+        ok: true, value: { groups: [], failures: [], routableProviders: [] },
+      }))))
+    ctx.inject(['remote.permissionPresets'], scope => scope.effect(() =>
+      replaceMethod(scope.get('remote.permissionPresets'), 'catalog', async () => ({
+        ok: true, value: { options: [], defaultOptions: [] },
+      }))))
+    adaptSlot(ctx, 'settings.general.item', item => item.options.id === 'permission',
+      () => ({ inject: () => ({}), component: () => null }))
+  }
   ctx.effect(() => ctx.locale.register(locale, labels))
   ctx.inject(['uiSession', 'sessions'], scope => {
     const publish = scope.uiSession.registerPendingInteraction(() => 0.5)
@@ -109,7 +149,7 @@ export function installAcpControls(ctx, ownsSession) {
       select: ({ pendingInteraction }) => pendingInteraction?.acpPermission ? pendingInteraction : null,
     }, props => props.acpSourceSession ? <PermissionComposer {...props} /> : null))
     scope.slots.inject(configSlot, () => scope.slots.register({
-      name: configSlot, id: 'acp-options', order: 60, inject: sessionProps,
+      name: configSlot, id: 'acp-options', locale, order: 60, inject: sessionProps,
     }, props => props.acpSourceSession ? <ConfigControls {...props} /> : null))
 
     // ACP 的配置来自 Agent 握手。原生模型和权限控件仍适用于各自的 DSH/Codex 会话。

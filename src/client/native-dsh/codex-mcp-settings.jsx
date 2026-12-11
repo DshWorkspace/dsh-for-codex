@@ -6,7 +6,7 @@ import { readPage, writeCodexCapability } from '../api.js'
 import { selectedLoadedThreadId } from './catalog.js'
 
 const locale = 'codex.mcpSettings'
-const labels = {
+export const mcpLabels = {
   zh: {
     title: 'Codex MCP', global: '全局配置', session: '当前会话', refresh: '刷新状态', reload: '重新加载配置',
     loading: '正在读取 MCP 服务…', empty: 'Codex 当前未返回 MCP 服务。', tools: '工具（{count}）',
@@ -41,11 +41,12 @@ const runtimeTones = {
   failed: 'danger',
 }
 
-function McpServer({ server, threadId, login, startLogin, busy, t }) {
+function McpServer({ server, threadId, login, startLogin, busy, t, toggle }) {
   const [toolsOpen, setToolsOpen] = useState(false)
   const tools = Object.values(server.tools ?? {})
   const { name, runtimeStatus, authStatus } = server
-  const canLogin = ['notLoggedIn', 'oAuth'].includes(authStatus) || runtimeStatus === 'authenticationRequired'
+  const canLogin = (!toggle || server.enabled === true)
+    && (['notLoggedIn', 'oAuth'].includes(authStatus) || runtimeStatus === 'authenticationRequired')
   const waitingForOAuth = login?.state === 'pending'
   let status = `runtime.${runtimeStatus ?? 'unknown'}`
   let tone = runtimeTones[runtimeStatus] ?? 'neutral'
@@ -64,51 +65,68 @@ function McpServer({ server, threadId, login, startLogin, busy, t }) {
           <span className="codex-settings-secondary">{t(`auth.${authStatus ?? 'unknown'}`)}</span>
         </div>
       </div>
+      {toggle && typeof server.enabled === 'boolean' && <Button size="sm" variant="outline" disabled={busy}
+        onClick={() => void toggle(name, !server.enabled)}>{t(server.enabled ? 'disable' : 'enable')}</Button>}
       {canLogin && <Button size="sm" variant="outline" disabled={busy || waitingForOAuth}
         onClick={() => void startLogin(name)}>{t('login')}</Button>}
     </div>
     {login && <div className="codex-settings-heading codex-settings-notice" role={login.state === 'failed' ? 'alert' : 'status'}>
       <p>{login.error || t(login.state)}</p>
-      {['pending', 'unknown'].includes(login.state) && <a href={login.authorizationUrl} target="_blank" rel="noopener noreferrer">{t('open')}</a>}
+      {login.authorizationUrl && ['pending', 'unknown'].includes(login.state) && <a href={login.authorizationUrl} target="_blank" rel="noopener noreferrer">{t('open')}</a>}
     </div>}
     {server.toolsError && <p role="alert" className="codex-settings-notice">{server.toolsError}</p>}
     {tools.length > 0 && <DisclosureRow icon={<IconApiOutlineMedium size={16} />} title={t('tools', { count: tools.length })}
       open={toolsOpen} expandable expandOnRowClick onToggle={() => setToolsOpen(open => !open)}>
       {toolsOpen && <ul className="codex-settings-tool-list">{tools.map((tool, index) => <li key={index}>
         <code>{tool.name}</code>
+        {toggle && server.enabled && typeof tool.enabled === 'boolean' && <Button size="sm" variant="ghost" disabled={busy}
+          onClick={() => void toggle(name, !tool.enabled, tool.name)}>{t(tool.enabled ? 'disable' : 'enable')}</Button>}
         {tool.description && <p className="codex-settings-secondary">{tool.description}</p>}
       </li>)}</ul>}
     </DisclosureRow>}
   </section>
 }
 
-function McpInventory({ threadId, t }) {
+/** 设置页的连接和工具按会话读取。仅声明启停能力的来源显示对应操作。 */
+export function McpInventory({ threadId, t, read = readPage, write = writeCodexCapability, canToggle, defer }) {
   const [servers, setServers] = useState(null)
   const [login, setLogin] = useState(null)
   const [error, setError] = useState('')
   const [refresh, setRefresh] = useState(0)
+  const [connecting, setConnecting] = useState(false)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const changing = useRef(false)
   const attemptId = login?.attemptId
+  // 只读历史可能需要启动原生会话才能查看工具。等用户主动请求后再连接。
+  const waiting = defer && !connecting
   useEffect(() => {
+    if (!defer) setConnecting(false)
+  }, [defer])
+  useEffect(() => {
+    if (waiting) {
+      setServers(null)
+      setError('')
+      setLogin(null)
+      return
+    }
     const controller = new AbortController()
     setLoading(true)
     setError('')
-    void readPage('mcp', threadId ? { threadId } : {}, controller.signal).then(({ servers }) => {
+    void read('mcp', threadId ? { threadId } : {}, controller.signal).then(({ servers }) => {
       if (!controller.signal.aborted) setServers(servers)
     }).catch(failure => {
       if (!controller.signal.aborted) setError(failure.message)
     }).finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => controller.abort()
-  }, [threadId, refresh])
+  }, [threadId, refresh, read, waiting])
   useEffect(() => {
     if (!attemptId) return
     const controller = new AbortController()
     let timer
     async function check() {
       try {
-        const result = await readPage('mcp-login', { attemptId }, controller.signal)
+        const result = await read('mcp-login', { attemptId }, controller.signal)
         if (controller.signal.aborted) return
         if (result.state === 'pending') {
           timer = setTimeout(check, 1000)
@@ -124,22 +142,25 @@ function McpInventory({ threadId, t }) {
     }
     timer = setTimeout(check, 1000)
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [attemptId])
+  }, [attemptId, read])
 
-  async function change(action, name) {
+  async function change(action, name, enabled, tool) {
     if (changing.current) return
     changing.current = true
     setBusy(true)
     setError('')
     try {
       if (action === 'login') {
-        const result = await writeCodexCapability('mcp', { action, name, ...(threadId && { threadId }) })
-        setLogin({ ...result, name, state: result.attemptId ? 'pending' : 'unknown' })
+        if (canToggle) setLogin({ name, state: 'pending' })
+        const result = await write('mcp', { action, name, ...(threadId && { threadId }) })
+        setLogin({ ...result, name, state: result.state ?? (result.attemptId ? 'pending' : 'unknown') })
+        if (result.state === 'success') setRefresh(version => version + 1)
       } else {
-        await writeCodexCapability('mcp', { action })
+        await write('mcp', { action, ...(action === 'toggle' && { name, enabled, tool }) })
         setRefresh(version => version + 1)
       }
     } catch (failure) {
+      if (action === 'login') setLogin(null)
       setError(failure.message)
     } finally {
       changing.current = false
@@ -151,18 +172,20 @@ function McpInventory({ threadId, t }) {
     <header className="codex-settings-toolbar">
       <div className="codex-settings-heading">
         <h2>{t('title')}</h2>
-        <p className="codex-settings-secondary">{t(threadId ? 'session' : 'global')}</p>
+        <p className="codex-settings-secondary">{t(waiting ? 'connectHelp' : threadId ? 'session' : 'global')}</p>
       </div>
       <div className="codex-settings-actions">
         <Button size="sm" variant="outline" icon={<IconRefreshOutlineRegular size={14} />}
-          onClick={() => setRefresh(version => version + 1)} disabled={loading || busy}>{t('refresh')}</Button>
-        <Button size="sm" variant="outline" onClick={() => void change('reload')} disabled={busy}>{t('reload')}</Button>
+          onClick={() => waiting ? setConnecting(true) : setRefresh(version => version + 1)}
+          disabled={!waiting && (loading || busy)}>{t(waiting ? 'connect' : 'refresh')}</Button>
+        {!waiting && <Button size="sm" variant="outline" onClick={() => void change('reload')} disabled={busy}>{t('reload')}</Button>}
       </div>
     </header>
-    {loading && <p role="status" className="codex-settings-notice">{t('loading')}</p>}
+    {!waiting && loading && <p role="status" className="codex-settings-notice">{t('loading')}</p>}
     {error && <p role="alert" className="codex-settings-notice">{error}</p>}
     {servers?.length === 0 && <p role="status" className="codex-settings-notice">{t('empty')}</p>}
     {servers?.map(server => <McpServer key={server.name} {...{ server, threadId, t }} busy={busy}
+      toggle={canToggle ? (name, enabled, tool) => change('toggle', name, enabled, tool) : undefined}
       login={login?.name === server.name ? login : undefined} startLogin={name => change('login', name)} />)}
   </div>
 }
@@ -177,7 +200,7 @@ export function installCodexMcpSettings(ctx) {
   const name = 'settings.section'
   const icon = 'settings.section.icon'
   const id = 'codex-mcp'
-  ctx.effect(() => ctx.locale.register(locale, labels))
+  ctx.effect(() => ctx.locale.register(locale, mcpLabels))
   const t = ctx.locale.bind(locale)
   ctx.slots.inject(name, () => ctx.slots.register({ name, id, order: 81, label: () => t('title'), locale }, McpSettings))
   ctx.slots.inject(icon, () => ctx.slots.register({ name: icon, id }, ({ size }) => <IconApiOutlineMedium size={size} />))

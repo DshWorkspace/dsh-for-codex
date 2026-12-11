@@ -12,17 +12,11 @@ import { codexFileUploadPath } from '../shared/upload-path.js'
 
 const noCache = { 'Cache-Control': 'no-store' }
 
-/** 复用 DSH 的流式上传协议，把原生附件仓库的回执绑定到当前会话 ID。 */
-export function createFileUploads(attachments, socketPath, ownerSignal, steers) {
+/** 复用 DSH 的流式传输，把回执签给来源确认的会话，下载前由该来源核对附件归属。 */
+export function createFileTransfer(attachments, path, ownerSignal, sessionFor) {
   const key = randomBytes(32)
   const sign = (threadId, payload) => createHmac('sha256', key).update(JSON.stringify([threadId, payload])).digest('base64url')
   const lifetime = request => ownerSignal ? AbortSignal.any([request.signal, ownerSignal]) : request.signal
-  const filePath = file => attachments.fileHostPath(file)
-  const input = file => {
-    const path = filePath(file)
-    return fileAttachmentInput(file, sep === '\\' ? path.replaceAll('\\', '/') : path)
-  }
-
   function verifiedFile(threadId, receiptId) {
     if (typeof receiptId !== 'string') return
     const [payload, signature, extra] = receiptId.split('.')
@@ -33,22 +27,17 @@ export function createFileUploads(attachments, socketPath, ownerSignal, steers) 
     return JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))
   }
 
-  function resolve(threadId, receiptId) {
-    const file = verifiedFile(threadId, receiptId)
-    return file && input(file)
-  }
-
   const upload = {
-    path: codexFileUploadPath, methods: ['POST'], requestBody: 'streaming',
+    path, methods: ['POST'], requestBody: 'streaming',
     async fetch(request) {
       const mediaType = request.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
       if (mediaType !== 'application/octet-stream') return new Response(null, { status: 415 })
       const query = new URL(request.url).searchParams
-      const threadId = query.get('sessionId')
-      if (!threadId || query.has('mediaType')) return new Response(null, { status: 400 })
+      if (!query.get('sessionId') || query.has('mediaType')) return new Response(null, { status: 400 })
       const signal = lifetime(request)
       try {
-        if (!isLocalSessionId(threadId)) await withCodexReader(socketPath, signal, rpc => addressableThread(rpc, threadId, true))
+        const threadId = await sessionFor(query, signal)
+        if (!threadId) return new Response(null, { status: 404, headers: noCache })
         const file = await attachments.saveFileStream({ data: request.body ?? [], name: query.get('name') ?? undefined, signal })
         const payload = Buffer.from(JSON.stringify(file)).toString('base64url')
         return Response.json({ ok: true, value: { file, receiptId: [payload, sign(threadId, payload)].join('.') } }, { headers: noCache })
@@ -57,6 +46,45 @@ export function createFileUploads(attachments, socketPath, ownerSignal, steers) 
         return Response.json({ ok: false, error: { code: 'gateway/internal', message, details: {} } }, { headers: noCache })
       }
     },
+  }
+
+  async function download(request, lookup) {
+    const signal = lifetime(request)
+    try {
+      const file = await lookup(signal)
+      if (!file || !(await stat(attachments.fileHostPath(file))).isFile()) {
+        return new Response(null, { status: 404, headers: noCache })
+      }
+      const encodedName = encodeURIComponent(file.name).replace(/[!'()*]/g, char => '%' + char.charCodeAt(0).toString(16))
+      return new Response(Readable.toWeb(Readable.from(attachments.readFileStream(file, signal), { objectMode: false })), {
+        headers: { ...noCache, 'Content-Type': 'application/octet-stream', 'Content-Disposition': "attachment; filename*=UTF-8''" + encodedName,
+          'X-Content-Type-Options': 'nosniff' },
+      })
+    } catch (error) {
+      const missing = error.code === 'ENOENT' || error instanceof CodexRpcError && [-32600, -32602].includes(error.code)
+      return new Response(null, { status: missing ? 404 : 502, headers: noCache })
+    }
+  }
+
+  return { upload, verifiedFile, download }
+}
+
+/** Codex 从消息或队列回读已签收的文件，历史下载不依赖当前 Host 的密钥。 */
+export function createFileUploads(attachments, socketPath, ownerSignal, steers) {
+  const transfer = createFileTransfer(attachments, codexFileUploadPath, ownerSignal, async (query, signal) => {
+    const threadId = query.get('sessionId')
+    if (!isLocalSessionId(threadId)) await withCodexReader(socketPath, signal, rpc => addressableThread(rpc, threadId, true))
+    return threadId
+  })
+  const filePath = file => attachments.fileHostPath(file)
+  const input = file => {
+    const path = filePath(file)
+    return fileAttachmentInput(file, sep === '\\' ? path.replaceAll('\\', '/') : path)
+  }
+
+  function resolve(threadId, receiptId) {
+    const file = transfer.verifiedFile(threadId, receiptId)
+    return file && input(file)
   }
 
   async function readInput(rpc, threadId, query, codexHome, signal) {
@@ -111,28 +139,16 @@ export function createFileUploads(attachments, socketPath, ownerSignal, steers) 
         || (!query.get('queuedSubmissionId') && !(query.get('turnId') && query.get('itemId')))) {
         return new Response(null, { status: 400, headers: noCache })
       }
-      const signal = lifetime(request)
-      try {
+      return transfer.download(request, async signal => {
         const content = await readDownloadInput(threadId, query, signal)
         // 用内容身份匹配文件。另一客户端编辑正文时可能改变附件在消息中的位置。
-        const file = content?.flatMap(splitFileAttachmentInput).flatMap(part => {
+        return content?.flatMap(splitFileAttachmentInput).flatMap(part => {
           const ref = fileAttachmentOf(part)
           return ref?.attachmentId === attachmentId && ref.name === name && input(ref).text === part.text ? [ref] : []
         })[0]
-        if (!file || !(await stat(filePath(file))).isFile()) {
-          return new Response(null, { status: 404, headers: noCache })
-        }
-        const encodedName = encodeURIComponent(file.name).replace(/[!'()*]/g, char => '%' + char.charCodeAt(0).toString(16))
-        return new Response(Readable.toWeb(Readable.from(attachments.readFileStream(file, signal), { objectMode: false })), {
-          headers: { ...noCache, 'Content-Type': 'application/octet-stream', 'Content-Disposition': "attachment; filename*=UTF-8''" + encodedName,
-            'X-Content-Type-Options': 'nosniff' },
-        })
-      } catch (error) {
-        const missing = error.code === 'ENOENT' || error instanceof CodexRpcError && [-32600, -32602].includes(error.code)
-        return new Response(null, { status: missing ? 404 : 502, headers: noCache })
-      }
+      })
     },
   }
 
-  return { upload, download, resolve }
+  return { upload: transfer.upload, download, resolve }
 }

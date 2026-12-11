@@ -1,3 +1,4 @@
+import { acpWorkspaceScope } from '../native-acp/workspace-id.js'
 import { codexFileScopePrefix } from '../../shared/dual-web-entry.js'
 import { isLocalSessionId } from '../../shared/local-session.js'
 import { codexNativeSessionId } from './codex-session-id.js'
@@ -14,6 +15,8 @@ export function installCodexFileScope(ctx, sharedWeb = true, aggregate = false) 
       const invoke = files[name]
       if (typeof invoke !== 'function') continue
       release.push(replaceMethod(files, name, (sessionId, ...args) => {
+        const acpId = aggregate && acpWorkspaceScope(sessionId)
+        if (acpId) return invoke.call(files, acpId, ...args)
         const sourceId = aggregate ? codexNativeSessionId(sessionId) : sessionId
         if (sourceId === undefined) return invoke.call(files, sessionId, ...args)
         const cwd = isLocalSessionId(sourceId) ? nativeSessionCwd(scope.sessions.list.getSnapshot().byId[sessionId]) : undefined

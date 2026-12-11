@@ -26,6 +26,6 @@ export async function acpRequest(path, parameters, signal, action) {
 // ACP 恢复后重新读取权威快照，操作由原调用方保存提交回执。
 export function watchAcpSession(open, parameters, signal, receive, disconnected) {
   watchSubscription(open, 'acp', new URLSearchParams(parameters), signal, (data, event) => {
-    if (event === undefined || event === 'message' || event === 'snapshot') receive(JSON.parse(data))
+    if (event === undefined || event === 'message' || event === 'snapshot') return receive(JSON.parse(data), signal)
   }, disconnected)
 }

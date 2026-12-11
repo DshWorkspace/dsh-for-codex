@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { setImmediate as nextTick } from 'node:timers/promises'
+import { acpCapabilities, grokRequest, sessionOptions } from '../src/host/acp/extensions.mjs'
+import { AcpSession } from '../src/host/acp/session.mjs'
+import { projectAcpEvents } from '../src/client/native-acp/events.js'
+import { acpProjections } from '../src/client/native-acp/projections.js'
+import { acpQuotaWindows } from '../src/host/subscription-quota-providers.mjs'
+
+test('握手提取 Grok 模型、档位和命令，过滤机器信息和无关的账户数据', async () => {
+  const caps = acpCapabilities({ protocolVersion: 1, _meta: { grokShell: true, hostname: 'private',
+    availableCommands: [{ name: 'compact', description: 'Compress' }],
+    modelState: { currentModelId: 'm', availableModels: [{ modelId: 'm', name: 'Model', _meta: {
+      reasoningEffort: 'high', reasoningEfforts: [{ id: 'high', label: 'High' }], token: 'private',
+    } }] } } })
+  assert.equal(caps.grok, true)
+  assert.equal(caps.commands[0].name, 'compact')
+  assert.deepEqual(sessionOptions({}, caps).map(o => [o.id, o.currentValue]), [['mode', undefined], ['model', 'm'], ['reasoning_effort', 'high']])
+  assert.doesNotMatch(JSON.stringify(caps), /private/)
+  const replies = [{ result: { sessions: [] } }, { updates: [] }, { error: 'credentials', result: null }]
+  const transport = { ready: Promise.resolve(caps), agent: { request: async () => replies.shift() } }
+  assert.deepEqual(await grokRequest(transport, 'session/list', {}), { sessions: [] })
+  assert.deepEqual(await grokRequest(transport, 'session/updates', {}), { updates: [] })
+  await assert.rejects(grokRequest(transport, 'session/delete', {}), error => !error.message.includes('credentials'))
+})
+
+test('v2 核心能力和选项保留会话标识，旧模式只补齐缺少的类别', () => {
+  const caps = acpCapabilities({ protocolVersion: 2, capabilities: { session: { prompt: { image: {} }, fork: {} } } })
+  assert.equal(caps.promptCapabilities.image, true)
+  assert.ok(caps.sessionCapabilities.resume)
+  const modes = { currentModeId: 'plan', availableModes: [{ id: 'plan', name: 'Plan' }] }
+  const option = { type: 'select', configId: 'permission', category: 'mode', currentValue: 'plan', options: [] }
+  assert.deepEqual(sessionOptions({ configOptions: [option], modes }, caps).map(item => item.id), ['permission'])
+  assert.equal(sessionOptions({ modes }, {}).at(0).currentValue, 'plan')
+  assert.deepEqual(acpCapabilities({ protocolVersion: 1 }), {})
+})
+
+function openSession(caps, request) {
+  const signal = new AbortController().signal
+  const record = new AcpSession({ sessionId: 's', cwd: '/project' }, () => {})
+  record.useNewSession({ ready: Promise.resolve(caps), signal, agent: { request } }, {}, caps)
+  return record
+}
+const message = text => [{ type: 'text', text }]
+
+test('v2 接收回执和子会话 idle 均不推进队列，子会话审批跨越根轮次', async () => {
+  const calls = []
+  const record = openSession({ v2: true }, async (method, params) => { calls.push([method, params]); return {} })
+  await record.prompt('first', message('one'))
+  await record.prompt('second', message('two'))
+  record.update({ sessionUpdate: 'state_update', state: 'idle', childSessionId: 'child' })
+  await nextTick()
+  assert.equal(record.running, true)
+  assert.equal(calls.length, 1)
+  const pending = record.requestPermission('session/request_permission', {
+    sessionId: 'child', title: '执行工具', subject: { type: 'tool_call', toolCall: { toolCallId: 'id', rawInput: { path: 'path' } } },
+    options: [{ optionId: 'no', name: '拒绝', kind: 'reject_once' }],
+  }, record.transport.signal)
+  record.update({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' })
+  assert.deepEqual(calls.map(([, params]) => params.idempotencyKey), ['first', 'second'])
+  const [request] = record.snapshot.permissions
+  assert.equal(request.toolCall.rawInput.path, 'path')
+  assert.equal(request.permission.title, '执行工具')
+  record.settlePermission(request.requestId, 'no')
+  assert.deepEqual(await pending, { outcome: { outcome: 'selected', optionId: 'no' } })
+})
+
+test('Claude 另一写入者明确拒绝时释放连接，恢复历史不丢待确认正文且不自动重发', async () => {
+  let count = 0
+  const record = openSession({ claude: true }, async () => {
+    count++
+    throw Object.assign(new Error('secret'), { data: { reason: 'thread_active_writer' } })
+  })
+  const previous = record.transport
+  await record.prompt('sent', message('instruction'))
+  await nextTick()
+  assert.equal(record.transport, undefined)
+  assert.ok(record.snapshot.log.at(-1).rejected)
+  record.applyHistory(previous, [])
+  assert.equal(record.snapshot.queuePaused, true)
+  assert.deepEqual(record.snapshot.queue[0].content, message('instruction'))
+  assert.equal(record.snapshot.acceptedRequestIds.length, 0)
+  assert.equal(count, 1)
+})
+
+test('agy 运行中第二个 prompt 的响应不会截断当前轮次，模式写回使用原生 modeId', async () => {
+  const first = Promise.withResolvers()
+  const sent = []
+  const record = openSession({ antigravity: true }, async (method, params) => {
+    sent.push([method, params])
+    if (method === 'session/set_mode') return {}
+    return params.prompt[0].text === 'first' ? first.promise : { stopReason: 'end_turn' }
+  })
+  record.useNewSession(record.transport, { modes: { currentModeId: 'default', availableModes: [{ id: 'plan', name: 'Plan' }] } }, record.capabilities)
+  await record.configure('mode', 'plan')
+  assert.deepEqual(sent[0], ['session/set_mode', { sessionId: 's', modeId: 'plan' }])
+  await record.prompt('a', message('first'))
+  await record.prompt('b', message('steer'), 'steer')
+  await nextTick()
+  assert.equal(record.running, true)
+  assert.equal(sent[2][1].prompt[0].text, 'steer')
+  first.resolve({ stopReason: 'end_turn' })
+  await nextTick()
+  assert.deepEqual(record.snapshot.log.map(item => item.kind), ['prompt', 'steer', 'done'])
+})
+
+test('重放 v2 全量消息替换同 ID 增量，文件差异和任务投影复用 DSH 结构', () => {
+  const log = [
+    { sessionUpdate: 'user_message', messageId: 'a', content: message('edit') },
+    { sessionUpdate: 'agent_message_chunk', messageId: 'b', content: message('partial')[0] },
+    { sessionUpdate: 'agent_message', messageId: 'b', content: message('final') },
+    { sessionUpdate: 'tool_call_update', toolCallId: 'edit', title: 'Edit', content: [
+      { type: 'diff', path: 'a', oldText: '1', newText: '2' },
+    ] },
+    { sessionUpdate: 'tool_call_update', toolCallId: 'edit', status: 'completed' },
+    { sessionUpdate: 'plan_update', plan: { planId: 'p', type: 'items', entries: [{ content: 'work', status: 'in_progress' }] } },
+    { sessionUpdate: 'usage_update', used: 256, size: 8192 },
+    { sessionUpdate: 'turn_completed', stop_reason: 'end_turn' },
+  ].map((update, time) => ({ kind: 'update', replay: true, time, update }))
+  const events = projectAcpEvents(log, 'idle', 'provider', new Map(), '/project').map(row => row.event)
+  assert.deepEqual(events.find(event => event.type === 'assistant/message').data.message.content, message('final'))
+  assert.deepEqual(events.find(event => event.type === 'tool/result').data.meta.diffs,
+    [{ path: '/project/a', oldText: '1', newText: '2' }])
+  const result = acpProjections({ log })
+  assert.deepEqual(result.todos, [{ content: 'work', status: 'in_progress' }])
+  assert.deepEqual(result.contextPressure, { pressureTokens: 256, contextWindow: 8192 })
+  assert.equal(acpQuotaWindows({ pools: [{ poolId: 'plan', meters: [{ meterId: 'five_hour', window: 'PT5H', usedPercent: 12 }] }] })[0].remaining, 88)
+})
+
+test('Grok 运行中依据原生变更刷新模式和模型，文件插话被拒绝后保留原稿', async () => {
+  const calls = []
+  const caps = { grok: true }
+  const record = openSession(caps, (method, params) => {
+    calls.push([method, params])
+    return new Promise(() => {})
+  })
+  record.update({ sessionUpdate: 'current_mode_update', currentModeId: 'plan' })
+  record.modelsChanged({ currentModelId: 'm', availableModels: [{ modelId: 'm', name: 'New' }] })
+  assert.equal(record.snapshot.configOptions.find(option => option.category === 'mode').currentValue, 'plan')
+  await record.prompt('now', message('start'))
+  const file = { type: 'resource_link', uri: 'file:///fixture/a.txt', name: 'a.txt' }
+  await record.prompt('next', [file])
+  await assert.rejects(record.changeQueue('next', { kind: 'steer' }), /排队/)
+  assert.deepEqual(record.snapshot.queue[0].content, [file])
+  assert.deepEqual(calls.map(([method]) => method), ['session/prompt'])
+})
+
+test('v2 默认模型变动后按新的档位菜单选择强度，并保留 Agent 的布尔类型', async () => {
+  const calls = []
+  const options = value => [
+    { type: 'select', configId: 'model', category: 'model', currentValue: value, options: [{ value: 'fast' }] },
+    { type: 'select', configId: 'power', category: 'thought_level', options: [{ value: value === 'fast' ? 'light' : 'deep' }] },
+    { type: 'boolean', configId: 'flag', currentValue: false },
+  ]
+  const record = openSession({ v2: true }, async (_, params) => {
+    calls.push(params)
+    return { configOptions: options('fast') }
+  })
+  record.update({ sessionUpdate: 'config_option_update', configOptions: options('base') })
+  await record.applyDefaults({ model: 'fast', power: 'light' })
+  await record.configure('flag', true)
+  assert.deepEqual(calls.map(({ configId, value, type }) => [configId, value, type]), [
+    ['model', 'fast', 'id'], ['power', 'light', 'id'], ['flag', true, 'boolean'],
+  ])
+})

@@ -1,3 +1,5 @@
+import { acpScopeIdentity } from '../shared/acp-files.js'
+
 async function fetchResult(url, options) {
   const response = await fetch(url, options)
   if (response.status === 401) throw new Error('网页访问已过期，请从 DSH 的启动链接重新打开。')
@@ -27,8 +29,9 @@ export async function readWorkspacePathIdentities(paths, signal) {
 }
 
 export function requestSessionMarkdown(threadId, signal) {
-  const url = new URL('api/codex/session-export', document.baseURI)
-  url.searchParams.set('threadId', threadId)
+  const acp = acpScopeIdentity(threadId)
+  const url = new URL(acp ? 'api/acp/session-export' : 'api/codex/session-export', document.baseURI)
+  url.search = new URLSearchParams(acp ?? { threadId })
   return fetch(url, { signal })
 }
 
@@ -36,7 +39,7 @@ export async function readSessionMarkdown(threadId, signal) {
   const response = await requestSessionMarkdown(threadId, signal)
   if (response.status === 401) throw new Error('网页访问已过期，请从 DSH 的启动链接重新打开。')
   const markdown = await response.text()
-  if (!response.ok) throw new Error(markdown || '无法导出 Codex 会话。')
+  if (!response.ok) throw new Error(markdown || '无法导出会话。')
   return markdown
 }
 
