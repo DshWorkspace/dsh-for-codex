@@ -8,6 +8,7 @@ import { isLocalSessionId } from '../../shared/local-session.js'
 const composer = 'conversation.composer'
 const bar = 'conversation.composer.bar'
 const dock = 'conversation.composer.dock'
+const attachmentsSlot = 'conversation.input.attachments'
 const locale = 'codex.composer'
 const copy = {
   zh: { readonly: '此会话无法直接发送消息', unarchiveAndSend: '取消归档并发送', unarchiveAndContinue: '取消归档并继续队列',
@@ -31,7 +32,8 @@ const commandKeys = { ArrowUp: 'up', ArrowDown: 'down', Enter: 'enter', Escape: 
 const noGoalDraft = createSnapshotStore(undefined)
 
 function ComposerBar({ Native, commandsLabel, unarchiveLabel, skillHint, goalDraft = noGoalDraft, openWorktree, composerT, ...props }) {
-  const { blocked, disabled, keyboard, t, toggleCommandMenu } = props
+  const { blocked, disabled, keyboard, renderSlot, t, toggleCommandMenu, useInput } = props
+  const sending = useInput(input => input.phase) === 'sending'
   // 发送锁定期间，原生输入栏仍按取消权限处理活动轮次的 Stop。
   const canStop = props.useSession(state => state.running && Boolean(state.live.activeTurnId) && !composerUnavailable(state))
   const archived = props.useSession(state => state.archived)
@@ -71,7 +73,11 @@ function ComposerBar({ Native, commandsLabel, unarchiveLabel, skillHint, goalDra
     ? (plan ? t('placeholder.plan') : withSkillHint(props.placeholder)) : props.placeholder
   const accessory = recovery && openWorktree ? <>{props.accessory}<Button size="sm" variant="outline"
     onClick={() => openWorktree(recovery, false)}>{composerT('openTarget')}</Button></> : props.accessory
+  // 只隐藏附件预览，草稿的附件仍由 DSH 在接纳后移除，失败后可继续编辑。
+  const renderSendingSlot = (name, owner, ...args) =>
+    renderSlot(name, name === attachmentsSlot ? { ...owner, attachments: [] } : owner, ...args)
   return <Native {...props} accessory={accessory} placeholder={placeholder} stop={canStop ? props.stop : undefined}
+    renderSlot={sending ? renderSendingSlot : renderSlot}
     t={(key, ...args) => {
       if (key === 'input.commands' && toggleCommandMenu) return commandsLabel
       if (goal && (key === 'input.send' || key.startsWith('input.send.'))) return composerT(archived ? 'goalUnarchiveAndSend' : 'goalSend')
@@ -221,7 +227,7 @@ export function installComposer(ctx, catalog, ownsSession = () => true) {
     let native
     let restore
     function sync() {
-      const entry = ctx.slots.entries(bar).find(entry => entry.children?.['conversation.input.attachments'])
+      const entry = ctx.slots.entries(bar).find(entry => entry.children?.[attachmentsSlot])
       if (entry === native) return
       restore?.()
       native = entry
