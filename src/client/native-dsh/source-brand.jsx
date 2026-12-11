@@ -1,4 +1,6 @@
 import { BrandWordmark, FISH_LOGO_PATH, FISH_LOGO_VIEWBOX, IconAgentPresetOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import antigravityIcon from '../../../assets/antigravity-icon.svg'
+import antigravityLogo from '../../../assets/antigravity-logo.svg'
 import claudeIcon from '../../../assets/claude-icon.svg'
 import claudeLogo from '../../../assets/claude-logo.svg'
 import grokIcon from '../../../assets/grok-icon.svg'
@@ -17,6 +19,7 @@ const builtInArtwork = new Map([
 const agentArtwork = new Map([
   ['grok', { icon: grokIcon, logo: grokLogo, logoWidth: 128, wordStart: 30, badgeStart: 85.5, badgeTop: 6.5, badgeWidth: 41 }],
   ['claude', { icon: claudeIcon, logo: claudeLogo, logoWidth: 149, wordStart: 30, badgeStart: 106.3, badgeTop: 6.5, badgeWidth: 41 }],
+  ['antigravity', { icon: antigravityIcon, logo: antigravityLogo, logoWidth: 189, wordStart: 30, badgeStart: 146, badgeTop: 6.5, badgeWidth: 41 }],
 ])
 const presetNames = new Map(acpAgentPresets.map(({ id, name }) => [id, name]))
 

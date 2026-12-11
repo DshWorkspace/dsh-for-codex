@@ -85,10 +85,11 @@
 
 ### 在设置中接入 ACP Agent
 
-在普通版或极简版的「设置 → ACP Agents → 添加 Agent」选择 Grok、Claude Code 或自定义。预设会填好名称、启动命令和参数，可以编辑后再添加。选择自定义会打开空表单。
+在普通版或极简版的「设置 → ACP Agents → 添加 Agent」选择 Grok、Claude Code、Antigravity 或自定义。预设会填好名称、启动命令和参数，可以编辑后再添加。选择自定义会打开空表单。
 
 - **Grok** 使用 `grok`，在 DSH Host 运行用户的环境中安装并登录 Grok Build。 [Grok ACP 入口](https://docs.x.ai/build/cli/headless-scripting#acp)
 - **Claude Code** 使用 `claude-agent-acp`，在 Host 上安装适配器并按其说明配置认证。 [Claude Agent ACP 安装说明](https://github.com/agentclientprotocol/claude-agent-acp#standalone-executables)
+- **Antigravity** 使用 `agy acp`。在 DSH Host 上安装 Antigravity CLI 1.5.0 或更新版本。尚未登录时，以 Host 运行用户执行 `agy acp --login`。 [Antigravity ACP 说明](https://antigravity.google/docs/cli/acp/)
 
 启动参数使用 JSON 字符串数组。若命令不在 Host 的 `PATH` 中，请填写绝对路径。可选的环境变量由 Host 在启动 Agent 时传入。已保存的值在网页中遮蔽。
 
