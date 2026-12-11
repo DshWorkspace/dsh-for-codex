@@ -22,7 +22,6 @@ import { installThreadTitleSettings } from './native-dsh/thread-title-settings.j
 import { installThreadTitleHistory } from './native-dsh/thread-title-history.jsx'
 import { installReadReceipts } from './native-dsh/read-receipts.jsx'
 import { installComposer } from './native-dsh/composer.jsx'
-import { installAccountQuota } from './native-dsh/account-quota.jsx'
 import { installCodexQuestions } from './native-dsh/question-ui.jsx'
 import { installCodexApprovals } from './native-dsh/approval-ui.jsx'
 import { installVisualizePreview } from './native-dsh/visualize-preview.jsx'
@@ -59,7 +58,6 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
     installCodexFileScope(ctx, false, aggregate)
   }
   installComposer(ctx, catalog.store, ownsSession)
-  installAccountQuota(ctx, catalog.accountRateLimits, ownsSession)
   const moveSidebarTerminals = installSidebarTerminals(ctx, aggregate)
   const controllers = createCodexControllers(ctx, catalog, installForkFeedback(ctx), moveSidebarTerminals, aggregate, open)
   const { sessions, workspaces, startupReady, deleteSession } = controllers
@@ -67,6 +65,7 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
     sessions,
     workspaces,
     startupReady,
+    accountQuota: { id: 'codex', name: 'Codex', store: catalog.accountRateLimits },
     async loadSession(threadId, signal) {
       if (!sessions.list.getSnapshot().byId[threadId]) await loadCodexThread(catalog, threadId, signal)
     },

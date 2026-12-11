@@ -1,3 +1,5 @@
+import { liveQuotaWindows, staleQuotaMs } from '../shared/account-quota.js'
+
 const windowKeys = ['primary', 'secondary']
 const retryAfterResetMs = 60_000
 const minReadIntervalMs = 30_000
@@ -19,17 +21,21 @@ function mergeWindows(previous, update) {
 /** 用账户快照和普通 Codex 额度广播维护时间窗口，只发布浏览器需要的字段。 */
 export function observeAccountRateLimits(request, send, signal) {
   let limits
+  let updatedAt
   let reading
   let timer
   let lastReadAt = 0
   let turnRefreshAt = Infinity
 
-  function publish() {
+  function publish(stale = false) {
+    const now = Date.now()
+    const staleUntil = stale ? updatedAt + staleQuotaMs : undefined
     const windows = Object.entries(limits ?? {}).map(([key, window]) => ({
       key, remaining: Math.max(0, Math.min(100, 100 - window.usedPercent)),
       minutes: window.windowDurationMins ?? null, resetsAt: window.resetsAt ?? null,
     }))
-    send({ type: 'account-rate-limits', windows })
+    send({ type: 'account-rate-limits', windows: staleUntil <= now ? [] : liveQuotaWindows(windows, now),
+      ...(stale && { staleUntil, updatedAt }) })
   }
 
   function scheduleRefresh() {
@@ -55,9 +61,11 @@ export function observeAccountRateLimits(request, send, signal) {
       const ordinary = rateLimitsByLimitId?.codex ?? (isCodexQuota(rateLimits) ? rateLimits : undefined)
       // 广播可能比读取结果更近。保留读期间收到的窗口更新。
       limits = mergeWindows(mergeWindows(undefined, ordinary), read.updates)
+      updatedAt = Date.now()
       publish()
     } catch {
       // 认证方式不提供订阅额度时入口保持隐藏，偶发读失败时保留已有窗口。
+      if (reading === read && !signal.aborted && limits) publish(true)
     } finally {
       if (reading === read) {
         reading = undefined
@@ -71,12 +79,13 @@ export function observeAccountRateLimits(request, send, signal) {
   return ({ method, params }) => {
     if (method === 'account/updated') {
       clearTimeout(timer)
-      reading = limits = undefined
+      reading = limits = updatedAt = undefined
       publish()
       void refresh()
     } else if (method === 'account/rateLimits/updated' && limits && isCodexQuota(params?.rateLimits)) {
       if (reading) reading.updates = mergeWindows(reading.updates, params.rateLimits)
       limits = mergeWindows(limits, params.rateLimits)
+      updatedAt = Date.now()
       publish()
       scheduleRefresh()
     } else if (method === 'thread/status/changed' && params?.status?.type === 'idle' && Object.keys(limits ?? {}).length) {

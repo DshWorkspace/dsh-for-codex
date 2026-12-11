@@ -2,6 +2,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { isAbsoluteWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
 import { acpFailure, createAcpSession } from './session.js'
 import { acpRequest } from './transport.js'
+import { createAcpAccountQuota } from './account-quota.js'
 
 const unavailable = async () => { throw new Error('此 ACP Agent 未提供该操作。') }
 
@@ -220,6 +221,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   if (nativeWorkspaces) ctx.effect(() => nativeWorkspaces.list.subscribe(publish))
   return {
     id: agent.id, name: agent.name, brand: agent.brand, kind: 'acp', sessions, workspaces, capabilities,
+    accountQuota: agent.brand ? createAcpAccountQuota(agent, signal) : undefined,
     start: () => refresh().catch(() => {}),
     async loadSession(id, requestSignal) {
       requestSignal?.throwIfAborted()

@@ -438,7 +438,7 @@ export function createHistoryCatalog(signal, open) {
     } else if (frame.type === 'background-terminals') {
       backgroundTerminals.set(new Map(Object.entries(frame.byThread)))
     } else if (frame.type === 'account-rate-limits') {
-      accountRateLimits.set(frame.windows.length ? frame.windows : null)
+      accountRateLimits.set(frame.windows.length ? frame : null)
     } else if (frame.type === 'activity') {
       recordActivity(frame.entries)
     } else if (frame.type === 'unread') catalog.applyUnread(frame)

@@ -8,6 +8,7 @@ import { installStartupPage, provideSessionSource } from './native-dsh/session-s
 import { createHarnessControllers } from './native-dsh/harness-controllers.js'
 import { withNativeControllers } from './native-dsh/native-controllers.js'
 import { installHarnessPicker } from './native-dsh/harness-picker.jsx'
+import { installAccountQuota } from './native-dsh/account-quota.jsx'
 import { createAggregateWorkspacePaths } from './native-dsh/aggregate-workspace-paths.js'
 import { createAggregateWorkspaceOrder } from './native-dsh/aggregate-workspace-view.jsx'
 import { clearUnavailableChildSelection, readAggregateSelection } from './native-dsh/harness-selection.js'
@@ -51,6 +52,9 @@ function installAggregatePage(ctx, signal, mode, open, native) {
   if (!selectedSource?.loadSession) restore?.set(true)
   codex.start()
   provideSessionSource(ctx, combined)
+  const quotas = new Map(sources.filter(source => source.accountQuota && !source.retiring)
+    .map(source => [source.id, source.accountQuota]))
+  installAccountQuota(ctx, id => quotas.get(combined.sessionIdentity(id).sourceId))
   for (const agent of agents) void agent.start().catch(() => {})
   if (restore && selectedSource?.loadSession) {
     // 服务立即注册给启动图，只有导航恢复等待保存的外部会话。超时后可打开原生会话。
@@ -80,6 +84,7 @@ function installAcpPage(ctx, signal, agent, open) {
   const single = createHarnessControllers([source], undefined, source.id, { namespaceBase: true, workspaceOrder })
   const ready = createSnapshotStore(false)
   provideSessionSource(ctx, single)
+  if (source.accountQuota) installAccountQuota(ctx, () => source.accountQuota)
   const nativeOnlyActions = new Set(['workspace/rename', 'workspace/delete',
     'workspace/pinSession', 'workspace/unpinSession', 'workspace/archiveSession', 'workspace/unarchiveSession',
     'session/rename', 'session/fork', 'sessionStatus/mark'])
@@ -131,6 +136,7 @@ export async function apply(ctx) {
   } else {
     const source = createCodexAdapter(ctx, controller.signal, standalone, false, open)
     provideSessionSource(ctx, source)
+    installAccountQuota(ctx, () => source.accountQuota)
     source.start()
     installStartupPage(ctx, source.startupReady)
     source.installControls()

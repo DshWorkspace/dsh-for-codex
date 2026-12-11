@@ -3,6 +3,7 @@ import { isAbsolute } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { methods } from '@agentclientprotocol/sdk'
 import { acpAgentMetadata, acpAgentSource } from '../acp-configuration.mjs'
+import { createSubscriptionQuota } from '../subscription-quota.mjs'
 import { AcpSession, acpSessionInfo } from './session.mjs'
 import { AcpHostError, openAcpTransport, publicAcpError } from './transport.mjs'
 
@@ -75,6 +76,14 @@ function createAgent(ownerSignal, subprocess, remove) {
   let startup
   let current
   let pendingWrites = 0
+  const quota = createSubscriptionQuota(subprocess, ownerSignal, async signal => {
+    // 旧轮次可以留在旧进程完成，但其账户数据不能交给新配置。
+    if (outdated()) throw new AcpHostError('Agent 启动配置正在切换。', 503)
+    const transport = connect()
+    await transport.ready
+    signal.throwIfAborted()
+    return transport.agent.request('_x.ai/billing', {}, { cancellationSignal: signal })
+  })
 
   function assertEnabled() {
     if (!startup) throw new AcpHostError('未找到此 ACP Agent。', 404)
@@ -111,6 +120,7 @@ function createAgent(ownerSignal, subprocess, remove) {
       const { command, args = [], env = {} } = next
       startup = { command, args, env }
     }
+    quota.configure(startup)
     reconcileTransport()
   }
 
@@ -233,7 +243,7 @@ function createAgent(ownerSignal, subprocess, remove) {
     }
   }
 
-  return { setConfiguration, session, create, list, watch, write,
+  return { setConfiguration, session, create, list, watch, write, quota: quota.read,
     get drainingSource() { return !startup && busy() ? source : undefined },
   }
 }
@@ -297,6 +307,10 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
 
   const routes = [
     route('agents', 'GET', () => json({ agents: summaries })),
+    route('quota', 'GET', async request => {
+      const { searchParams } = new URL(request.url)
+      return json(await agent(searchParams.get('agentId')).quota())
+    }),
     route('sessions', 'GET', async (request, signal) => {
       const query = new URL(request.url).searchParams
       const cwd = query.get('cwd')
