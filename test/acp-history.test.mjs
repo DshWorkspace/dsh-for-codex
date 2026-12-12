@@ -24,7 +24,7 @@ function fixture(capabilities, respond) {
   const transport = { signal, ready: Promise.resolve(capabilities), agent: {
     async request(method, params) {
       calls.push([method, params])
-      return respond(method, params, update => history.notify(transport, 'session/update', { sessionId, update }))
+      return respond(method, params, update => history.notify(transport, 'session/update', { sessionId: params.sessionId ?? sessionId, update }))
     },
   } }
   const history = createAcpHistory({ records, discovered, session: id => records.get(id),
@@ -132,6 +132,71 @@ test('AIR 目录分页、订阅与批量正文按原生工作目录解析，删�
   assert.equal(f.records.size, 0)
   assert.equal(f.discovered.size, 0)
   assert.ok(f.calls.some(([method]) => method === '_session/list/unsubscribe'))
+})
+
+test('Claude 正文检索优先本地命中，有限并发隔离单项失败并只重读变化的会话', async () => {
+  let live = 0, peak = 0
+  const f = fixture(claude, async (method, { sessionIds: [id] }) => {
+    assert.equal(method, '_session/batch_get')
+    peak = Math.max(peak, ++live)
+    await new Promise(resolve => setImmediate(resolve))
+    live--
+    if (id === 'bad') throw new Error('unavailable')
+    return { sessions: [{ sessionId: id, _meta: { jetbrains: { air: {
+      transcriptTextSnapshot: { messages: [{ text: 'body ' + id }] },
+    } } } }] }
+  })
+  f.discovered.clear()
+  const row = id => ({ sessionId: id, cwd, updatedAt: '2026-01-01T00:00:00Z' })
+  for (const id of ['bad', ...Array.from({ length: 12 }, (_, i) => 's' + i)]) f.discovered.set(id, row(id))
+  f.discovered.set('title', { ...row('title'), title: 'body title' })
+  const first = await f.act('search', { query: 'body' })
+  assert.deepEqual(first.items.map(row => row.sessionId), ['title', ...Array.from({ length: 12 }, (_, i) => 's' + i)])
+  assert.ok(peak > 1 && peak < 12)
+  f.calls.length = 0
+  f.discovered.set('s1', { ...row('s1'), updatedAt: '2026-01-02T00:00:00Z' })
+  assert.equal((await f.act('search', { query: 'body s1' })).items.length, 3)
+  assert.deepEqual(f.calls.map(([, params]) => params.sessionIds[0]), ['bad', 's1', 'title'])
+})
+
+test('空闲只读历史按近期访问回收，保留在线观察和提交回执，重新进入从头重放', async t => {
+  const f = fixture({ sessionRead: true }, (method, params, emit) => {
+    if (method === 'session/prompt') return { stopReason: 'end_turn' }
+    assert.equal(method, '_session/read')
+    emit(chunk('user', params.sessionId))
+    return { cursorId: 'saved' }
+  })
+  const hold = new AbortController()
+  await f.history.watch(f.record, hold.signal)
+  const visited = []
+  for (let i = 0; i < 48; i++) {
+    const id = 'r' + i
+    const row = { sessionId: id, cwd }
+    const record = new AcpSession(row, () => {})
+    if (i === 0) {
+      record.useNewSession(f.transport, {}, await f.transport.ready)
+      await record.prompt('accepted', prompt)
+      await new Promise(resolve => setImmediate(resolve))
+      record.detach(f.transport)
+    }
+    f.records.set(id, record)
+    f.discovered.set(id, row)
+    const view = new AbortController()
+    await f.history.watch(record, view.signal)
+    view.abort()
+    visited.push(record)
+  }
+  assert.deepEqual(f.record.snapshot.log.map(item => item.update.content.text), [sessionId])
+  assert.equal(visited.at(-1).snapshot.log.length, 1)
+  assert.ok([...f.records.values()].filter(record => record.snapshot.log.length).length < visited.length)
+  assert.ok(f.discovered.has('r0'))
+  const old = f.records.get('r0')
+  assert.equal(old.receipt('accepted', prompt), true)
+  assert.equal(old.snapshot.log.length, 0)
+  await f.history.watch(old, t.signal)
+  assert.deepEqual(f.calls.at(-1)[1].replayFrom, { type: 'start' })
+  assert.equal(old.snapshot.log[0].update.content.text, 'r0')
+  hold.abort()
 })
 
 test('Grok 对话回退核对原生索引，拒绝过期锚点，编辑重发只复用历史中的附件', async () => {

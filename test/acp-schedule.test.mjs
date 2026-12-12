@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createAcpSchedule } from '../src/host/acp/schedule.mjs'
+import { AcpSession } from '../src/host/acp/session.mjs'
 import { createScheduleDelivery } from '../src/host/schedule-delivery.mjs'
 import { scheduleRequests } from '../src/client/native-dsh/schedule-routing.js'
 
@@ -89,6 +90,23 @@ test('定时投递仅认同一根轮次的实质响应，跨轮及子任务不�
   snapshot.log = [start, reply, user('next')]
   assert.ok(await check())
   assert.equal(await schedule.outstanding(target, pending.messageId), false)
+})
+
+test('回收已落盘的 ACP 正文后仍能凭同一次定时提交恢复投递回执', async t => {
+  const info = { sessionId: 'delivered', cwd: '/workspace' }
+  const record = new AcpSession(info, () => {})
+  const result = Promise.withResolvers()
+  const transport = { signal: t.signal, agent: { request: () => result.promise } }
+  record.useNewSession(transport, {}, { loadSession: true })
+  await record.prompt('scheduled', [{ type: 'text', text: 'run' }], 'scheduled')
+  record.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'accepted' } })
+  result.resolve({ stopReason: 'end_turn' })
+  await new Promise(resolve => setImmediate(resolve))
+  record.detach(transport)
+  assert.equal(record.releaseHistory(), true)
+  const schedule = createAcpSchedule({ agent: () => ({ info: () => info, session: () => record,
+    history: { read: async () => assert.fail('不需要重新启动 Agent') } }), ownerSignal: t.signal })
+  assert.ok(await schedule.send('acp:test:delivered', 'run', { messageId: 'scheduled' }, true))
 })
 
 test('共存原生任务和外部同名计划分别执行，独立页面清理只影响当前 Agent', async t => {

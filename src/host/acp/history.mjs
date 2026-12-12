@@ -5,6 +5,7 @@ import { mutateHistory } from './history-actions.mjs'
 import { waitForRead } from '../../shared/acp-history.js'
 
 const actions = new Set(['search', 'rename', 'archive', 'unarchive', 'delete', 'fork', 'rewind'])
+const recentLimit = 16
 
 /** 每个来源独立保管游标、目录及待提交的重放。只读查阅不启动会话写进程。 */
 export function createAcpHistory({ records, discovered, session, connect, write, ownerSignal }) {
@@ -17,6 +18,30 @@ export function createAcpHistory({ records, discovered, session, connect, write,
   const users = new WeakMap()
   const releases = new WeakMap()
   const closing = new WeakMap()
+  const recent = new Set()
+
+  // 只回收能从原生来源重新读取的正文。读游标对应完整前缀，必须随日志一起淘汰。
+  function keepRecent(record) {
+    const { sessionId } = record.info
+    if (record.transport || record.busy || observers.has(record) || users.has(record) || writing.has(record)
+      || pending.has(sessionId) || closing.has(record) || records.get(sessionId) !== record) return
+    const { sessionRead, grok, loadSession, v2 } = record.capabilities
+    if (!sessionRead && !grok && !loadSession && !v2) return
+    recent.delete(record)
+    recent.add(record)
+    while (recent.size > recentLimit) {
+      const oldest = recent.values().next().value
+      recent.delete(oldest)
+      const id = oldest.info.sessionId
+      if (observers.has(oldest) || users.has(oldest) || writing.has(oldest) || pending.has(id) || closing.has(oldest)
+        || !oldest.releaseHistory()) continue
+      snapshots.delete(oldest)
+      options.delete(oldest)
+      if (!oldest.created && !oldest.snapshot.acceptedRequestIds.length && discovered.has(id) && records.get(id) === oldest) {
+        records.delete(id)
+      }
+    }
+  }
 
   /** 新会话在首个有效轮次落盘前不能关闭。只凭 Host 收到 prompt 并不能证明已保存。 */
   async function stored(record, transport, log) {
@@ -38,7 +63,9 @@ export function createAcpHistory({ records, discovered, session, connect, write,
   /** 最后一个视图离开后给重连留出窗口。等队列、交互与后台任务全都结束才释放写入者。 */
   function releaseWhenIdle(record) {
     const { transport, capabilities } = record
-    if (!transport || transport.signal.aborted || !capabilities.sessionRead || !capabilities.sessionCapabilities?.close
+    if (!transport) return keepRecent(record)
+    if (transport.signal.aborted || !(capabilities.sessionRead || capabilities.loadSession || capabilities.v2)
+      || !capabilities.sessionCapabilities?.close
       || observers.has(record) || users.has(record) || writing.has(record) || releases.has(record)
       || closing.has(record) || records.get(record.info.sessionId) !== record) return
 
@@ -70,7 +97,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         record.detach(transport)
       }).catch(() => {
         // 关闭被 Agent 拒绝时保留原绑定，不让后台回收失败连带拒绝新视图和输入。
-      }).finally(() => closing.delete(record))
+      }).finally(() => { closing.delete(record); keepRecent(record) })
       closing.set(record, task)
       await task
     }
@@ -148,6 +175,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
 
   /** 引用和导出只能读取已有记录，不能因此启动写会话。 */
   async function read(record, signal = ownerSignal, readOnly = false) {
+    recent.delete(record)
     const transport = connect()
     const capabilities = await waitForRead(transport.ready, signal)
     if (closing.has(record)) await waitForRead(closing.get(record), signal)
@@ -189,6 +217,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         throw error
       } finally {
         if (pending.get(sessionId) === work) pending.delete(sessionId)
+        keepRecent(record)
       }
     })()
     return work.promise
@@ -198,6 +227,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
   function use(record, signal, operation) {
     return write(signal, async transport => {
       if (writing.has(record)) throw new AcpHostError('正在修改会话历史，请稍后重试。', 409)
+      recent.delete(record)
       releases.get(record)?.()
       users.set(record, (users.get(record) ?? 0) + 1)
       try {
@@ -221,6 +251,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
   }
 
   async function watch(record, signal = ownerSignal) {
+    recent.delete(record)
     const transport = connect()
     const capabilities = await transport.ready
     signal.throwIfAborted()
@@ -293,6 +324,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         const result = await mutateHistory(transport, record, body, signal, prepare)
         transport.signal.throwIfAborted()
         if (result.deleted) {
+          recent.delete(record)
           observers.get(record)?.controller.abort()
           records.delete(sessionId)
           discovered.delete(sessionId)

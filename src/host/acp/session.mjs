@@ -5,6 +5,7 @@ import { acpCommands, sessionOptions } from './extensions.mjs'
 import { acpInteraction, cancelledInteraction } from './interactions.mjs'
 import { AcpQueue, sendAcpPrompt, turnFailure } from './turns.mjs'
 import { acpManagement } from './management.mjs'
+import { acpHistoryTurns } from '../../shared/acp-history.js'
 
 function contentDigest(content) {
   return createHash('sha256').update(JSON.stringify(content)).digest('hex')
@@ -43,6 +44,7 @@ export class AcpSession {
   #configRevision = 0
   #configQueue = Promise.resolve()
   #receipts = new Map()
+  #scheduledResults = new Map()
   #steering = new Map()
   #permissions = new Map()
   #listeners = new Set()
@@ -58,6 +60,31 @@ export class AcpSession {
   }
 
   get busy() { return this.running || this.#permissions.size > 0 }
+
+  get revision() { return this.#revision }
+
+  /** 计划可能在原生回放替换日志后才恢复。只保留根轮次能确认的最终结论。 */
+  scheduledResult(requestId) { return this.#scheduledResults.get(requestId) }
+
+  #rememberDelivery() {
+    const { entry, start } = this.#running
+    if (!entry?.scheduled) return
+    const [turn] = acpHistoryTurns(this.#log.slice(start))
+    if (turn?.requestId !== entry.requestId) return
+    if (turn.answered) this.#scheduledResults.set(entry.requestId, 'done')
+    else if (turn.rejected) this.#scheduledResults.set(entry.requestId, 'rejected')
+  }
+
+  /** 仅在可重放的空闲会话退出近期缓存时使用。保留原生身份及提交摘要，防止人工重试重复投递。 */
+  releaseHistory() {
+    if (this.transport || this.busy || this.#opening || this.#listeners.size || this.#queue.items.length) return
+    this.#log = []
+    this.#configOptions = []
+    this.#commands = undefined
+    this.#status = 'opening'
+    this.#revision++
+    return true
+  }
 
   get snapshot() {
     return {
@@ -262,6 +289,7 @@ export class AcpSession {
     this.#status = 'unavailable'
     this.#error = message
     if (this.#running) {
+      this.#rememberDelivery()
       this.#running = undefined
       this.#appendTurnActivity({ kind: 'done', error: 'ACP 连接已断开，无法确认上次提交是否完成。' })
     }
@@ -318,7 +346,7 @@ export class AcpSession {
       delete entry.rejected
     }
     this.#queue.paused = false
-    const running = { cancelling: false, entry }
+    const running = { cancelling: false, entry, start: this.#log.length - 1 }
     this.#running = running
     this.#status = 'running'
     void sendAcpPrompt(this, entry, false).then(
@@ -329,8 +357,9 @@ export class AcpSession {
 
   #finish(running, result) {
     if (this.#running !== running) return
-    this.#running = undefined
     this.#appendTurnActivity({ kind: 'done', ...result })
+    this.#rememberDelivery()
+    this.#running = undefined
     this.#status = 'idle'
     // 子任务可能继续等待回答。只撤销当前根轮次发起的交互，其他请求遵循各自的取消信号。
     for (const pending of this.#permissions.values()) {

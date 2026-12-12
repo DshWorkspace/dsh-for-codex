@@ -60,14 +60,43 @@ function loadedMessages(record) {
   return messages
 }
 
-async function savedMessages(transport, info, signal) {
+// 只缓存同一个进程中有原生版本的正文。限制字符总量，避免少数长对话占满 Host。
+const searchCaches = new WeakMap()
+const maxCharacters = 8 * 1024 * 1024
+const searchBatch = 6
+
+async function savedMessages(transport, info, record, signal) {
+  let cache = searchCaches.get(transport)
+  if (!cache) searchCaches.set(transport, cache = { entries: new Map(), size: 0 })
+  const revision = record?.revision
+  const key = info.sessionId
+  const previous = cache.entries.get(key)
+  if (previous && previous.updatedAt === info.updatedAt && previous.cwd === info.cwd && previous.revision === revision) {
+    cache.entries.delete(key)
+    cache.entries.set(key, previous)
+    return previous.messages
+  }
   // AIR 的批量元数据可同时请求多个 ID，正文快照却要求只传一个 ID 及其原始 cwd。
   const result = await transport.agent.request('_session/batch_get', {
     sessionIds: [info.sessionId],
     _meta: { jetbrains: { air: { include: 'transcriptTextSnapshot', cwd: info.cwd } } },
   }, { cancellationSignal: signal })
   const snapshot = airOf(result.sessions.find(row => row.sessionId === info.sessionId))?.transcriptTextSnapshot
-  return snapshot?.messages?.map(message => message.text) ?? []
+  signal.throwIfAborted()
+  const messages = snapshot?.messages?.flatMap(({ text }) => typeof text === 'string' ? [text] : []) ?? []
+  const size = messages.reduce((sum, value) => sum + value.length, 0)
+  if (snapshot?.messages && info.updatedAt && size <= maxCharacters && cache.entries.get(key) === previous
+    && revision === record?.revision) {
+    cache.entries.delete(key)
+    cache.entries.set(key, { messages, size, updatedAt: info.updatedAt, cwd: info.cwd, revision })
+    cache.size += size - (previous?.size ?? 0)
+    while (cache.size > maxCharacters || cache.entries.size > 1024) {
+      const [id, expired] = cache.entries.entries().next().value
+      cache.entries.delete(id)
+      cache.size -= expired.size
+    }
+  }
+  return messages
 }
 
 /** 先查询原生全文索引，未被索引的在途轮次和仅有 list/load 的来源再搜索已加载记录。 */
@@ -100,19 +129,36 @@ export async function searchHistory(transport, catalog, records, request, signal
   for (const [id, record] of records) {
     if (rows.has(id) || record.created || record.running) rows.set(id, record.info)
   }
+  const contains = text => text?.toLowerCase().includes(term)
+  const missing = []
+  function add(info, match) {
+    const { sessionId } = info
+    const start = Math.max(0, match.toLowerCase().indexOf(term) - 50)
+    items.set(sessionId, { sessionId, snippet: match.slice(start, start + term.length + 110), info })
+  }
   for (const [sessionId, info] of rows) {
     signal.throwIfAborted()
     if (items.size > limit) break
     if (items.has(sessionId) || !matchesFilter(info)) continue
-    const contains = text => text?.toLowerCase().includes(term)
-    let match = [info.title, ...loadedMessages(records.get(sessionId))].find(contains)
-    if (!match && air?.includes('sessionTranscriptText')) {
-      match = (await savedMessages(transport, info, signal)).find(contains)
-    }
-    if (!match) continue
-    const start = Math.max(0, match.toLowerCase().indexOf(term) - 50)
-    items.set(sessionId, { sessionId, snippet: match.slice(start, start + term.length + 110), info })
+    const match = contains(info.title) ? info.title : loadedMessages(records.get(sessionId)).find(contains)
+    if (match) add(info, match)
+    else if (air?.includes('sessionTranscriptText')) missing.push(info)
   }
+  // AIR 每次只能读取一条会话。分批按目录顺序收集，已满足结果上限就不再启动下一批。
+  let failure, completed = 0
+  for (let i = 0; i < missing.length && items.size <= limit; i += searchBatch) {
+    signal.throwIfAborted()
+    const batch = missing.slice(i, i + searchBatch)
+    const results = await Promise.allSettled(batch.map(info => savedMessages(transport, info, records.get(info.sessionId), signal)))
+    signal.throwIfAborted()
+    for (const [index, result] of results.entries()) {
+      if (result.status === 'rejected') { failure ??= result.reason; continue }
+      completed++
+      const match = result.value.find(contains)
+      if (match) add(batch[index], match)
+    }
+  }
+  if (failure && !completed && !items.size) throw failure
   signal.throwIfAborted()
   return { items: [...items.values()].slice(0, limit), hasMore: items.size > limit || Boolean(offset) }
 }
