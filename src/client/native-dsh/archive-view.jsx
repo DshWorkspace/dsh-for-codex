@@ -1,3 +1,4 @@
+import { replaceMethod } from './replace-method.js'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { Button, IconPinFillRegular, IconTrashOutlineRegular, MenuItemButton, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { acpHistorySupport } from '../../shared/acp-history.js'
@@ -65,7 +66,6 @@ function ArchivedRowNavigation({ useWorkspaces, sessionId, open, t }) {
 function preserveArchivedNavigation(navigation, workspaces, ownsSession) {
   const clearArchived = navigation.clearArchivedCurrent
   if (typeof clearArchived !== 'function') return
-  const property = Object.getOwnPropertyDescriptor(navigation, 'clearArchivedCurrent')
   let previous = workspaces.getSnapshot().archivedSessionIds
 
   function reconcileArchived() {
@@ -76,12 +76,7 @@ function preserveArchivedNavigation(navigation, workspaces, ownsSession) {
     return !alreadyArchived && clearArchived.call(this)
   }
 
-  navigation.clearArchivedCurrent = reconcileArchived
-  return () => {
-    if (navigation.clearArchivedCurrent !== reconcileArchived) return
-    if (property) Object.defineProperty(navigation, 'clearArchivedCurrent', property)
-    else Reflect.deleteProperty(navigation, 'clearArchivedCurrent')
-  }
+  return replaceMethod(navigation, 'clearArchivedCurrent', reconcileArchived)
 }
 
 function ArchivedPinIndicator({ useWorkspaces, sessionId, label }) {

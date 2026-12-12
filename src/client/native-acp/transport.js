@@ -27,7 +27,7 @@ export async function acpRequest(path, parameters, signal, action) {
 export function watchAcpSession(open, parameters, signal, receive, disconnected) {
   let snapshot
   const query = new URLSearchParams({ ...parameters, delta: '1' })
-  watchSubscription(open, 'acp', query, signal, async (data, event) => {
+  watchSubscription(open, 'acp', query, signal, async (data, event, _id, active) => {
     if (event && !['message', 'snapshot', 'delta'].includes(event)) return
     let next = JSON.parse(data)
     let offset = 0
@@ -40,7 +40,7 @@ export function watchAcpSession(open, parameters, signal, receive, disconnected)
       next = { ...snapshot, ...fields, log: snapshot.log.concat(log) }
       for (const key of removed) delete next[key]
     }
-    await receive(next, signal, offset)
+    await receive(next, active, offset)
     snapshot = next
   }, error => {
     snapshot = undefined

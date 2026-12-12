@@ -1,7 +1,8 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { createHash } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 
 export function catalogCachePath(directory, endpoint) {
   const source = [process.platform, hostname(), process.env.WSL_DISTRO_NAME, endpoint]
@@ -33,14 +34,7 @@ export async function saveCatalogCache(path, { projects, threads, workspacePaths
     })),
     workspacePaths,
   }
-  const temporary = `${path}.${randomUUID()}.tmp`
-  try {
-    await mkdir(dirname(path), { recursive: true })
-    await writeFile(temporary, JSON.stringify(projection), { mode: 0o600 })
-    signal?.throwIfAborted()
-    await rename(temporary, path)
-  } catch {
-    // 缓存写入失败不会使可用的 Codex 列表读取失败。
-    await rm(temporary, { force: true }).catch(() => {})
-  }
+  if (signal?.aborted) return
+  // 缓存写入失败不会使可用的 Codex 列表读取失败。
+  await writeFileAtomic(path, JSON.stringify(projection), { mode: 0o600, dirMode: 0o700 }).catch(() => {})
 }

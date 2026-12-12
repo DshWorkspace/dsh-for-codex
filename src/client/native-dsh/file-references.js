@@ -1,3 +1,4 @@
+import { replaceMethod } from './replace-method.js'
 import { acpWorkspaceIdentity, acpWorkspaceScope } from '../native-acp/workspace-id.js'
 import { acpRequest } from '../native-acp/transport.js'
 import { readPage } from '../api.js'
@@ -39,8 +40,6 @@ export function installFileReferences(ctx, catalog, aggregate = false) {
   ctx.inject([fileKey, sessionKey, 'sessions'], scope => scope.effect(() => {
     const files = scope.get(fileKey)
     const sessions = scope.get(sessionKey)
-    const originalList = Object.getOwnPropertyDescriptor(files, 'list')
-    const originalCandidates = Object.getOwnPropertyDescriptor(sessions, 'candidates')
     const listNative = files.list
     const candidatesNative = sessions.candidates
     async function list(sessionId, query, signal) {
@@ -74,14 +73,8 @@ export function installFileReferences(ctx, catalog, aggregate = false) {
         return { ok: false, error: remoteFailure(error.message) }
       }
     }
-    Object.defineProperty(files, 'list', { configurable: true, enumerable: true, value: list })
-    Object.defineProperty(sessions, 'candidates', { configurable: true, enumerable: true, value: candidates })
-    return () => {
-      for (const [remote, key, method, previous] of [[files, 'list', list, originalList], [sessions, 'candidates', candidates, originalCandidates]]) {
-        if (Object.getOwnPropertyDescriptor(remote, key)?.value !== method) continue
-        if (previous) Object.defineProperty(remote, key, previous)
-        else Reflect.deleteProperty(remote, key)
-      }
-    }
+    const restoreList = replaceMethod(files, 'list', list)
+    const restoreCandidates = replaceMethod(sessions, 'candidates', candidates)
+    return () => { restoreList(); restoreCandidates() }
   }))
 }

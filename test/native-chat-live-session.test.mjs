@@ -95,7 +95,7 @@ test('聚合页的 Codex 目录就绪时由 DSH 导航继续恢复原会话', ()
 
 test('混排页的原生问答按发起会话交回 DSH', async t => {
   const nativeAnswer = t.mock.fn(async () => ({ ok: true, value: true }))
-  const questions = { answer: nativeAnswer }
+  const questions = Object.create({ answer: nativeAnswer })
   const ctx = {
     effect: install => { const stop = install(); if (stop) t.after(stop) },
     get: name => { assert.equal(name, 'remote.userQuestions'); return questions },
@@ -106,6 +106,7 @@ test('混排页的原生问答按发起会话交回 DSH', async t => {
     sessions: { binding: () => undefined },
   }
   installCodexQuestions(ctx, id => id.startsWith('codex:') ? id.slice(6) : undefined)
+  t.after(() => assert.equal(questions.answer, nativeAnswer))
   const form = { answers: [{ id: 'answer', selected: ['first'] }] }
   assert.deepEqual(await questions.answer('same-id', 'same-call', form), { ok: true, value: true })
   assert.deepEqual(nativeAnswer.mock.calls.map(call => call.arguments), [['same-id', 'same-call', form]])

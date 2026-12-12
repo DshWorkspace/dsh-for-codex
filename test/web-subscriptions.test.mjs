@@ -5,8 +5,31 @@ import { Context } from '@deepseek-ai/cordis'
 import { TypertGatewayService } from '@deepseek-ai/dsh-api-gateway'
 import { TypertRegistry } from '@deepseek-ai/dsh-typert-registry'
 import { installHostSubscriptions } from '../src/host/web-subscriptions.mjs'
-import { openSubscription } from '../src/client/web-subscriptions.js'
+import { openSubscription, watchSubscription } from '../src/client/web-subscriptions.js'
 import { subscriptionPaths } from '../src/shared/web-subscriptions.js'
+
+test('共享订阅在无字节时关闭失效连接，重试和取消都只释放自己的逻辑流', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const controller = new AbortController()
+  t.after(() => controller.abort())
+  const requests = []
+  const open = async (_kind, _query, signal) => {
+    requests.push(signal)
+    return new Response(new ReadableStream({ start(body) {
+      signal.addEventListener('abort', () => body.error(signal.reason), { once: true })
+    } }), { headers: { 'content-type': 'text/event-stream' } })
+  }
+  watchSubscription(open, 'acp', '', controller.signal, () => assert.fail('意外的帧'))
+  await nextTurn()
+  t.mock.timers.tick(45000)
+  await nextTurn()
+  assert.equal(requests[0].aborted, true)
+  t.mock.timers.tick(3000)
+  await nextTurn()
+  assert.equal(requests.length, 2)
+  controller.abort()
+  assert.equal(requests[1].aborted, true)
+})
 
 test('Gateway 订阅按浏览器读取递送分块，取消后释放数据源', async t => {
   const ctx = new Context()

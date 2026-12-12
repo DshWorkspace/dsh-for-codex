@@ -1,3 +1,4 @@
+import { replaceMethod } from './replace-method.js'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { Button, IconQuestionOutlineRegular, Toast } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useMemo, useState, useSyncExternalStore } from 'react'
@@ -73,7 +74,6 @@ export function installCodexQuestions(ctx, nativeThreadId = id => id) {
   ctx.inject([remoteKey, 'sessions'], scope => {
     scope.effect(() => {
       const remote = scope.get(remoteKey)
-      const original = Object.getOwnPropertyDescriptor(remote, 'answer')
       const nativeAnswer = remote.answer
       async function answer(sessionId, callId, submitted) {
         const threadId = nativeThreadId(sessionId)
@@ -110,10 +110,7 @@ export function installCodexQuestions(ctx, nativeThreadId = id => id) {
         return { ok: true, value: true }
       }
       // api-remotes 已挂载同名命名空间，保留它的注册和其它方法。
-      Object.defineProperty(remote, 'answer', { configurable: true, enumerable: true, value: answer })
-      return () => {
-        if (Object.getOwnPropertyDescriptor(remote, 'answer')?.value === answer) Object.defineProperty(remote, 'answer', original)
-      }
+      return replaceMethod(remote, 'answer', answer)
     })
 
     // 本机 Codex 的问题按请求寿命保留。DSH 的 continued 只表示经远程接口应答。

@@ -3,8 +3,8 @@ import { mergePages } from '../../shared/pages.js'
 import { modelDefaultChanged, readPage } from '../api.js'
 import { openLiveWatch } from '../live-watch.js'
 import { afterHistoryPaint, readOlderHistory, readReconnectWindow } from '../history-pages.js'
-import { inlineAttachmentId, readInlineCodexAttachments, readInlineUserImages } from '../native-chat/attachments.js'
-import { projectCodexTurnUpdate, projectCodexTurns, projectUserContent } from '../native-chat/events.js'
+import { inlineAttachmentId, readInlineCodexAttachments } from '../native-chat/attachments.js'
+import { projectCodexTurnUpdate, projectCodexTurns } from '../native-chat/events.js'
 import { createLiveTranscript } from '../native-chat/live.js'
 import { trajectoryCoordinates } from '../native-chat/trajectory.js'
 import { remoteFailure } from './catalog.js'
@@ -13,8 +13,9 @@ import { messageAnchor } from './message-anchor.js'
 import { modelSelectionOf } from '../../shared/model-selection.js'
 import { permissionOf } from '../../shared/permissions.js'
 import { planModeOf } from '../../shared/plan-mode.js'
-import { goalCompletion } from '../../shared/goal-completion.js'
-import { userInputText } from '../../shared/user-input.js'
+import { createHistoryNavigation } from './history-navigation.js'
+import { createRolloutProjection } from './rollout-projection.js'
+import { createSessionQueue } from './session-queue.js'
 import { projectAsyncQuestions, projectNativeQuestions } from './native-questions.js'
 
 const emptyProjection = { getSnapshot: () => undefined, subscribe: () => () => {} }
@@ -69,17 +70,10 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   })
   const transcript = createLiveTranscript()
   const attachments = new Map()
-  let queueImages = new Map()
-  let cancelledToolCalls = new Map()
-  const turnWorkingDirectories = Object.create(null)
-  let goalInputs = {}
-  let savedGoalCompletions = {}
-  let goalCompletions = {}
-  const announcedGoalCompletions = new Map()
   const todos = createSnapshotStore(undefined)
   const contextPressure = createSnapshotStore(undefined)
-  const queueStore = createSnapshotStore([])
-  const inbox = createSnapshotStore({ 'next-turn': [], 'next-step': [] })
+  const { queueStore, inbox, publishQueue, captureQueueView, queuedImageUrl } =
+    createSessionQueue(thread.id, signal, enqueue, publishQuestions)
   const codexQuestions = createSnapshotStore([])
   const codexApprovals = createSnapshotStore([])
   const codexMcpRequests = createSnapshotStore([])
@@ -104,7 +98,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   const rows = []
   const rowsById = new Map()
   const liveTurns = new Map()
-  const pendingRolloutTurns = new Set()
+  const rollout = createRolloutProjection(rowsById, transcript, renderTurn, publish)
   const pendingQuestionReplies = new Map()
   let windowEntries = []
   let appendedEntries = []
@@ -260,8 +254,8 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   }
 
   function projectionOptions(bounds) {
-    return { provider: thread.modelProvider, createdAt: thread.createdAt, attachments, cancelledToolCalls,
-      turnWorkingDirectories, goalInputs, goalCompletions, liveTurns, fileThreadId: thread.id, ...bounds }
+    return { provider: thread.modelProvider, createdAt: thread.createdAt, attachments,
+      ...rollout.options, liveTurns, fileThreadId: thread.id, ...bounds }
   }
 
   function addOlderPage(page, images) {
@@ -379,68 +373,6 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     }
   }
 
-  function updateCancelledToolCalls(calls) {
-    if (!calls) return
-    const next = Map.groupBy(calls, call => call.turnId)
-    for (const id of new Set([...cancelledToolCalls.keys(), ...next.keys()])) {
-      const known = cancelledToolCalls.get(id)
-      if (JSON.stringify(known) === JSON.stringify(next.get(id))) next.set(id, known)
-      else if (rowsById.has(id)) pendingRolloutTurns.add(id)
-    }
-    cancelledToolCalls = next
-  }
-
-  function updateTurnDirectories(directories) {
-    const updates = directories ? Object.entries(directories) : Object.keys(turnWorkingDirectories).map(id => [id, null])
-    for (const [id, cwd] of updates) {
-      if (turnWorkingDirectories[id] === (cwd ?? undefined)) continue
-      if (cwd === null) delete turnWorkingDirectories[id]
-      else turnWorkingDirectories[id] = cwd
-      if (rowsById.has(id)) pendingRolloutTurns.add(id)
-    }
-  }
-
-  function updateGoalHistory(inputs = goalInputs, savedCompletions = savedGoalCompletions) {
-    const completions = { ...Object.fromEntries(announcedGoalCompletions), ...savedCompletions }
-    for (const id of new Set([...Object.keys(goalInputs), ...Object.keys(inputs), ...Object.keys(goalCompletions), ...Object.keys(completions)])) {
-      if (JSON.stringify(goalInputs[id]) === JSON.stringify(inputs[id])
-        && goalCompletions[id]?.timeUsedSeconds === completions[id]?.timeUsedSeconds) continue
-      if (rowsById.has(id)) pendingRolloutTurns.add(id)
-    }
-    goalInputs = inputs
-    savedGoalCompletions = savedCompletions
-    goalCompletions = completions
-  }
-
-  function publishRolloutTurns() {
-    if (!pendingRolloutTurns.size) return
-    // 补充事实可先于事件更新。投影失败时保留受影响轮次，重连仍会重新投影。
-    for (const id of pendingRolloutTurns) {
-      const turn = transcript.getTurn(id)
-      if (turn) renderTurn(turn)
-    }
-    publish()
-    pendingRolloutTurns.clear()
-  }
-
-  function publishGoalCompletion(goal, turnId) {
-    const completion = goalCompletion(goal)
-    if (!completion) return
-    // 重连的目标快照没有轮次 ID。只在完成时间落入一个确定的轮次时补齐。
-    if (turnId == null && Number.isFinite(goal.updatedAt)) {
-      const matching = rows.filter(({ id }) => {
-        const { startedAt, completedAt } = transcript.getTurn(id)
-        return Number.isFinite(startedAt) && Number.isFinite(completedAt)
-          && startedAt <= goal.updatedAt && goal.updatedAt <= completedAt
-      })
-      if (matching.length === 1) turnId = matching[0].id
-    }
-    if (turnId == null || announcedGoalCompletions.get(turnId)?.timeUsedSeconds === completion.timeUsedSeconds) return
-    announcedGoalCompletions.set(turnId, completion)
-    updateGoalHistory()
-    publishRolloutTurns()
-  }
-
   async function loadPage(cursor, lifetime = signal) {
     if (cursor && historyPreferences) {
       let page
@@ -463,7 +395,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     liveTurns.delete(id)
     partialTurns.get(id)?.controller?.abort()
     if (partialTurns.delete(id)) publishHistoryDetail(id)
-    pendingRolloutTurns.delete(id)
+    rollout.forget(id)
     if (asyncQuestionInputs?.turnId === id) asyncQuestionInputs = undefined
     rebuildWindow = true
   }
@@ -540,7 +472,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     if (planMode && planMode !== state.getSnapshot().planMode) publishPlanMode(planMode)
     if (goal !== undefined && state.getSnapshot().goalRevision === goalRevisionAtConnect) {
       publishGoal(goal, goalRevisionAtConnect)
-      publishGoalCompletion(goal)
+      rollout.publishGoalCompletion(goal)
     }
     if (!replace) {
       todos.set(undefined)
@@ -601,38 +533,6 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     catalog?.acceptThread({ ...summary, ...(state.getSnapshot().archived && { archived: true }) })
   }
 
-  async function publishQueue(submissions, lifetime, steers = []) {
-    const images = await Promise.all([...submissions, ...steers.map(({ item }) => item)]
-      .map(({ id, input }) => readInlineUserImages(`queue:${id}`, input, lifetime, queueImages)))
-    lifetime.throwIfAborted()
-    // 待发缩略图只跟随当前队列，正文的原生图片缓存由历史引用持有。
-    queueImages = new Map(images.flat().filter(Boolean))
-    const projectQueuedContent = ({ id, input }) =>
-      projectUserContent(`queue:${id}`, input, queueImages, { threadId: thread.id, queuedSubmissionId: id })
-    const queuedSteers = steers.map(({ item, status }) => {
-      const content = projectQueuedContent(item)
-      const attachments = content.flatMap(part => {
-        if (part.type === 'image') return [{ type: 'image', value: { previewUrl: queueImages.get(part.attachment.attachmentId).url } }]
-        if (part.type === 'file') return [{ type: 'file', value: part.attachment }]
-        return []
-      })
-      return { item, status, requestId: item.id, placement: 'queued', text: userInputText(content), attachments }
-    })
-    inbox.set({ 'next-turn': submissions.map(item => ({ id: item.id, role: 'user',
-      source: { kind: 'user', rpcId: item.clientUserMessageId }, content: projectQueuedContent(item),
-    })), 'next-step': [], ...(queuedSteers.length && { queuedSteers }) })
-    queueStore.set(submissions)
-    publishQuestions()
-  }
-
-  /** 主动核对插话时，保留在请求期间到达的较新队列推送。 */
-  function captureQueueView() {
-    const queueBefore = queueStore.getSnapshot()
-    return (submissions, steers) => enqueue(async () => {
-      if (queueStore.getSnapshot() === queueBefore) await publishQueue(submissions, signal, steers)
-    })
-  }
-
   function publishTitleHistory(updates) {
     const byTurn = new Map()
     for (const update of updates) {
@@ -667,10 +567,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       if (frame.type === 'rollout-facts') {
         if ('todos' in frame) todos.set(frame.todos ?? undefined)
         if ('contextPressure' in frame) contextPressure.set(frame.contextPressure ?? undefined)
-        updateCancelledToolCalls(frame.cancelledToolCalls)
-        if (frame.turnWorkingDirectories) updateTurnDirectories(frame.turnWorkingDirectories)
-        if (frame.goalInputs || frame.goalCompletions) updateGoalHistory(frame.goalInputs, frame.goalCompletions)
-        publishRolloutTurns()
+        rollout.update(frame)
         if ('turnPermission' in frame) {
           recordedTurnPermission = frame.turnPermission ?? undefined
           publishState()
@@ -723,7 +620,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
           publishState({ archived: method === 'thread/archived' })
         } else if (method === 'thread/goal/updated' || method === 'thread/goal/cleared') {
           publishGoal(params.goal ?? null)
-          publishGoalCompletion(params.goal, params.turnId)
+          rollout.publishGoalCompletion(params.goal, params.turnId)
         }
       }
     }, lifetime)
@@ -734,10 +631,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       // 新连接会重新扫描 rollout，旧文件被替换时不保留上一连接的补充条目。
       if (mode === 'connecting') {
         titleHistory.set(new Map())
-        updateCancelledToolCalls([])
-        updateTurnDirectories()
-        updateGoalHistory({}, {})
-        publishRolloutTurns()
+        rollout.reset()
         recordedTurnPermission = undefined
         lastSavedPlanMode = undefined
         planRevisionAtConnect = state.getSnapshot().planRevision
@@ -1079,56 +973,6 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     }
   }
 
-  function planMarkdown(turnId, itemId) {
-    return transcript.getTurn(turnId)?.items.find(item => item.type === 'plan' && item.id === itemId)?.text
-  }
-
-  /** 定位命中消息，沿用聊天的历史页和现有阅读窗口。 */
-  async function findMessage({ turnId, itemId }, requestSignal) {
-    const row = await loadTurn(turnId, requestSignal)
-    while (row && !requestSignal?.aborted) {
-      for (const { event } of row.entries) {
-        if ((event.data.message?.id ?? event.data.id) !== itemId) continue
-        if (partialTurns.has(turnId) && transcript.getTurn(turnId)?.items.some(item => item.id === itemId && item.historyPreview)) break
-        const anchor = messageAnchor(event)
-        if (anchor) return anchor
-      }
-      if (!partialTurns.has(turnId) || !await loadHistoryDetails(turnId)) return
-    }
-  }
-
-  function turnAtEnd(seq) {
-    return rows.find(({ entries }) => {
-      const { event } = entries.at(-1)
-      return event.type === 'turn/end' && event.seq === seq
-    })?.id
-  }
-
-  function rowAtTurn(turn) {
-    return rows.find(({ entries }) => entries[0].event.data.turn === turn)
-  }
-
-  function finishedTurnOfReply(messageId) {
-    return rows.find(({ entries }) => entries.at(-1).event.type === 'turn/end' && entries.some(({ event }) =>
-      event.type === 'assistant/message' && event.data.message.id === messageId))?.id
-  }
-
-  function latestTurnId() {
-    return rows.at(-1)?.id
-  }
-
-  function editableInput(turn, sequence) {
-    const row = rowAtTurn(turn)
-    const source = transcript.getTurn(row?.id)
-    if (!source || source.status === 'inProgress' || partialTurns.has(source.id)) return
-    const input = row.entries.find(({ event }) => event.type === 'user/message')?.event
-    const message = source.items.find(item => item.type === 'userMessage')
-    // 问答可在轮首投影为问答卡，后续第一个可见的普通气泡仍然属于插话。
-    if (!message || input?.seq !== sequence || input?.data.id !== message.id) return
-    return { beforeTurnId: source.id, itemId: message.id, text: userInputText(message.content), headTurnId: latestTurnId(),
-      hasAttachments: input.data.content.some(part => part.type !== 'text') }
-  }
-
   const visibleCatalog = catalog?.store
   let catalogCapability = thread.canAcceptDirectInput ?? null
   let watch
@@ -1217,21 +1061,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       loadHistoryDetails,
       consumeOlder,
       loadThrough,
-      planMarkdown,
-      async readPlanMarkdown(turnId, itemId, requestSignal) {
-        await loadTurn(turnId, requestSignal)
-        let markdown = planMarkdown(turnId, itemId)
-        while (markdown === undefined && !requestSignal?.aborted && partialTurns.has(turnId)) {
-          if (!await loadHistoryDetails(turnId)) break
-          markdown = planMarkdown(turnId, itemId)
-        }
-        return markdown
-      },
-      findMessage,
-      turnAtEnd,
-      finishedTurnOfReply,
-      latestTurnId,
-      editableInput,
+      ...createHistoryNavigation(rows, transcript, partialTurns, loadTurn, loadHistoryDetails),
       publishModel,
       publishPermission,
       publishPlanMode,
@@ -1251,7 +1081,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
         })
       },
       projections: { faceOf: key => projections.get(key) ?? emptyProjection },
-      queuedImageUrl: id => queueImages.get(id)?.url,
+      queuedImageUrl,
       async readAttachment({ attachmentId }) {
         const value = attachments.get(attachmentId)
         return value
