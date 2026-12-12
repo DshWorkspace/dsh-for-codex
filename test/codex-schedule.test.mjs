@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createScheduleDelivery } from '../src/host/schedule-delivery.mjs'
+import { createModelPreferences } from '../src/host/model-preferences.mjs'
 
 const signal = new AbortController().signal
 const threadId = 'aa0b1c2d-1234-7abc-8def-010203040506'
 const pending = { messageId: 'scheduled-occurrence', scheduledAt: '2026-11-24T09:00:00.000Z' }
 
-function fixture({ cold = false, archived = false, blank = false, queue = [], turns = [], uncertain = false } = {}) {
+function fixture({ cold = false, archived = false, blank = false, queue = [], turns = [], uncertain = false, models } = {}) {
   const calls = []
+  const submitted = []
+  const selection = { modelProvider: 'test', model: 'native', reasoningEffort: 'low' }
   let stored
   let status = cold ? 'notLoaded' : 'idle'
   function submit(id, work) {
@@ -18,14 +21,17 @@ function fixture({ cold = false, archived = false, blank = false, queue = [], tu
     return run(async (method, params) => {
       calls.push(method)
       switch (method) {
-        case 'thread/read': return { thread: { id: threadId, status: { type: status }, archived, historyMode: 'paginated',
+        case 'thread/read': return { thread: { id: threadId, ...selection, status: { type: status }, archived, historyMode: 'paginated',
           ...(!blank && { preview: 'Saved conversation' }) } }
         case 'thread/resume':
           status = 'idle'
-          return { thread: { id: threadId, status: { type: status } } }
+          selection.model = params.model ?? selection.model
+          selection.reasoningEffort = params.config?.model_reasoning_effort ?? selection.reasoningEffort
+          return { thread: { id: threadId, ...selection, status: { type: status } } }
         case 'thread/list': return { data: archived ? [{ id: threadId }] : [], nextCursor: null }
         case 'thread/queue/list': return { data: queue, nextCursor: null }
         case 'thread/queue/add': {
+          submitted.push([selection.model, selection.reasoningEffort])
           assert.deepEqual(stored, pending)
           assert.equal(params.clientUserMessageId, pending.messageId)
           const item = { id: 'queued', clientUserMessageId: params.clientUserMessageId }
@@ -42,9 +48,9 @@ function fixture({ cold = false, archived = false, blank = false, queue = [], tu
     })
   }
   return {
-    calls,
+    calls, submitted,
     save: value => { stored = value },
-    delivery: createScheduleDelivery(submit, signal, connect),
+    delivery: createScheduleDelivery(submit, signal, connect, undefined, models),
   }
 }
 
@@ -56,6 +62,19 @@ test('到期投递先保存标识，恢复冷会话后只接纳一条原生队�
   assert.ok(Number.isFinite(Date.parse(deliveredAt)))
   assert.ok(calls.indexOf('thread/resume') < calls.indexOf('thread/queue/add'))
   assert.ok(calls.includes('thread/queue/start'))
+})
+
+test('默认模型用于定时投递的冷恢复，验证目标不写设置，已手选会话沿用原生组合', async () => {
+  const models = createModelPreferences()
+  await models.update(() => ({ provider: 'test', model: 'profile', reasoningEffort: 'high' }))
+  for (const manual of [false, true]) {
+    if (manual) await models.remember(threadId)
+    const { delivery, calls, submitted, save } = fixture({ models, cold: true })
+    await delivery.validate(threadId)
+    assert.deepEqual(calls, ['thread/read', 'thread/list'])
+    await delivery.send(threadId, 'Follow up', pending, false, save)
+    assert.deepEqual(submitted, [manual ? ['native', 'low'] : ['profile', 'high']])
+  }
 })
 
 test('丢失原生回执后使用同一个标识读回，避免重复入队', async () => {

@@ -1,6 +1,7 @@
 import { pinnedSectionId } from '../shared/thread-sections.js'
 import { CodexRpcError, withCodexReader } from './app-server.mjs'
 import { updateModelSelection } from './models.mjs'
+import { threadModelOptions } from './model-preferences.mjs'
 import { submissionRuntime, validateSubmissionSettings } from './conversation-actions.mjs'
 import { resolveWorkspacePaths } from './workspace-paths.mjs'
 import { readEditableInput, sendAfterRevert } from './thread-edit.mjs'
@@ -25,7 +26,7 @@ function historyUnavailable(thread, allowArchived = false) {
 }
 
 /** 只开放会话管理动作。浏览器不能指定要转发的 RPC 或改变原生线程控制权。 */
-export function createThreadActionRoute(socketPath, ownerSignal, submit = createThreadSubmissionQueue(), backgroundTerminals, permissions, titles) {
+export function createThreadActionRoute(socketPath, ownerSignal, submit = createThreadSubmissionQueue(), backgroundTerminals, permissions, titles, models) {
   const historyActions = new Set()
   return {
     path: '/api/codex/thread-action',
@@ -79,8 +80,11 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
           return json(await backgroundTerminals.terminate(threadId, processId, signal))
         }
         if (action === 'model') {
-          return json(await submit(threadId, () => withCodexReader(socketPath, signal,
-            request => updateModelSelection(request, { threadId, provider, model, reasoningEffort }))))
+          return json(await submit(threadId, () => withCodexReader(socketPath, signal, async request => {
+            const result = await updateModelSelection(request, { threadId, provider, model, reasoningEffort })
+            await models?.remember(threadId, result.selection)
+            return result
+          })))
         }
         if (modifiesHistory || (action === 'archive' && stopActivity !== true)) {
           const run = () => withCodexReader(socketPath, signal, async request => {
@@ -118,12 +122,12 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
             const hasQueued = async () => (await request('thread/queue/list', { threadId, limit: 1 })).data.length > 0
             const queued = () => json({ error: '请先处理待发消息，再修改对话记录。' }, 409)
             // 冷恢复可能自行领取待发项。已取消归档的线程也可能被别的客户端先恢复。
-            if ((cold || unarchive || modelDraft || permissionDraft) && await hasQueued()) return queued()
+            if ((cold || unarchive || replacement) && await hasQueued()) return queued()
             let runtime = thread
             let permission
             const references = replacement && hasThreadReferences(replacement, threadId)
-            const taskConfig = references && cold ? await threadTaskToolsConfig(socketPath, signal) : undefined
-            if (replacement) ({ runtime, permission } = await submissionRuntime(request, thread, draft, signal, permissions, taskConfig))
+            const taskConfig = references && cold ? await threadTaskToolsConfig(socketPath, signal, models?.directory) : undefined
+            if (replacement) ({ runtime, permission } = await submissionRuntime(request, thread, draft, signal, permissions, models, taskConfig))
             else if (cold) runtime = await resumeThread(request, thread)
             if (references) await requireThreadReadTool(request, threadId)
             // 恢复可能改变工作目录。在实际目录解析技能，成功后再回退历史。
@@ -163,7 +167,8 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
           }
           // 分叉和改名只需要原生记录，源线程可以保持未加载。
           if (action === 'fork') {
-            const result = await request(method, { ...params, config: await threadTaskToolsConfig(socketPath, signal) })
+            const config = await threadTaskToolsConfig(socketPath, signal, models?.directory)
+            const result = await request(method, { ...params, ...threadModelOptions(await models?.get(), config) })
             return forkAtTurn && titles
               ? { ...result, thread: await titles.restoreForkTitle(request, threadId, result.thread) }
               : result

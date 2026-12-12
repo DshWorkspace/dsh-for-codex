@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import { CodexRpcError, readCodexPages, withCodexReader } from './app-server.mjs'
-import { startOnlyQueuedMessage, steerTurn } from './conversation-actions.mjs'
+import { startOnlyQueuedMessage, steerTurn, submissionRuntime } from './conversation-actions.mjs'
 import { readLatestTurn } from './live-history.mjs'
-import { addressableThread, createThreadSubmissionQueue, readConversationQueue, resumeThread, unarchiveForSubmission,
+import { addressableThread, createThreadSubmissionQueue, readConversationQueue, unarchiveForSubmission,
   waitForThreadActivity } from './thread-runtime.mjs'
 import { answeredAsyncQuestions, asyncQuestionItemId, encodeQuestionReplies } from '../shared/question-replies.js'
 
@@ -63,7 +63,7 @@ async function readQuestionReplies(request, thread, turnId, itemId, answers, que
   return { latest, replies }
 }
 
-async function submit(request, threadId, turnId, itemId, answers, unarchive, signal, steers, requestId) {
+async function submit(request, threadId, turnId, itemId, answers, unarchive, signal, steers, requestId, models) {
   // 正在插话的答复可能已离开原生队列，原生历史还没有相同问题的答复记录。
   const awaitingDelivery = steers?.list(threadId).map(({ item }) => item) ?? []
   const original = await addressableThread(request, threadId, unarchive)
@@ -82,7 +82,7 @@ async function submit(request, threadId, turnId, itemId, answers, unarchive, sig
   let { latest } = checked
   if (thread.status?.type === 'notLoaded') {
     try {
-      await resumeThread(request, thread)
+      await submissionRuntime(request, thread, {}, signal, undefined, models)
     } catch (error) {
       if (error instanceof CodexRpcError) return json({ error: `加载会话失败，答复尚未入队。${error.message}` }, 409)
       return json({ error: '未收到加载会话的确认，答复尚未入队。' }, 503)
@@ -106,6 +106,7 @@ async function submit(request, threadId, turnId, itemId, answers, unarchive, sig
       if (latest?.id !== turnId) return staleQuestion()
     }
   }
+  if (thread.status?.type !== 'notLoaded') await submissionRuntime(request, thread, {}, signal, undefined, models)
   const { queuedSubmission } = await request('thread/queue/add', { threadId, clientUserMessageId, input })
   const { queuedForLater } = queuedSubmission?.id
     ? await startOnlyQueuedMessage(request, threadId, queuedSubmission.id, Boolean(requestId)) : {}
@@ -114,7 +115,7 @@ async function submit(request, threadId, turnId, itemId, answers, unarchive, sig
 }
 
 /** 从已保存的原生问题构建答复。网页并发只限制同一条提问的提交。 */
-export function createAsyncQuestionActionRoute(socketPath, ownerSignal, submitThread = createThreadSubmissionQueue(), steers) {
+export function createAsyncQuestionActionRoute(socketPath, ownerSignal, submitThread = createThreadSubmissionQueue(), steers, models) {
   const submitting = new Set()
   return {
     path: '/api/codex/async-question-answer',
@@ -134,7 +135,7 @@ export function createAsyncQuestionActionRoute(socketPath, ownerSignal, submitTh
       try {
         const signal = ownerSignal ? AbortSignal.any([request.signal, ownerSignal]) : request.signal
         return await submitThread(threadId, () => withCodexReader(socketPath, signal, rpc =>
-          submit(rpc, threadId, turnId, itemId, answers, unarchive === true, signal, steers, clientUserMessageId)))
+          submit(rpc, threadId, turnId, itemId, answers, unarchive === true, signal, steers, clientUserMessageId, models)))
       } catch (error) {
         if (error instanceof CodexRpcError) {
           const reason = error.data?.reason

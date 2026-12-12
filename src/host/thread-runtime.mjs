@@ -2,6 +2,13 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { CodexRpcError, iterateCodexPages, readCodexPages } from './app-server.mjs'
 import { readThreadTurns } from './live-history.mjs'
 
+/** 原生 UUID 的不同写法指向同一个会话，非 UUID 标识保持原样。 */
+export function canonicalThreadId(id) {
+  const uuid = id.replace(/^(?:urn:uuid:|\{)|\}$/g, '')
+  return /^(?:[a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/i.test(uuid)
+    ? uuid.replaceAll('-', '').toLowerCase() : id
+}
+
 /** 从原生队列读取当前顺序。读取待发记录无需加载线程。 */
 export function readConversationQueue(request, threadId) {
   return readCodexPages(cursor => request('thread/queue/list', {

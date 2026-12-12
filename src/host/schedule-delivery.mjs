@@ -1,14 +1,14 @@
 import { acpScopePrefix } from '../shared/acp-files.js'
 import { CodexRpcError, withCodexReader } from './app-server.mjs'
 import { withBlankDraft } from './catalog.mjs'
-import { startOnlyQueuedMessage } from './conversation-actions.mjs'
+import { startOnlyQueuedMessage, submissionRuntime } from './conversation-actions.mjs'
 import { explicitlyRejected } from './first-submission.mjs'
 import { readLatestTurn } from './live-history.mjs'
-import { addressableThread, findThreadSubmission, isArchived, readConversationQueue, resumeThread, waitForThreadActivity } from './thread-runtime.mjs'
+import { addressableThread, findThreadSubmission, isArchived, readConversationQueue, waitForThreadActivity } from './thread-runtime.mjs'
 
 /** 把 Schedule 的投递边界接到共享 App Server。确认目标时只读，实际投递才恢复线程。 */
 export function createScheduleDelivery(submit, ownerSignal, connect = (signal, work) =>
-  withCodexReader(process.env.DSH_CODEX_SOCKET, signal, work), getAcpRuntime) {
+  withCodexReader(process.env.DSH_CODEX_SOCKET, signal, work), getAcpRuntime, models) {
   const lifetime = signal => signal ? AbortSignal.any([ownerSignal, signal]) : ownerSignal
 
   async function target(request, threadId) {
@@ -33,8 +33,9 @@ export function createScheduleDelivery(submit, ownerSignal, connect = (signal, w
         if (receipt?.turn) return new Date().toISOString()
         queuedSubmission = receipt?.queuedSubmission
         if (!queuedSubmission) throw new Error('Codex 尚未确认这次定时投递。')
-      } else {
-        await resumeThread(request, thread)
+      }
+      await submissionRuntime(request, thread, {}, active, undefined, models)
+      if (!recover) {
         active.throwIfAborted()
         await save(pending)
         if (active.aborted) {
@@ -52,7 +53,6 @@ export function createScheduleDelivery(submit, ownerSignal, connect = (signal, w
         queuedSubmission = result.queuedSubmission
         if (!queuedSubmission?.id) throw new Error('Codex 未返回定时投递的队列回执。')
       }
-      if (recover) await resumeThread(request, thread)
       const deliveredAt = new Date().toISOString()
       const { started } = await startOnlyQueuedMessage(request, threadId, queuedSubmission.id)
       if (started || thread.status?.type === 'notLoaded') await waitForThreadActivity(request, threadId, active)

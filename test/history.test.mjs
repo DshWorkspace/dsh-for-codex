@@ -3225,7 +3225,208 @@ test('Profile 默认模型随设置保存，并应用于各新会话的首次原
   assert.equal(params.config?.model_reasoning_effort, 'high')
 })
 
-test('切换新会话默认模型时保留受支持的当前思考强度', async t => {
+async function modelSessions(t, handlers = {}) {
+  const threads = new Map()
+  function add(id, fields) {
+    const thread = { id, modelProvider: 'test', model: 'native', reasoningEffort: 'low', cwd: process.cwd(),
+      source: 'cli', status: { type: 'idle' }, ...fields }
+    threads.set(id, thread)
+    return thread
+  }
+  const source = add('source')
+  const { openRoutes, directory, messages } = await fakeCodex(t, {
+    'config/read': () => ({ result: { config: { model: 'native', model_reasoning_effort: 'low' } } }),
+    'modelProvider/list': () => ({ result: { data: [{ id: 'test', name: 'Provider' }], defaultProviderId: 'test' } }),
+    'model/list': () => ({ result: { data: ['native', 'profile', 'manual'].map(model => ({
+      model, displayName: model, defaultReasoningEffort: 'low',
+      supportedReasoningEfforts: ['low', 'high'].map(reasoningEffort => ({ reasoningEffort })),
+    })) } }),
+    'thread/read': ({ threadId }) => ({ result: { thread: threads.get(threadId) } }),
+    'thread/turns/list': () => ({ result: { data: [] } }),
+    'thread/settings/update': ({ threadId, model, effort }) => {
+      if (model === 'rejected') return { error: { code: -32600, message: 'rejected' } }
+      const thread = threads.get(threadId)
+      Object.assign(thread, { model: model ?? thread.model, reasoningEffort: effort ?? thread.reasoningEffort })
+      return { result: {} }
+    },
+    'thread/resume': ({ threadId, model, config }) => {
+      const thread = threads.get(threadId)
+      // Codex 恢复时把单独的强度覆盖也视为模型覆盖，省略模型会回到配置文件的值。
+      Object.assign(thread, { model: model ?? (config?.model_reasoning_effort ? 'native' : thread.model),
+        reasoningEffort: config?.model_reasoning_effort ?? thread.reasoningEffort,
+        status: { type: 'idle' } })
+      return { result: { thread } }
+    },
+    'thread/fork': ({ threadId, model, modelProvider, config }) => ({ result: {
+      thread: add('fork-' + threads.size, { forkedFromId: threadId, model, modelProvider, reasoningEffort: config.model_reasoning_effort }),
+    } }),
+    'thread/queue/add': ({ threadId }) => {
+      const { model, reasoningEffort } = threads.get(threadId)
+      return { result: { model, reasoningEffort } }
+    },
+    ...handlers,
+  })
+  const open = (name = 'profile') => openRoutes(join(directory, name))
+  const get = open()
+  const profile = { provider: 'test', model: 'profile', reasoningEffort: 'high' }
+  async function set(selection, route = get) {
+    const saved = await postCodex(route, 'model-default', { selection })
+    assert.equal(saved.status, 200, await saved.text())
+  }
+  async function prompt(thread, modelDraft, route = get) {
+    const sent = await postCodex(route, 'conversation-action', { action: 'prompt', mode: 'queue', threadId: thread.id,
+      clientUserMessageId: 'send-' + messages.length, input: [{ type: 'text', text: '继续' }], modelDraft })
+    assert.equal(sent.status, 200)
+    const { model, reasoningEffort } = await sent.json()
+    return [model, reasoningEffort]
+  }
+  const choose = (model, reasoningEffort) => postCodex(get, 'thread-action', {
+    action: 'model', threadId: source.id, provider: 'test', model, reasoningEffort,
+  })
+  await set(profile)
+  return { get, open, messages, source, add, prompt, profile, choose, set }
+}
+
+test('默认模型覆盖两种网页分叉，源会话的手选只保护自身', async t => {
+  const { get, source, messages, choose, prompt, set } = await modelSessions(t)
+  assert.equal((await choose('manual', 'low')).status, 200)
+  for (const lastTurnId of [undefined, 'earlier']) {
+    const response = await postCodex(get, 'thread-action', { action: 'fork', threadId: source.id, lastTurnId })
+    assert.equal(response.status, 200)
+    const { thread } = await response.json()
+    const { params } = messages.findLast(({ method }) => method === 'thread/fork')
+    assert.deepEqual([params.modelProvider, params.model, params.config.model_reasoning_effort], ['test', 'profile', 'high'])
+    assert.equal(params.lastTurnId, lastTurnId)
+    assert.ok(params.config['mcp_servers.' + codexTaskToolsServerName])
+    assert.deepEqual(await prompt(thread), ['profile', 'high'])
+  }
+  await set({ reasoningEffort: 'high' })
+  assert.equal((await postCodex(get, 'thread-action', { action: 'fork', threadId: source.id })).status, 200)
+  const { params } = messages.findLast(({ method }) => method === 'thread/fork')
+  assert.deepEqual([params.modelProvider, params.model, params.config.model_reasoning_effort], [undefined, undefined, 'high'])
+  assert.deepEqual(await prompt(source), ['manual', 'low'])
+})
+
+test('默认模型按提交读取，外部会话、冷恢复、手选失败和仅指定强度遵循同一规则', async t => {
+  const { source, add, messages, prompt, choose, set, profile } = await modelSessions(t)
+  assert.equal((await choose('rejected', 'high')).status, 400)
+  assert.deepEqual(await prompt(source), ['profile', 'high'])
+  assert.deepEqual(await prompt(source), ['profile', 'high'])
+  assert.equal(messages.filter(({ method }) => method === 'thread/settings/update').length, 2)
+  await set({ ...profile, model: 'manual', reasoningEffort: 'low' })
+  source.status.type = 'notLoaded'
+  assert.deepEqual(await prompt(source), ['manual', 'low'])
+  const { params } = messages.find(({ method }) => method === 'thread/resume')
+  assert.deepEqual([params.model, params.config.model_reasoning_effort], ['manual', 'low'])
+  assert.deepEqual(await prompt(add('other', { modelProvider: 'other' })), ['native', 'low'])
+  await set({ reasoningEffort: 'high' })
+  assert.deepEqual(await prompt(source), ['manual', 'high'])
+  assert.equal(messages.findLast(({ method }) => method === 'thread/settings/update').params.model, undefined)
+  source.status.type = 'notLoaded'
+  assert.deepEqual(await prompt(source), ['manual', 'high'])
+  const resumed = messages.findLast(({ method }) => method === 'thread/resume').params
+  assert.deepEqual([resumed.model, resumed.config.model_reasoning_effort], ['manual', 'high'])
+  await set(null)
+  assert.deepEqual(await prompt(source), ['manual', 'high'])
+})
+
+test('默认模型让位于手选的整组设置，记录在重启后保留且隔离 Profile', async t => {
+  const { open, source, add, prompt, choose, set, profile } = await modelSessions(t)
+  assert.equal((await choose('native', 'high')).status, 200)
+  const cold = add('cold', { status: { type: 'notLoaded' } })
+  assert.deepEqual(await prompt(cold, profile), ['profile', 'high'])
+  await set({ ...profile, model: 'manual', reasoningEffort: 'low' })
+  const restarted = open()
+  assert.deepEqual(await prompt(source, undefined, restarted), ['native', 'high'])
+  assert.deepEqual(await prompt(cold, undefined, restarted), ['profile', 'high'])
+  const other = open('second')
+  await set(profile, other)
+  assert.deepEqual(await prompt(source, undefined, other), ['profile', 'high'])
+})
+
+test('默认模型变更推送到已打开的外部会话，浏览时不加载或写入线程', { timeout: 5000 }, async t => {
+  const { get, messages, source, profile, set } = await modelSessions(t)
+  source.status.type = 'notLoaded'
+  const reader = (await get('/api/codex/watch?threadId=source', { signal: t.signal })).body.getReader()
+  t.after(() => reader.cancel())
+  const snapshot = JSON.parse((await readSseFrame(reader)).slice(6))
+  assert.deepEqual(snapshot.modelDefault, profile)
+  assert.equal(snapshot.selection.model, 'native')
+  await set({ reasoningEffort: 'high' })
+  const update = JSON.parse((await readSseFrame(reader)).slice(6))
+  assert.deepEqual(update, { type: 'model-default', selection: { reasoningEffort: 'high' } })
+  const fallback = await (await get('/api/codex/turns?threadId=source&opening=1')).json()
+  assert.deepEqual(fallback.modelDefault, update.selection)
+  assert.deepEqual(fallback.selection, snapshot.selection)
+  assert.ok(!messages.some(({ method }) => ['thread/resume', 'thread/settings/update'].includes(method)))
+})
+
+test('默认模型推送手选后的原生组合，其他已打开页面不必等到下次写入历史', { timeout: 5000 }, async t => {
+  const { get, choose, set, profile } = await modelSessions(t)
+  const reader = (await get('/api/codex/watch?threadId=source', { signal: t.signal })).body.getReader()
+  t.after(() => reader.cancel())
+  const read = async () => JSON.parse((await readSseFrame(reader)).slice(6))
+  assert.deepEqual((await read()).modelDefault, profile)
+  assert.equal((await choose('manual', 'low')).status, 200)
+  assert.deepEqual(await read(), { type: 'model-selection', modelDefault: null,
+    selection: { provider: 'test', model: 'manual', reasoningEffort: 'low' } })
+  await set({ ...profile, model: 'native' })
+  assert.equal((await read()).selection, null)
+})
+
+test('默认模型在待发、目标、审查和异步答复开新轮前生效，直接插话不改设置', async t => {
+  const sent = []
+  function capture(method, result) {
+    return () => {
+      sent.push([method, source.model, source.reasoningEffort])
+      source.status.type = 'active'
+      return { result }
+    }
+  }
+  let queued = true
+  const { get, source } = await modelSessions(t, {
+    'thread/queue/list': () => ({ result: { data: queued ? [{ id: 'q', input: [] }] : [] } }),
+    'thread/queue/start': capture('queue', { turn: { id: 'started' } }),
+    'thread/goal/get': () => ({ result: { goal: null } }),
+    'thread/goal/set': capture('goal', { goal: { objective: '测试' } }),
+    'review/start': capture('review', { turn: { id: 'review' } }),
+    'turn/steer': capture('steer', { turnId: 'review' }),
+    'thread/turns/list': () => ({ result: { data: [{ id: 'review', status: 'completed',
+      items: [{ type: 'agentMessage', id: 'ask', questions: [{ title: '下一步' }] }] }] } }),
+    'thread/queue/add': capture('answer', {}),
+  })
+  source.historyMode = 'legacy'
+  const submit = async (path, fields, type = 'idle') => {
+    Object.assign(source, { model: 'native', reasoningEffort: 'low', status: { type } })
+    const result = await postCodex(get, path, { ...fields, threadId: source.id })
+    assert.equal(result.status, 200, await result.text())
+  }
+  await submit('conversation-action', { action: 'queue', operation: 'start' })
+  queued = false
+  await submit('command-action', { action: 'goal-create', objective: '测试' })
+  await submit('command-action', { action: 'review', target: { type: 'uncommittedChanges' } })
+  await submit('conversation-action', { action: 'prompt', mode: 'steer', expectedTurnId: 'review',
+    clientUserMessageId: 'insert', input: [{ type: 'text', text: '插话' }] }, 'active')
+  await submit('async-question-answer', { turnId: 'review', itemId: 'ask', answers: [{ index: 0, answer: '继续' }] })
+  assert.deepEqual(sent, [['queue', 'profile', 'high'], ['goal', 'profile', 'high'], ['review', 'profile', 'high'],
+    ['steer', 'native', 'low'], ['answer', 'profile', 'high']])
+})
+
+test('默认模型不会在已有待发消息导致编辑中止时提前写入原生会话', async t => {
+  const { get, source, messages } = await modelSessions(t, {
+    'thread/turns/list': () => ({ result: { data: [{ id: 'head' }] } }),
+    'thread/items/list': () => ({ result: { data: [{ item: { id: 'first', type: 'userMessage',
+      content: [{ type: 'text', text: '原文' }] } }] } }),
+    'thread/queue/list': () => ({ result: { data: [{ id: 'waiting' }] } }),
+  })
+  source.historyMode = 'paginated'
+  const response = await postCodex(get, 'thread-action', { action: 'edit', threadId: source.id,
+    headTurnId: 'head', beforeTurnId: 'head', itemId: 'first', text: '修改' })
+  assert.equal(response.status, 409)
+  assert.ok(!messages.some(({ method }) => ['thread/settings/update', 'thread/revert'].includes(method)))
+})
+
+test('切换默认模型时保留受支持的当前思考强度', async t => {
   const { get } = await fakeCodex(t, {
     'config/read': () => ({ result: { config: { model: 'native', model_reasoning_effort: 'xhigh' } } }),
     'modelProvider/list': () => ({ result: { data: [{ id: 'test', name: 'Provider' }], defaultProviderId: 'test' } }),

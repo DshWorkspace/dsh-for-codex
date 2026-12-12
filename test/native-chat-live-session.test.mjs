@@ -261,6 +261,24 @@ test('保存默认模型后，已打开的新会话草稿重读其工作目录�
   assert.deepEqual(requests, [['/api/codex/models', cwd], ['/api/codex/models', cwd]])
 })
 
+test('默认模型显示在已有会话，原生设置通知不会冲掉默认值，手选后恢复原生选择', async t => {
+  const source = mockTransport(t)
+  const { session } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const send = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const next = () => session.projections.faceOf('modelSelection').getSnapshot().next
+  const selection = { provider: 'openai', model: 'native', reasoningEffort: 'low' }
+  const modelDefault = { ...selection, model: 'profile', reasoningEffort: 'high' }
+  await send({ type: 'snapshot', mode: 'live', page: { data: [] }, selection, modelDefault })
+  assert.deepEqual(next(), modelDefault)
+  await send({ type: 'notification', notification: { method: 'thread/settings/updated',
+    params: { threadId: 'thread', threadSettings: { modelProvider: 'openai', model: 'other', effort: 'low' } } } })
+  assert.deepEqual(next(), modelDefault)
+  await send({ type: 'model-default', selection: { reasoningEffort: 'high' } })
+  assert.deepEqual(next(), { ...selection, model: 'other', reasoningEffort: 'high' })
+  await send({ type: 'model-default', selection: null })
+  assert.deepEqual(next(), { ...selection, model: 'other' })
+})
+
 test('最近会话和草稿只保留缓存，视图重开时续读原生历史', async t => {
   const sources = []
   mockTransport(t, sources)

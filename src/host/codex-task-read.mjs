@@ -2,6 +2,7 @@ import { addAbortListener, EventEmitter, once } from 'node:events'
 import { CodexRpcError, openCodexReader } from './app-server.mjs'
 import { codexTaskToolsServerName } from './codex-task-tools-config.mjs'
 import { readThreadTurns } from './live-history.mjs'
+import { canonicalThreadId } from './thread-runtime.mjs'
 import { externalWebUrl } from '../shared/external-url.js'
 
 const defaultOutputChars = 2000
@@ -33,12 +34,6 @@ function truncate(text, limit = defaultOutputChars, ellipsis = true) {
 
 export function taskErrorMessage(error) {
   return truncate(error instanceof Error ? error.message : String(error), 248)
-}
-
-export function canonicalThreadId(id) {
-  const uuid = id.replace(/^(?:urn:uuid:|\{)|\}$/g, '')
-  return /^(?:[a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/i.test(uuid)
-    ? uuid.replaceAll('-', '').toLowerCase() : id
 }
 
 export function delegatedPrompt(threadId, prompt) {

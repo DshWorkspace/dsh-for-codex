@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { test } from 'node:test'
 import { WebSocket, WebSocketServer } from 'ws'
+import { codexTaskToolsConfig, codexTaskToolsServerName } from '../src/host/codex-task-tools-config.mjs'
 
 const callerId = 'a0b1c2d3-e4f5-4789-a012-345678901234'
 const targetId = 'b0b1c2d3-e4f5-4789-a012-345678901234'
@@ -49,7 +50,8 @@ async function standalone(t, handler, { initializeDelay = 0 } = {}) {
   })
   http.listen(socketPath)
   await once(http, 'listening')
-  const child = spawn(process.execPath, ['src/host/codex-task-tools.mjs', socketPath])
+  const { command, args } = codexTaskToolsConfig(socketPath, directory)['mcp_servers.' + codexTaskToolsServerName]
+  const child = spawn(command, args)
   const childClosed = once(child, 'exit')
   let stderr = ''
   child.stderr.on('data', bytes => { stderr += bytes })
@@ -91,7 +93,7 @@ async function standalone(t, handler, { initializeDelay = 0 } = {}) {
   send({ method: 'notifications/initialized' })
   const invoke = (name, args, meta = caller) => request('tools/call', { name, arguments: args, _meta: meta })
   return {
-    calls, request, invoke,
+    calls, request, invoke, directory,
     notifyAppServer(method, params) {
       for (const client of ws.clients) {
         if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ method, params }))
@@ -295,6 +297,29 @@ test('分支按调用轮次或其他会话的进行中轮次排除未完成历�
   ])
   for (const { config } of forks) assert.equal(config['mcp_servers.dsh_codex_tasks'].tools.fork_thread.approval_mode, 'prompt')
   assert.ok(mcp.calls.every(([method]) => method !== 'turn/start'))
+})
+
+test('默认模型在任务工具进程中随 Profile 改变，分叉和新建共用设置，显式指定模型优先', { timeout: 8_000 }, async t => {
+  const mcp = await standalone(t, (method, params) => {
+    if (method === 'thread/read') return { result: { thread: thread(params.threadId, { model: 'original' }) } }
+    if (method === 'thread/resume') return { result: { thread: thread(callerId), model: 'original', sandbox: { type: 'readOnly' } } }
+    if (method === 'thread/start' || method === 'thread/fork') return { result: { thread: thread(targetId) } }
+    if (method === 'turn/start') return { result: { turn: completed('next') } }
+  })
+  const set = model => writeFile(join(mcp.directory, 'web-model-default.json'),
+    JSON.stringify({ selection: { model, provider: 'openai', reasoningEffort: 'high' } }))
+  await set('first')
+  await mcp.call('fork_thread', {})
+  await set('second')
+  await mcp.call('create_thread', { prompt: 'Follow up' })
+  const starts = mcp.calls.filter(([method]) => ['thread/fork', 'thread/start'].includes(method))
+  assert.deepEqual(starts.map(([, p]) => [p.modelProvider, p.model, p.config.model_reasoning_effort]),
+    [['openai', 'first', 'high'], ['openai', 'second', 'high']])
+  await mcp.call('send_message_to_thread', { threadId: targetId, prompt: 'Next' })
+  await mcp.call('send_message_to_thread', { threadId: targetId, prompt: 'Explicit', model: 'manual' })
+  await mcp.call('send_message_to_thread', { threadId: targetId, prompt: 'Again' })
+  assert.deepEqual(mcp.calls.filter(([method]) => method === 'turn/start').slice(1).map(([, p]) => [p.model, p.effort]),
+    [['second', 'high'], ['manual', undefined], [undefined, undefined]])
 })
 
 test('新建任务继承有效设置，跨会话输入使用工具输出权限及原生转义', { timeout: 8_000 }, async t => {

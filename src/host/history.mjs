@@ -23,7 +23,8 @@ import { createQueuedSteers } from './queued-steers.mjs'
 import { createFileUploads } from './file-uploads.mjs'
 import { createFirstSubmission } from './first-submission.mjs'
 import { readThreadReferenceCandidates } from './thread-references.mjs'
-import { createDefaultPreference } from './default-preference.mjs'
+import { createModelPreferences } from './model-preferences.mjs'
+import { withModelDefault } from '../shared/model-selection.js'
 import { createThreadTitles } from './thread-titles.mjs'
 import { createHistoryPreferences } from './history-preferences.mjs'
 import { createOlderHistoryRoute, readOpeningFallback, readTurnDetails } from './history-pages.mjs'
@@ -69,7 +70,7 @@ async function readThreadTerminals(request, threadId, status) {
 
 /** 将 Codex 浏览与会话管理入口注册在 DSH 的受保护 API 下。 */
 export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, ownerSignal, cacheDirectory, attachmentStore,
-  submit = createThreadSubmissionQueue(), onDraftAccepted, dshTitles) {
+  submit = createThreadSubmissionQueue(), onDraftAccepted, dshTitles, models = createModelPreferences(cacheDirectory)) {
   const readCatalog = createCatalogReader(socketPath, ownerSignal, cacheDirectory)
   const questions = createQuestionBridge(socketPath, ownerSignal)
   const steers = createQueuedSteers()
@@ -78,10 +79,9 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
   const backgroundTerminals = createBackgroundTerminalMonitor(socketPath, ownerSignal)
   const permissions = createPermissionActions(socketPath, ownerSignal,
     cacheDirectory && join(cacheDirectory, 'web-permissions.json'), submit)
-  const modelDefault = createDefaultPreference(cacheDirectory && join(cacheDirectory, 'web-model-default.json'), 'selection')
   const titles = createThreadTitles(socketPath, ownerSignal, submit, cacheDirectory, dshTitles)
   const historyPreferences = createHistoryPreferences(cacheDirectory)
-  const submitFirst = createFirstSubmission(socketPath, submit, permissions, openProject, modelDefault.get, onDraftAccepted)
+  const submitFirst = createFirstSubmission(socketPath, submit, permissions, openProject, models, onDraftAccepted)
   const readDraftPlanMode = threadId => planModeOf(permissions.readDraftSettings(threadId))
   const enablePlan = (threadId, signal) => selectPlanMode(socketPath, signal, threadId, 'plan', false, permissions.observeDraftSettings)
   const route = (path, read) => ({
@@ -110,20 +110,20 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
     createProjectActionRoute(socketPath, ownerSignal, submit, openProject),
     permissions.catalogRoute,
     permissions.actionRoute,
-    createModelDefaultRoute(socketPath, ownerSignal, modelDefault),
+    createModelDefaultRoute(socketPath, ownerSignal, models),
     titles.route,
     titles.modelsRoute,
     historyPreferences.route,
-    createThreadActionRoute(socketPath, ownerSignal, submit, backgroundTerminals, permissions, titles),
-    createCommandActionRoute(socketPath, ownerSignal, submit, permissions, submitFirst),
+    createThreadActionRoute(socketPath, ownerSignal, submit, backgroundTerminals, permissions, titles, models),
+    createCommandActionRoute(socketPath, ownerSignal, submit, permissions, submitFirst, models),
     createConversationActionRoute(socketPath, ownerSignal, submit, permissions, openProject, enablePlan, steers,
-      files?.resolve, submitFirst, titles.schedule),
+      files?.resolve, submitFirst, titles.schedule, models),
     questions.route,
     questions.approvalRoute,
     questions.mcpRoute,
-    createAsyncQuestionActionRoute(socketPath, ownerSignal, submit, steers),
+    createAsyncQuestionActionRoute(socketPath, ownerSignal, submit, steers, models),
     createWatchRoute(socketPath, ownerSignal, questions, backgroundTerminals, readDraftPlanMode, steers, historyPreferences.get,
-      titles.watchHistory),
+      titles.watchHistory, models),
     createOlderHistoryRoute(socketPath, ownerSignal, historyPreferences.get),
     route('history-items', (query, signal) => {
       const itemIds = query.getAll('itemId')
@@ -148,9 +148,9 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
       const cwd = query.get('cwd')
       if (cwd !== null && !isAbsolute(cwd)) throw new CodexRpcError({ code: -32602, message: '请选择有效的工作目录。' })
       const catalog = await withCodexReader(socketPath, signal, rpc => readModelCatalog(rpc, cwd))
-      const selection = cwd && await modelDefault.get()
+      const selection = cwd && await models.get()
       if (!selection) return catalog
-      return { ...catalog, default: selection.model ? selection : { ...catalog.default, ...selection } }
+      return { ...catalog, default: withModelDefault(catalog.default, selection) }
     }),
     route('thread-info', (query, signal) => {
       const threadId = requiredParam(query, 'threadId', '缺少 Codex 线程 ID。')
@@ -212,7 +212,7 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
       const threadId = requiredParam(query, 'threadId', '缺少 Codex 线程 ID。')
       if (query.get('opening') === '1') {
         const [page, titleUpdates] = await Promise.all([
-          readOpeningFallback(socketPath, signal, threadId, historyPreferences.get),
+          readOpeningFallback(socketPath, signal, threadId, historyPreferences.get, models),
           titles.readHistory(threadId).catch(() => []),
         ])
         return titleUpdates.length ? { ...page, titleUpdates } : page

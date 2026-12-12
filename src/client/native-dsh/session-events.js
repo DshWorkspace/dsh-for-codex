@@ -10,7 +10,7 @@ import { trajectoryCoordinates } from '../native-chat/trajectory.js'
 import { remoteFailure } from './catalog.js'
 import { allowsDirectInput, subagentAddress } from './subagents.js'
 import { messageAnchor } from './message-anchor.js'
-import { modelSelectionOf } from '../../shared/model-selection.js'
+import { modelSelectionOf, withModelDefault } from '../../shared/model-selection.js'
 import { permissionOf } from '../../shared/permissions.js'
 import { planModeOf } from '../../shared/plan-mode.js'
 import { createHistoryNavigation } from './history-navigation.js'
@@ -89,7 +89,9 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   let planRevisionAtConnect = 0
   let goalRevisionAtConnect = 0
   const userQuestions = createSnapshotStore(projectNativeQuestions([]))
-  const modelSelection = createSnapshotStore({ lastUsed: null, next: modelSelectionOf(thread) })
+  let nativeSelection = modelSelectionOf(thread)
+  let modelDefault
+  const modelSelection = createSnapshotStore({ lastUsed: null, next: nativeSelection })
   const projections = new Map([['todos', todos], ['contextPressure', contextPressure], ['goal', goalProjection], ['plan', planProjection],
     ['modelSelection', modelSelection], ['inbox', inbox], ['codexQuestions', codexQuestions], ['userQuestions', userQuestions],
     ['codexApprovals', codexApprovals], ['codexMcpRequests', codexMcpRequests], ['permissions', permissions],
@@ -204,7 +206,11 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     state.update(current => { current.reading = readState ? { readState, target } : undefined })
   }
 
-  function publishModel(selection) {
+  // 原生设置通知和 Profile 更新各自到达，始终保留最新的原生值供手选或恢复跟随 Codex 使用。
+  function publishModel(native, preference = modelDefault) {
+    nativeSelection = native
+    modelDefault = preference
+    const selection = withModelDefault(native, preference)
     const previous = modelSelection.getSnapshot().next
     if ((previous && selection && previous.provider === selection.provider && previous.model === selection.model
       && previous.reasoningEffort === selection.reasoningEffort) || previous === selection) return
@@ -410,7 +416,8 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     attachments.clear()
   }
 
-  async function receiveSnapshot({ page, status, mode, readState, historyMode = page.historyMode, selection, planMode, goal,
+  async function receiveSnapshot({ page, status, mode, readState, historyMode = page.historyMode,
+    selection = page.selection, modelDefault = page.modelDefault, planMode, goal,
     canAcceptDirectInput, archived, threadSummary, replace, replaying, reconnecting, preferences = page.preferences }, lifetime = signal) {
     if (page.titleUpdates) publishTitleHistory(page.titleUpdates)
     if (!opened || replace) {
@@ -468,7 +475,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     if (lifetime.aborted) return
     publishState({ mode, reconnecting, status, historyMode, canAcceptDirectInput, archived })
     if (threadSummary) publishThreadSummary(threadSummary)
-    if (selection !== undefined) publishModel(selection)
+    if (selection !== undefined) publishModel(selection, modelDefault)
     if (planMode && planMode !== state.getSnapshot().planMode) publishPlanMode(planMode)
     if (goal !== undefined && state.getSnapshot().goalRevision === goalRevisionAtConnect) {
       publishGoal(goal, goalRevisionAtConnect)
@@ -548,7 +555,8 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       // SSE 快照合并后才表示会话恢复，HTTP 补读只提供可查看的历史。
       if (frame.type === 'snapshot') return receiveSnapshot({ ...frame, canAcceptDirectInput: frame.canAcceptDirectInput ?? null,
         reconnecting: false }, lifetime)
-      if (frame.type === 'model-selection') return publishModel(frame.selection)
+      if (frame.type === 'model-selection') return publishModel(frame.selection, frame.modelDefault)
+      if (frame.type === 'model-default') return publishModel(nativeSelection, frame.selection)
       if (frame.type === 'questions' && watchingInteractions) {
         liveQuestions = frame.requests
         return publishQuestions()

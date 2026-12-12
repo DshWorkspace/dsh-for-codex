@@ -9,14 +9,14 @@ const followCodex = 'follow-codex'
 const retry = 'retry'
 const labels = {
   zh: {
-    model: '新会话默认模型', modelDescription: '用于此 DSH Profile 新建的 Codex 会话。',
-    effort: '新会话思考强度', effortDescription: '可用档位由新会话的默认模型决定。',
+    model: '默认模型', modelDescription: '适用于此 Profile 中未手动选择模型或思考强度的 Codex 会话，包括已有会话和新分支。',
+    effort: '默认思考强度', effortDescription: '可用档位由默认模型决定。手动调整任一项后，该会话保留整组设置。',
     follow: '跟随 Codex', following: '跟随 Codex · {value}', loading: '正在读取…',
     retry: '重试', unavailable: '当前模型未提供思考强度选项。',
   },
   en: {
-    model: 'Default model for new sessions', modelDescription: 'Applies to new Codex sessions created in this DSH profile.',
-    effort: 'Reasoning effort for new sessions', effortDescription: 'Available levels depend on the default model.',
+    model: 'Default model', modelDescription: 'Applies to Codex sessions without a manual choice in this profile, including existing sessions and new forks.',
+    effort: 'Default reasoning effort', effortDescription: 'Available levels depend on the default model. Choosing either setting in a session keeps both for that session.',
     follow: 'Follow Codex', following: 'Follow Codex · {value}', loading: 'Loading…',
     retry: 'Retry', unavailable: 'The current model does not advertise reasoning effort levels.',
   },

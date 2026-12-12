@@ -57,7 +57,7 @@ async function resumeForCommand(request, thread, onResume) {
   return resumeThread(request, thread, onResume)
 }
 
-async function startCommandTurn(request, thread, action, target, signal, prepare = () => resumeForCommand(request, thread), write = request) {
+async function startCommandTurn(request, thread, action, target, signal, prepare, write = request) {
   const threadId = thread.id
   if (!['idle', 'notLoaded'].includes(thread.status?.type)) conflict('请在当前轮次结束后执行此命令。')
   if (action === 'compact' && !(await readLatestTurn(request, threadId, 'notLoaded'))) conflict('此会话还没有可压缩的历史。')
@@ -88,7 +88,7 @@ function goalUpdate({ action, objective, tokenBudget, expectedGoal }) {
     ...((tokenBudget !== undefined || expectedGoal) && { tokenBudget: tokenBudget ?? null }) }
 }
 
-async function updateGoal(request, threadId, fields, update, signal, permissions, write = request, selectMode, creationPermission) {
+async function updateGoal(request, threadId, fields, update, signal, permissions, models, write = request, selectMode, creationPermission) {
   const { action, expectedGoal, unarchive, modelDraft, permissionDraft } = fields
   const hasDraft = action === 'goal-create' && (modelDraft !== undefined || permissionDraft !== undefined)
   const thread = await readCommandThread(request, threadId, unarchive === true,
@@ -115,10 +115,10 @@ async function updateGoal(request, threadId, fields, update, signal, permissions
   }
 
   let permission
-  const prepare = hasDraft || (update.status === 'active' && thread.status?.type === 'notLoaded')
+  const prepare = update.status === 'active'
   if (prepare) {
     await checkColdQueue(request, thread)
-    const ready = await submissionRuntime(request, thread, hasDraft ? fields : {}, signal, permissions, undefined, creationPermission)
+    const ready = await submissionRuntime(request, thread, action === 'goal-create' ? fields : {}, signal, permissions, models, undefined, creationPermission)
     permission = ready.permission
   }
   await selectMode?.()
@@ -175,7 +175,24 @@ export async function selectPlanMode(socketPath, signal, threadId, mode, unarchi
 }
 
 /** 各命令通过同一个会话提交顺序转成明确的原生操作。 */
-export function createCommandActionRoute(socketPath, ownerSignal, submit, permissions, submitFirst) {
+export function createCommandActionRoute(socketPath, ownerSignal, submit, permissions, submitFirst, models) {
+  // 普通命令和新草稿首发在同一位置校验并应用模型，重试沿用首发的写入回执。
+  async function runCommand(rpc, id, fields, input, signal, write, selectMode, creationPermission) {
+    if (goalActions.has(fields.action)) {
+      return updateGoal(rpc, id, fields, input, signal, permissions, models, write, selectMode, creationPermission)
+    }
+    const thread = await readCommandThread(rpc, id, fields.unarchive === true,
+      current => validateSubmissionSettings(rpc, current, fields, permissions))
+    let permission
+    const result = await startCommandTurn(rpc, thread, fields.action, input, signal, async () => {
+      await checkColdQueue(rpc, thread)
+      const ready = await submissionRuntime(rpc, thread, fields, signal, permissions, models, undefined, creationPermission)
+      permission = ready.permission
+      await selectMode?.()
+    }, write)
+    return { ...result, ...(permission && { permission }) }
+  }
+
   function runFirstCommand(fields, input, signal) {
     const { action, planMode } = fields
     const isGoal = action === 'goal-create'
@@ -187,18 +204,7 @@ export function createCommandActionRoute(socketPath, ownerSignal, submit, permis
           if (!confirmed) conflict('Codex 尚未确认协作模式。')
         })
         const write = (method, params) => writeNative(rpc, method, params)
-        if (isGoal) return updateGoal(rpc, target.id, fields, input, signal, permissions, write, selectMode, creationPermission)
-
-        const thread = await readCommandThread(rpc, target.id, false,
-          current => validateSubmissionSettings(rpc, current, fields, permissions))
-        let permission
-        const result = await startCommandTurn(rpc, thread, action, input, signal, async () => {
-          await checkColdQueue(rpc, thread)
-          const ready = await submissionRuntime(rpc, thread, fields, signal, permissions, undefined, creationPermission)
-          permission = ready.permission
-          await selectMode?.()
-        }, write)
-        return { ...result, ...(permission && { permission }) }
+        return runCommand(rpc, target.id, fields, input, signal, write, selectMode, creationPermission)
       }),
     // 原生审查没有客户端提交 ID，连接丢失后应在目标线程中核对。
     isGoal ? async (rpc, thread) => {
@@ -236,11 +242,8 @@ export function createCommandActionRoute(socketPath, ownerSignal, submit, permis
         if (!isGoal && action !== 'compact' && action !== 'review') return json({ error: '无效的命令。' }, 400)
         const input = isGoal ? goalUpdate(fields) : action === 'review' ? reviewTarget(fields.target) : undefined
         if (local) return json(await runFirstCommand({ ...fields, threadId }, input, signal))
-        return json(await submit(threadId, () => withCodexReader(socketPath, signal, async rpc => {
-          if (isGoal) return updateGoal(rpc, threadId, fields, input, signal, permissions)
-          const thread = await readCommandThread(rpc, threadId, unarchive === true)
-          return startCommandTurn(rpc, thread, action, input, signal)
-        })))
+        return json(await submit(threadId, () => withCodexReader(socketPath, signal, rpc =>
+          runCommand(rpc, threadId, fields, input, signal))))
       } catch (error) {
         if (error instanceof CodexRpcError) {
           const { reason, newSessionRecovery } = error.data ?? {}

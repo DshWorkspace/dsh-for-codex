@@ -77,7 +77,7 @@ export function validateModelDraft(thread, draft) {
   if (thread && thread.modelProvider !== draft.provider) throw unavailable('会话的模型提供商已变化。')
 }
 
-/** 保存网页新会话的默认设置。仅覆盖强度时以 Codex 当前模型核对可用档位。 */
+/** 保存 Profile 的默认设置。仅覆盖强度时以 Codex 当前模型核对可用档位。 */
 export function createModelDefaultRoute(socketPath, ownerSignal, preference) {
   function json(body, status = 200) {
     return Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } })
@@ -95,7 +95,7 @@ export function createModelDefaultRoute(socketPath, ownerSignal, preference) {
         if (selection === undefined) return json({ error: '缺少默认模型设置。' }, 400)
         if (selection === null) {
           signal.throwIfAborted()
-          await preference.set(null)
+          await preference.update(() => null)
           return json({ selection: null })
         }
         const effortOnly = selection.model === undefined && selection.provider === undefined && typeof selection.reasoningEffort === 'string'
@@ -123,18 +123,19 @@ export function createModelDefaultRoute(socketPath, ownerSignal, preference) {
 }
 
 /** 已加载会话直接应用设置。随消息提交时，等原生确认后再允许发送。 */
-export async function updateModelSelection(request, { threadId, provider, model, reasoningEffort }, signal) {
-  const { thread } = await request('thread/read', { threadId })
-  validateModelDraft(thread, { provider, model, reasoningEffort })
+export async function updateModelSelection(request, { threadId, provider, model, reasoningEffort }, signal, runtime) {
+  const thread = runtime ?? (await request('thread/read', { threadId })).thread
+  if (model) validateModelDraft(thread, { provider, model, reasoningEffort })
   if (thread.status?.type === 'notLoaded' || thread.canAcceptDirectInput === false || thread.archived) {
     throw unavailable('此会话当前无法保存模型设置。')
   }
-  const matches = selection => selection?.provider === provider && selection.model === model
+  const matches = selection => selection && (!model || (selection.provider === provider && selection.model === model))
     && (!reasoningEffort || selection.reasoningEffort === reasoningEffort)
   const previous = modelSelectionOf(thread)
   if (signal && matches(previous)) return { selection: previous }
 
-  await request('thread/settings/update', { threadId, model, ...(reasoningEffort && { effort: reasoningEffort }) })
+  // 仅覆盖思考强度时不把先前读到的模型写回，避免覆盖并发的原生模型变更。
+  await request('thread/settings/update', { threadId, ...(model && { model }), ...(reasoningEffort && { effort: reasoningEffort }) })
   // 某些版本先确认排队。等待草稿设置生效时，不能用旧设置开始下一轮。
   const deadline = performance.now() + 2_000
   do {
@@ -145,5 +146,5 @@ export async function updateModelSelection(request, { threadId, provider, model,
     if (!updated || updated.thread.status?.type === 'notLoaded') break
     await delay(50, undefined, { signal })
   } while (performance.now() < deadline)
-  throw unavailable('Codex 尚未确认草稿的模型设置，消息未提交。')
+  throw unavailable('Codex 尚未确认模型设置，消息未提交。')
 }

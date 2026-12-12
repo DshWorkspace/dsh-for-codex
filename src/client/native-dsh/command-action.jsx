@@ -56,8 +56,10 @@ export function useCommandAction(session, archived, threadId) {
     setError('')
     const before = session.getSnapshot()
     try {
+      const modelDraft = session.modelDraft?.getSnapshot()
       const result = await (session.runCommand?.(parameters)
-        ?? writeCommandAction({ threadId, ...parameters, ...(archived && { unarchive: true }) }))
+        ?? writeCommandAction({ threadId, ...parameters, modelDraft, ...(archived && { unarchive: true }) }))
+      if (modelDraft && !session.runCommand) session.modelDraft.clear(modelDraft)
       accept?.(result, before)
     } catch (failure) {
       if (mounted.current) setError(failure.message)

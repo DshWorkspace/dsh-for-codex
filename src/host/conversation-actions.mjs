@@ -7,6 +7,7 @@ import { fileAttachmentOf, splitFileAttachmentInput } from '../shared/file-attac
 import { createProjectOpener } from './project-actions.mjs'
 import { readLatestTurn, readThreadTurns } from './live-history.mjs'
 import { updateModelSelection, validateModelDraft } from './models.mjs'
+import { threadModelOptions } from './model-preferences.mjs'
 import { addressableThread, createThreadSubmissionQueue, findThreadSubmission, readConversationQueue, resumeThread,
   unarchiveForSubmission, waitForThreadActivity } from './thread-runtime.mjs'
 import { createThreadTitles } from './thread-titles.mjs'
@@ -133,11 +134,12 @@ async function submissionThread(request, threadId, fields, permissions) {
 }
 
 /** 原生可能在冷恢复时启动旧队列，因此草稿设置随恢复请求一起应用。 */
-export async function submissionRuntime(request, thread, { modelDraft, permissionDraft }, signal, permissions, taskConfig, creationPermission) {
-  const config = { ...taskConfig, ...(modelDraft?.reasoningEffort && { model_reasoning_effort: modelDraft.reasoningEffort }) }
+export async function submissionRuntime(request, thread, fields, signal, permissions, models, taskConfig, creationPermission) {
+  const { modelDraft, permissionDraft } = fields
+  // 首发已经用创建时的默认值选定目标，重试不能因 Profile 改动而换模型。
+  const selection = modelDraft ?? (fields.newSession || fields.worktree ? undefined : await models?.get(thread))
   const settings = {
-    ...(modelDraft && { model: modelDraft.model }),
-    ...(Object.keys(config).length && { config }),
+    ...threadModelOptions(selection, taskConfig, thread),
     ...(permissionDraft && { permissions: permissionDraft }),
   }
   let permission = creationPermission
@@ -149,11 +151,14 @@ export async function submissionRuntime(request, thread, { modelDraft, permissio
     ({ permission } = await permissions.switchPermission(thread.id, permissionDraft, signal))
     if (permission?.source !== 'runtime') throw conflict('permission-not-confirmed', 'Codex 尚未确认草稿权限。')
   }
-  if (modelDraft) await updateModelSelection(request, { ...modelDraft, threadId: thread.id }, signal)
+  if (selection) {
+    const result = await updateModelSelection(request, { ...selection, threadId: thread.id }, signal, runtime)
+    if (modelDraft) await models?.remember(thread.id, result.selection)
+  }
   return { runtime, ...(permission && { permission }) }
 }
 
-async function startQueued(request, threadId, fields, signal, permissions, scheduleTitle, steers, socketPath) {
+async function startQueued(request, threadId, fields, signal, permissions, scheduleTitle, steers, socketPath, models) {
   const { queuedSubmissionId } = fields
   if (queuedSubmissionId !== undefined) required(queuedSubmissionId, '缺少待发消息 ID。')
   const thread = await submissionThread(request, threadId, fields, permissions)
@@ -173,10 +178,10 @@ async function startQueued(request, threadId, fields, signal, permissions, sched
   }
   if (steers.find(threadId, target.id)) throw uncertainQueueSteer()
   const references = hasThreadReferences(target.input, threadId)
-  const taskConfig = references && thread.status?.type === 'notLoaded' ? await threadTaskToolsConfig(socketPath, signal) : undefined
+  const taskConfig = references && thread.status?.type === 'notLoaded' ? await threadTaskToolsConfig(socketPath, signal, models?.directory) : undefined
   if (references && !taskConfig) await requireThreadReadTool(request, threadId)
+  const ready = await submissionRuntime(request, thread, fields, signal, permissions, models, taskConfig)
   if (!preparesRuntime) return started(await request('thread/queue/start', { threadId, queuedSubmissionId: target.id }))
-  const ready = await submissionRuntime(request, thread, fields, signal, permissions, taskConfig)
   permission = ready.permission
   async function claimedTurn() {
     const turn = await readLatestTurn(request, threadId, 'full')
@@ -308,7 +313,7 @@ async function queueAction(request, threadId, { operation, queuedSubmissionId, e
 export function createConversationActionRoute(socketPath, ownerSignal, submit = createThreadSubmissionQueue(), permissions,
   openProject = createProjectOpener(), enablePlan, steers = createQueuedSteers(), resolveFile,
   submitFirst = createFirstSubmission(socketPath, submit, permissions, openProject),
-  scheduleTitle = createThreadTitles(socketPath, ownerSignal, submit).schedule) {
+  scheduleTitle = createThreadTitles(socketPath, ownerSignal, submit).schedule, models) {
   async function recoverPrompt(rpc, thread, clientUserMessageId, reportQueuedForLater) {
     const result = await findThreadSubmission(rpc, thread.id, clientUserMessageId)
     const { queuedSubmission, turn } = result ?? {}
@@ -329,8 +334,10 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
       return await withCodexReader(socketPath, signal, async rpc => {
         const thread = await submissionThread(rpc, threadId, fields, permissions)
         const references = hasThreadReferences(parts, threadId)
-        const taskConfig = references && thread.status?.type === 'notLoaded' ? await threadTaskToolsConfig(socketPath, signal) : undefined
-        const { runtime, permission } = await submissionRuntime(rpc, thread, fields, signal, permissions, taskConfig, creationPermission)
+        const taskConfig = references && thread.status?.type === 'notLoaded' ? await threadTaskToolsConfig(socketPath, signal, models?.directory) : undefined
+        const steering = thread.status?.type === 'active' && mode === 'steer' && expectedTurnId && !fields.modelDraft
+        const { runtime, permission } = await submissionRuntime(rpc, thread, fields, signal, permissions,
+          steering ? undefined : models, taskConfig, creationPermission)
         if (references) await requireThreadReadTool(rpc, threadId)
         if (planMode && !(await enablePlan(threadId, signal)).confirmed) {
           throw conflict('plan-mode-unconfirmed', 'Codex 尚未确认计划模式，请重试。')
@@ -344,6 +351,8 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
             return permission ? { ...result, permission } : result
           } catch (error) {
             if (error.data?.reason !== 'steer-unavailable') throw error
+            // 插话退回普通待发时，才需要为下一轮应用默认值。
+            if (steering) await submissionRuntime(rpc, await addressableThread(rpc, threadId), {}, signal, permissions, models)
           }
         }
         const result = await (write ? write(rpc, 'thread/queue/add', params) : rpc('thread/queue/add', params)).catch(error => {
@@ -408,7 +417,7 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
           signal.throwIfAborted()
           // 原生取走消息之后由 Host 跟到回执，切换视图或取消网页请求不提前关闭连接。
           return withCodexReader(socketPath, keepsRunning ? ownerSignal : signal, rpc => operation === 'start'
-            ? startQueued(rpc, threadId, fields, signal, permissions, scheduleTitle, steers, socketPath)
+            ? startQueued(rpc, threadId, fields, signal, permissions, scheduleTitle, steers, socketPath, models)
             : queueAction(rpc, threadId, fields, steers, scheduleTitle))
         }
         return json(await (operation !== 'list' ? submit(threadId, run) : run()))

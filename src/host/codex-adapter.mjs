@@ -4,6 +4,7 @@ import { readCodex } from './app-server.mjs'
 import { createDshTitleProvider } from './dsh-thread-title-provider.mjs'
 import { resolveWorktreeCwd } from './git-worktrees.mjs'
 import { createThreadSubmissionQueue } from './thread-runtime.mjs'
+import { createModelPreferences } from './model-preferences.mjs'
 import { createSidebarTerminalOwners, installCodexSidebarTerminals } from './sidebar-terminals.mjs'
 import { createVisualizeRoute, visualizeMaxBytes } from './visualize-preview.mjs'
 import { createFileReferenceRoute } from './file-references.mjs'
@@ -42,7 +43,8 @@ export async function installCodexHost(ctx, signal, profile, standalone, registe
     ctx.provide('sandboxPolicy', { workspaceRoot: process.cwd() })
   }
   const submit = createThreadSubmissionQueue()
-  installCodexSchedule(ctx, register, submit, signal, getAcpRuntime, acp => acp ? acpAvailable() : codexAvailable())
+  const models = createModelPreferences(cacheDirectory)
+  installCodexSchedule(ctx, register, submit, signal, getAcpRuntime, acp => acp ? acpAvailable() : codexAvailable(), models)
   const terminalOwners = createSidebarTerminalOwners()
   ctx.inject(['typert', 'subprocess', 'sandboxPolicy'], scope => installCodexSidebarTerminals(scope, {
     owners: terminalOwners,
@@ -52,7 +54,7 @@ export async function installCodexHost(ctx, signal, profile, standalone, registe
     resolveDraftWorktree: (draftId, cwd, selection, signal) => submit(draftId, () => resolveWorktreeCwd(cwd, selection, signal)),
   }))
   for (const route of createHistoryRoutes(undefined, signal, cacheDirectory, ctx.attachments, submit,
-    (draftId, threadId) => terminalOwners.associate(draftId, threadId), createDshTitleProvider(ctx))) {
+    (draftId, threadId) => terminalOwners.associate(draftId, threadId), createDshTitleProvider(ctx), models)) {
     register(route)
   }
   const [{ formatCodexMarkdown }, { formatSessionMarkdown }, sessionMedia] = await Promise.all([

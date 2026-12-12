@@ -2,6 +2,7 @@ import { codexSqliteHome, iterateCodexPages, openCodexReader, withCodexReader } 
 import { readHistoryItemPage, readLegacyTurnDetails, readOlderHistoryTurn, readOpeningHistory } from './history-window.mjs'
 import { defaultHistoryPreferences } from '../shared/history-preferences.js'
 import { readHistoryItemsById } from './live-history.mjs'
+import { readThreadModels } from './model-preferences.mjs'
 
 async function readScope(request, initialize, threadId) {
   const [{ thread }, config] = await Promise.all([
@@ -10,14 +11,15 @@ async function readScope(request, initialize, threadId) {
   return { thread, sqliteHome: codexSqliteHome(config, initialize.codexHome) }
 }
 
-export async function readOpeningFallback(socketPath, signal, threadId, readPreferences) {
+export async function readOpeningFallback(socketPath, signal, threadId, readPreferences, models) {
   const lifetime = AbortSignal.any([signal, AbortSignal.timeout(15_000)])
   const connection = await openCodexReader(socketPath, lifetime)
   try {
     const [{ thread, sqliteHome }, preferences] = await Promise.all([
       readScope(connection.request, connection.initialize, threadId), readPreferences().catch(() => defaultHistoryPreferences),
     ])
-    return { ...await readOpeningHistory(connection.request, thread, sqliteHome, preferences), preferences, historyMode: thread.historyMode }
+    const page = await readOpeningHistory(connection.request, thread, sqliteHome, preferences)
+    return { ...page, ...await readThreadModels(thread, models), preferences, historyMode: thread.historyMode }
   } finally { connection.close() }
 }
 

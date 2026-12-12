@@ -104,7 +104,7 @@ export function createCodexScheduleRoute(schedule, changes, ownerSignal, availab
 }
 
 /** 共存页面切换不卸载 Host 插件，计划只随 DSH Profile 的生命周期运行。 */
-export function installCodexSchedule(ctx, register, submit, ownerSignal, getAcpRuntime, available) {
+export function installCodexSchedule(ctx, register, submit, ownerSignal, getAcpRuntime, available, models) {
   ctx.plugin({
     name: 'dsh-schedule-for-codex',
     inject: ['storageDomain'],
@@ -117,7 +117,7 @@ export function installCodexSchedule(ctx, register, submit, ownerSignal, getAcpR
       // DSH 的存储根是 Home 级别。不同 Profile 各自持有任务域，避免两个 Host 投递同一个计划。
       const profile = scope.get('profileContext')?.name ?? 'default'
       const key = createHash('sha256').update(profile).digest('hex').slice(0, 16)
-      const schedule = createScheduleForCodex(storage, scope, createScheduleDelivery(submit, ownerSignal, undefined, getAcpRuntime),
+      const schedule = createScheduleForCodex(storage, scope, createScheduleDelivery(submit, ownerSignal, undefined, getAcpRuntime, models),
         () => changes.dispatchEvent(new Event('changed')), `codex_schedule_${key}`)
       register(createCodexScheduleRoute(schedule, changes, ownerSignal, available), scope)
     },

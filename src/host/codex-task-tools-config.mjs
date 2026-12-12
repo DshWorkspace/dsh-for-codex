@@ -6,11 +6,11 @@ const toolProgram = fileURLToPath(new URL('./codex-task-tools.mjs', import.meta.
 const taskServers = [codexTaskToolsServerName, 'codex_tui', 'codex_app']
 
 /** Codex 按线程启动 stdio 进程。三项委派操作沿用原版 TUI 的审批配置。 */
-export function codexTaskToolsConfig(socketPath) {
+export function codexTaskToolsConfig(socketPath, profileDirectory) {
   return {
     ['mcp_servers.' + codexTaskToolsServerName]: {
       command: process.execPath,
-      args: [toolProgram, socketPath],
+      args: [toolProgram, socketPath, ...(profileDirectory ? [profileDirectory] : [])],
       default_tools_approval_mode: 'approve',
       tools: {
         create_thread: { approval_mode: 'prompt' },
@@ -23,8 +23,8 @@ export function codexTaskToolsConfig(socketPath) {
   }
 }
 
-export async function threadTaskToolsConfig(socketPath, signal) {
-  return codexTaskToolsConfig(socketPath ?? await findCodexSocket(signal))
+export async function threadTaskToolsConfig(socketPath, signal, profileDirectory) {
+  return codexTaskToolsConfig(socketPath ?? await findCodexSocket(signal), profileDirectory)
 }
 
 export async function hasThreadReadTool(request, threadId) {

@@ -9,6 +9,8 @@ import { addressableThread, readConversationQueue } from './thread-runtime.mjs'
 import { readLatestTurn } from './live-history.mjs'
 import { isLocalSessionId } from '../shared/local-session.js'
 import { validateModelDraft } from './models.mjs'
+import { threadModelOptions } from './model-preferences.mjs'
+import { modelSelectionOf } from '../shared/model-selection.js'
 import { resolveWorkspacePaths } from './workspace-paths.mjs'
 
 function invalid(message) {
@@ -69,12 +71,15 @@ async function readNativeDraft(request, threadId) {
 }
 
 /** 网页占位和原生空草稿共用目标创建、首发去重与恢复。只有明确拒绝的写入可以再次出站。 */
-export function createFirstSubmission(socketPath, submit, permissions, openProject, readDefaultModel, onDraftAccepted) {
+export function createFirstSubmission(socketPath, submit, permissions, openProject, models, onDraftAccepted) {
   const attempts = new Map()
 
-  async function createThread(attempt, cwd, projectId, worktree, modelDraft, permissionDraft, signal) {
+  async function createThread(attempt, source, worktree, modelDraft, permissionDraft, signal) {
+    const { cwd, projectId } = source
     if (!(await stat(cwd).catch(() => null))?.isDirectory()) throw invalid('工作目录不可用，请重新选择。')
-    const selectedModel = modelDraft ?? (attempt.nativeDraft ? undefined : await readDefaultModel?.())
+    // 从原生空草稿切换到工作树时，手选随草稿迁移。普通分叉不经过这个入口。
+    const inherited = !modelDraft && attempt.nativeDraft && await models?.isManual(source.id)
+    const selectedModel = modelDraft ?? (inherited ? modelSelectionOf(source) : await models?.get())
     const destination = worktree ? await resolveWorktreeCwd(cwd, worktree, signal) : cwd
     const create = async (rpc, retain) => {
       const project = projectId ?? (worktree && (await openProject(rpc, cwd)).project.id)
@@ -84,18 +89,18 @@ export function createFirstSubmission(socketPath, submit, permissions, openProje
       }
       const options = permissionDraft === undefined
         ? await permissions?.startOptions(rpc, destination) : { permissions: permissionDraft }
-      const config = await threadTaskToolsConfig(socketPath, signal)
-      if (selectedModel?.reasoningEffort) config.model_reasoning_effort = selectedModel.reasoningEffort
+      const config = await threadTaskToolsConfig(socketPath, signal, models?.directory)
       signal.throwIfAborted()
       attempt.state = 'opening'
       const started = await rpc('thread/start', {
-        cwd: destination, historyMode: 'paginated', ...(project && { projectId: project }), ...options, config,
-        ...(selectedModel?.model && { modelProvider: selectedModel.provider, model: selectedModel.model }),
+        cwd: destination, historyMode: 'paginated', ...(project && { projectId: project }), ...options,
+        ...threadModelOptions(selectedModel, config),
       }).catch(error => {
         if (explicitlyRejected(error)) attempt.state = 'ready'
         throw error
       })
       attempt.thread = started.thread
+      attempt.inheritedModel = inherited
       attempt.permission = retain?.(started)
       attempt.state = 'ready'
     }
@@ -163,8 +168,9 @@ export function createFirstSubmission(socketPath, submit, permissions, openProje
         if (!attempt.thread) {
           const source = nativeDraft ? await withCodexReader(socketPath, signal, rpc => readNativeDraft(rpc, threadId))
             : fields.newSession
-          await createThread(attempt, source.cwd, source.projectId, worktree, modelDraft, permissionDraft, signal)
+          await createThread(attempt, source, worktree, modelDraft, permissionDraft, signal)
         }
+        if (attempt.inheritedModel) await models.remember(attempt.thread.id)
         end = permissions?.holdCreation(attempt.thread.id)
         const write = async (rpc, method, params) => {
           attempt.permission = permissions?.readDraftPermission(attempt.thread.id) ?? attempt.permission

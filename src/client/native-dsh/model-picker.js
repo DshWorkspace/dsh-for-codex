@@ -90,7 +90,7 @@ export function installModelPicker(ctx, signal, aggregate = false) {
       const { selection } = await writeThreadAction({ action: 'model', threadId: threadIdOf(sessionId), provider, model, reasoningEffort }, signal)
       session.modelDraft.clear(draft)
       if (selection && sessions.binding(sessionId)?.session === session && projection.getSnapshot() === before) {
-        session.publishModel(selection)
+        session.publishModel(selection, null)
       }
       return { ok: true, value: { selected: selection } }
     } catch (error) {

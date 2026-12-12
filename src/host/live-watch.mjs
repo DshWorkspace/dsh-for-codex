@@ -7,7 +7,7 @@ import { createHistoryTail, readItemTail, readThreadTurns } from './live-history
 import { createRolloutFacts } from './rollout-facts.mjs'
 import { createNativeUnreadMonitor } from './unread-watch.mjs'
 import { watchConversationQueue } from './queue-watch.mjs'
-import { modelSelectionOf } from '../shared/model-selection.js'
+import { readThreadModels } from './model-preferences.mjs'
 import { readOpeningHistory } from './history-window.mjs'
 import { defaultHistoryPreferences } from '../shared/history-preferences.js'
 import { observeAccountRateLimits } from './account-rate-limits.mjs'
@@ -74,7 +74,7 @@ function* historyChangeFrames({ turn, items, onlyIfLoaded }, lastPage, watchingS
 
 /** 只消费 daemon 广播和原生历史读取增量，生产生命周期归当前订阅。 */
 export function createWatchRoute(socketPath, ownerSignal, questions, backgroundTerminals, readDraftPlanMode, steers, readPreferences,
-  watchTitleHistory) {
+  watchTitleHistory, models) {
   const watchNativeUnread = createNativeUnreadMonitor()
   const watchCatalogActivity = createCatalogActivityMonitor()
   return {
@@ -221,7 +221,7 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
               connection.close(error)
             })
             if (result && settingsStamp === stamp) {
-              send({ type: 'model-selection', selection: modelSelectionOf(result.thread) })
+              send({ type: 'model-selection', ...await readThreadModels(result.thread, models) })
               if (result.thread.cwd !== confirmedCwd) {
                 confirmedCwd = result.thread.cwd
                 send({ type: 'thread-summary', thread: result.thread })
@@ -417,11 +417,13 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
               }
             }
             const anchor = !replaying && itemHead ? { turnId: itemHead.turnId, itemId: itemHead.itemId } : undefined
+            const selections = await readThreadModels(thread, models)
+            if (!replace) models?.watch(thread, send, signal)
             tail = createHistoryTail(connection.request, thread, page, fromCursor, anchor)
             awaitingPreview = !thread.name && !thread.preview
             const writing = writeHistory(encodeFrame({ type: 'snapshot', page, status: thread.status, readState, historyMode: thread.historyMode,
               planMode: readDraftPlanMode?.(threadId), goal,
-              selection: modelSelectionOf(thread), canAcceptDirectInput: thread.canAcceptDirectInput, archived: thread.archived,
+              ...selections, canAcceptDirectInput: thread.canAcceptDirectInput, archived: thread.archived,
               mode, preferences, ...(replaying && { replaying }), ...(!awaitingPreview && { threadSummary: thread }), ...(replace && { replace: true }) }))
             if (replaying) wake()
             else checkpoint(itemCursor)
