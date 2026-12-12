@@ -2,6 +2,7 @@ import { AcpHostError } from './transport.mjs'
 import { catalogInfo, listHistory, searchHistory } from './history-catalog.mjs'
 import { readGrokHistory, readTranscript, readHistoryOptions } from './history-read.mjs'
 import { mutateHistory } from './history-actions.mjs'
+import { waitForRead } from '../../shared/acp-history.js'
 
 const actions = new Set(['search', 'rename', 'archive', 'unarchive', 'delete', 'fork', 'rewind'])
 
@@ -148,19 +149,19 @@ export function createAcpHistory({ records, discovered, session, connect, write,
   /** 引用和导出只能读取已有记录，不能因此启动写会话。 */
   async function read(record, signal = ownerSignal, readOnly = false) {
     const transport = connect()
-    const capabilities = await transport.ready
-    if (closing.has(record)) await closing.get(record)
+    const capabilities = await waitForRead(transport.ready, signal)
+    if (closing.has(record)) await waitForRead(closing.get(record), signal)
     signal.throwIfAborted()
     transport.signal.throwIfAborted()
     record.capabilities = capabilities
     if (record.running || writing.has(record) || users.has(record)) return
     if (record.transport === transport || (!capabilities.sessionRead && !capabilities.grok)) {
-      if (!readOnly) return record.open(transport)
+      if (!readOnly) return waitForRead(record.open(transport), signal)
       return
     }
     const { sessionId } = record.info
     const inProgress = pending.get(sessionId)
-    if (inProgress?.transport === transport) return inProgress.promise
+    if (inProgress?.transport === transport) return waitForRead(inProgress.promise, signal)
     const work = { transport, stage: capabilities.sessionRead ? [] : undefined }
     const previous = snapshots.get(record)
     const combined = AbortSignal.any([signal, transport.signal])
@@ -182,7 +183,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         if ((capabilities.grok && error.code === -32601 && !previous)
           || (error.code === -32600 && error.data?.reason === 'session_already_open')) {
           pending.delete(sessionId)
-          return record.open(transport)
+          return waitForRead(record.open(transport), signal)
         }
         if (!previous) record.disconnect(error)
         throw error
@@ -200,12 +201,14 @@ export function createAcpHistory({ records, discovered, session, connect, write,
       releases.get(record)?.()
       users.set(record, (users.get(record) ?? 0) + 1)
       try {
-        if (closing.has(record)) await closing.get(record)
-        await pending.get(record.info.sessionId)?.promise
+        if (closing.has(record)) await waitForRead(closing.get(record), signal)
+        const read = pending.get(record.info.sessionId)
+        if (read) await waitForRead(read.promise, signal)
         signal.throwIfAborted()
         transport.signal.throwIfAborted()
         snapshots.delete(record)
-        await record.open(transport)
+        // 加载由同一会话的多个观察者共享。单次投递超时只能终止它自己的等待。
+        await waitForRead(record.open(transport), signal)
         signal.throwIfAborted()
         return await operation(transport)
       } finally {

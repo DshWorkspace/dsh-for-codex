@@ -118,28 +118,27 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
             const hasQueued = async () => (await request('thread/queue/list', { threadId, limit: 1 })).data.length > 0
             const queued = () => json({ error: '请先处理待发消息，再修改对话记录。' }, 409)
             // 冷恢复可能自行领取待发项。已取消归档的线程也可能被别的客户端先恢复。
-            if ((cold || unarchive) && await hasQueued()) return queued()
+            if ((cold || unarchive || modelDraft || permissionDraft) && await hasQueued()) return queued()
             let runtime = thread
             let permission
             const references = replacement && hasThreadReferences(replacement, threadId)
             const taskConfig = references && cold ? await threadTaskToolsConfig(socketPath, signal) : undefined
             if (replacement) ({ runtime, permission } = await submissionRuntime(request, thread, draft, signal, permissions, taskConfig))
-            else if (cold) await resumeThread(request, thread)
-            if (cold || unarchive || (replacement && (modelDraft || permissionDraft))) {
-              const { thread: current } = await request('thread/read', { threadId })
-              if (current.status?.type !== 'idle' || historyUnavailable(current)) {
-                return json({ error: historyUnavailable(current) ?? '会话状态已变化，请重试。' }, 409)
-              }
-              if (unarchive && await hasQueued()) return queued()
-              if (await stale()) return historyChanged()
-              runtime = current
-            }
-            if (!replacement) return json(await request(method, params))
+            else if (cold) runtime = await resumeThread(request, thread)
             if (references) await requireThreadReadTool(request, threadId)
             // 恢复可能改变工作目录。在实际目录解析技能，成功后再回退历史。
-            const revised = prepareThreadReferences(
+            const revised = replacement && prepareThreadReferences(
               await resolveInputSkills(request, replacement, () => runtime.cwd ?? thread.cwd, userInputText(original)), threadId)
-            if (!revised.length) return json({ error: '请输入消息内容。' }, 400)
+            if (revised && !revised.length) return json({ error: '请输入消息内容。' }, 400)
+            // 线程队列只能串行化本 Host 的操作。等所有准备完成，紧邻回退核对其他客户端的写入。
+            if (await hasQueued()) return queued()
+            const { thread: current } = await request('thread/read', { threadId })
+            const blocked = historyUnavailable(current)
+            if (blocked || current.status?.type !== 'idle' || current.cwd !== runtime.cwd) {
+              return json({ error: blocked ?? '会话状态已变化，请重试。' }, 409)
+            }
+            if (await stale()) return historyChanged()
+            if (!revised) return json(await request(method, params))
             try {
               await request(method, params)
             } catch (error) {

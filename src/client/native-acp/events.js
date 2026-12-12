@@ -1,5 +1,6 @@
 import { acpChanges, contentBlocks, observeTerminal } from './content.js'
 import { projectFileLinks } from '../native-chat/file-links.js'
+import { acpHistoryTurns, acpTurnEnded } from '../../shared/acp-history.js'
 
 function appendChunk(blocks, type, text) {
   const last = blocks.at(-1)
@@ -26,7 +27,8 @@ function toolOutput(call, terminals) {
 }
 
 /** 把 Agent 重放及在线更新交给同一原生 DSH 对话投影，按请求 ID 合并网页输入与 Agent 回显。 */
-export function projectAcpEvents(log, status, provider, attachments = new Map(), cwd) {
+export function projectAcpEvents(log, status, provider, attachments = new Map(), cwd, history = acpHistoryTurns(log)) {
+  const starts = new Set(history.map(turn => turn.start))
   const terminals = new Map()
   const messages = new Map()
   const sent = new Set(log.filter(entry => entry.kind === 'steer').map(entry => entry.requestId))
@@ -51,12 +53,12 @@ export function projectAcpEvents(log, status, provider, attachments = new Map(),
   for (const [position, entry] of log.entries()) {
     const { time, update } = entry
     const blocks = () => contentBlocks(entry, 'acp:' + position, attachments)
+    if (starts.has(position)) {
+      finish(time, { kind: 'completed' })
+      messages.clear()
+    }
     if (entry.kind === 'prompt' || entry.kind === 'steer') {
-      if (entry.kind === 'prompt') {
-        finish(time, { kind: 'completed' })
-        open(time, entry.requestId)
-      }
-      const current = turn ?? open(time)
+      const current = turn ?? open(time, entry.kind === 'prompt' ? entry.requestId : undefined)
       current.items.push({ kind: 'user', time, position, blocks: blocks(), rpcId: entry.requestId, steer: entry.kind === 'steer' })
       continue
     }
@@ -95,10 +97,8 @@ export function projectAcpEvents(log, status, provider, attachments = new Map(),
         break
       }
       case 'turn_completed':
-        if (entry.replay) finish(time, reasonOf({ stopReason: update.stop_reason }))
-        break
       case 'state_update':
-        if (entry.replay && update.state === 'idle') finish(time, reasonOf(update))
+        if (entry.replay && acpTurnEnded(entry)) finish(time, reasonOf({ stopReason: update.stopReason ?? update.stop_reason }))
         break
       case 'terminal_update':
       case 'terminal_output_chunk':
@@ -152,7 +152,6 @@ export function projectAcpEvents(log, status, provider, attachments = new Map(),
         const role = user ? 'user' : 'assistant'
         const key = update.messageId && kind.replace(/_chunk$/, '') + ':' + update.messageId
         let item = key && messages.get(key)
-        if (user && !item && turn?.items.some(item => item.kind !== 'user')) finish(time, { kind: 'completed' })
         const current = turn ?? open(time)
         if (!item) {
           const previous = current.items.at(-1)

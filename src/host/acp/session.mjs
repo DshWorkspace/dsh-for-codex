@@ -379,6 +379,13 @@ export class AcpSession {
     this.#publish()
   }
 
+  /** 来源退出时保留当前轮次的审批，禁止旧进程自动领取下一条输入。 */
+  pauseQueue() {
+    if (this.#queue.paused || (!this.running && !this.#queue.waiting.length)) return
+    this.#queue.paused = true
+    this.#publish()
+  }
+
   async changeQueue(id, action, prepare) {
     if (action?.kind === 'resume') this.#queue.paused = false
     else await this.#queue.change(this, id, action, prepare)

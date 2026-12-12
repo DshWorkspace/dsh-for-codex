@@ -145,6 +145,24 @@ test('Grok 运行中依据原生变更刷新模式和模型，文件插话被拒
   assert.deepEqual(calls.map(([method]) => method), ['session/prompt'])
 })
 
+test('Grok 旧版本的待发项不能覆盖另一端的更新，最新版本仍使用原生 ID', async () => {
+  const calls = []
+  const record = openSession({ grok: true }, () => assert.fail('队列通过通知提交'))
+  record.transport.agent.notify = (method, params) => calls.push([method, params])
+  function show(version, text) {
+    record.update({ sessionUpdate: 'queue_changed', entries: [{ id: 'item:1', version, text }] })
+    return acpProjections(record.snapshot).inbox['next-turn'][0].id
+  }
+  const old = show(0, 'first')
+  const latest = show(1, 'updated')
+  const edit = { kind: 'edit', content: message('draft') }
+  for (const change of [edit, { kind: 'remove' }, { kind: 'steer' }]) {
+    await assert.rejects(record.changeQueue(old, change), { status: 409 })
+  }
+  await record.changeQueue(latest, edit)
+  assert.deepEqual(calls, [['_x.ai/queue/edit', { sessionId: 's', id: 'item:1', expectedVersion: 1, newText: 'draft' }]])
+})
+
 test('v2 默认模型变动后按新的档位菜单选择强度，并保留 Agent 的布尔类型', async () => {
   const calls = []
   const options = value => [

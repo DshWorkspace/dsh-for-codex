@@ -190,6 +190,26 @@ test('Claude 精确分支和回退跟随消息锚点，v2 和无锚点首轮不�
   assert.equal(acpHistoryTurns(f.record.snapshot.log, claude).length, 1)
 })
 
+test('连续输入按原生身份分轮，回复、分支、编辑和回退都指向实际输入', async () => {
+  const caps = { grok: true }
+  const log = [chunk('user', 'first', undefined, { promptIndex: 0 }),
+    chunk('user', 'sec', undefined, { promptIndex: 1 }), chunk('user', 'ond', undefined, { promptIndex: 1 }),
+    chunk('agent', 'reply')].map((update, time) => ({ kind: 'update', update, replay: true, time }))
+  const entries = projectAcpEvents(log, 'idle', 'fixture')
+  const binding = { eventSource: { getSnapshot: () => ({ entries }) }, session: {} }
+  const calls = []
+  attachAcpHistory(binding, { getSnapshot: () => caps }, (...args) => calls.push(args))(log)
+  const users = entries.filter(row => row.event.type === 'user/message')
+  assert.deepEqual(users.map(row => row.event.data.content[0].text), ['first', 'second'])
+  const { session } = binding
+  const target = { turn: 1, turnCount: 2, anchor: { targetPromptIndex: 1 } }
+  assert.deepEqual(session.editableInput(2, users[1].event.seq).beforeTurnId, target)
+  assert.deepEqual(session.turnAtEnd(entries.at(-1).event.seq), target)
+  const reply = entries.find(row => row.event.type === 'assistant/message')
+  await session.rewindHistory(session.finishedTurnOfReply(reply.event.data.message.id))
+  assert.deepEqual(calls, [['rewind', target]])
+})
+
 test('消息分页按正文命中并保留 DSH 用户与助手定位身份', () => {
   const log = [chunk('user', 'x?'.repeat(20)), chunk('agent', 'x?')].map(update => ({ kind: 'update', replay: true, update }))
   const entries = projectAcpEvents(log, 'idle', 'fixture')
@@ -398,6 +418,26 @@ test('写入取消尚未确认的释放，已经发出的关闭结束前不启�
   close.resolve({})
   await next
   assert.deepEqual(f.calls.slice(-2).map(([method]) => method), ['session/load', 'session/prompt'])
+})
+
+test('投递取消后立即释放等待，另一位观察者仍能完成同一次加载', async t => {
+  const ready = Promise.withResolvers()
+  const loading = Promise.withResolvers()
+  const f = fixture({ loadSession: true }, () => { loading.resolve(); return ready.promise })
+  const stop = new AbortController()
+  let sent = false
+  const use = f.history.use(f.record, stop.signal, () => { sent = true })
+  await loading.promise
+  const watching = f.history.watch(f.record, t.signal)
+  stop.abort()
+  const outcome = await Promise.race([use.catch(error => error.name), new Promise(resolve => setImmediate(resolve))])
+  ready.resolve({})
+  await watching
+  await use.catch(() => {})
+  assert.equal(outcome, 'AbortError')
+  assert.equal(sent, false)
+  assert.equal(f.record.snapshot.status, 'idle')
+  assert.deepEqual(f.calls.map(([method]) => method), ['session/load'])
 })
 
 test('只读引用不为普通来源启动写进程，也不把只读错误降级成 load', async t => {

@@ -8,6 +8,7 @@ import { AcpSession } from './session.mjs'
 import { AcpHostError, openAcpTransport, publicAcpError } from './transport.mjs'
 
 import { isAcpSessionContext } from '../../shared/acp-files.js'
+import { waitForRead } from '../../shared/acp-history.js'
 import { createAcpSchedule } from './schedule.mjs'
 import { createAcpHistory } from './history.mjs'
 import { createAcpFiles } from './files.mjs'
@@ -142,6 +143,7 @@ function createAgent(ownerSignal, subprocess, remove) {
       startup = { command, args, env, ...(mcpServers && { mcpServers }) }
     }
     quota.configure(startup)
+    if (outdated()) for (const record of records.values()) record.pauseQueue()
     reconcileTransport()
   }
 
@@ -219,7 +221,7 @@ function createAgent(ownerSignal, subprocess, remove) {
   async function list(cwd, signal) {
     if (!startup) return listDraining(cwd)
     const transport = connect()
-    const capabilities = await transport.ready
+    const capabilities = await waitForRead(transport.ready, signal)
     if (!startup) return listDraining(cwd)
     const sessions = new Map()
     const rows = await history.list(transport, cwd, signal)

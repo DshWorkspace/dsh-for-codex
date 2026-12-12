@@ -378,6 +378,29 @@ for (const remove of [false, true]) {
   })
 }
 
+test('停用来源允许审批收尾，已排队的输入重新启用后仍需手动继续', { timeout: 7000 }, async t => {
+  const { action, configuration, watch, update, messages } = await host(t, 'full', true)
+  const sessionId = 'existing'
+  const view = await watch(sessionId)
+  await view(state => state.status === 'idle')
+  await action(prompt(sessionId, 'first', 'approval'))
+  const { permissions: [{ requestId }] } = await view(state => state.permissions.length === 1)
+  await action(prompt(sessionId, 'next', 'waiting'))
+  update([{ ...configuration, enabled: false }])
+  await action({ action: 'permission', sessionId, requestId, optionId: 'allow-native' })
+  const ended = await view(finished(1))
+  assert.equal(ended.status, 'idle')
+  assert.equal(ended.queuePaused, true)
+  update([configuration])
+  const reopened = await watch(sessionId)
+  const paused = await reopened(state => state.status === 'idle')
+  assert.deepEqual(paused.queue.map(row => row.requestId), ['next'])
+  assert.equal((await messages()).filter(row => row.method === 'prompt').length, 1)
+  await action({ action: 'queue', sessionId, change: { kind: 'resume' } })
+  await reopened(finished(1))
+  assert.deepEqual((await messages()).filter(row => row.method === 'prompt').map(row => row.text), ['approval', 'waiting'])
+})
+
 test('无可选能力时保持已建会话可用，配置仅在 Host 持有', { timeout: 7_000 }, async t => {
   const { action, json, watch, messages, secret } = await host(t, 'partial')
   assert.deepEqual(await json('agents'), { agents: [{ id: 'fixture', name: 'Fixture Agent' }] })

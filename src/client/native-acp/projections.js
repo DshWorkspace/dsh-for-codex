@@ -50,7 +50,7 @@ export function acpProjections(snapshot, attachments) {
     }
   }
   const inbox = { 'next-step': [], 'next-turn': queue.map(entry => ({
-    id: entry.requestId, role: 'user', content: contentBlocks(entry, 'queue:' + entry.requestId, attachments),
+    id: entry.itemId ?? entry.requestId, role: 'user', content: contentBlocks(entry, 'queue:' + entry.requestId, attachments),
     source: { kind: 'user', rpcId: entry.requestId },
   })) }
   const todos = [...plans.values()].flat().filter(item => item?.content).map(({ content, status }) => ({ content, status }))

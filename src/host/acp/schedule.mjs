@@ -1,24 +1,17 @@
 import { acpScopeIdentity } from '../../shared/acp-files.js'
+import { acpHistoryTurns } from '../../shared/acp-history.js'
 import { promptBlocks } from './turns.mjs'
 import { AcpHostError } from './transport.mjs'
 
 // 排队成功只代表暂存在 Host。等到对应轮次收到 Agent 回应后才能写入计划的投递历史。
 function deliveryState({ log, queue, status }, messageId) {
   if (queue?.some(entry => entry.requestId === messageId)) return 'pending'
-  const index = log.findIndex(entry => entry.kind === 'prompt' && entry.requestId === messageId
-    || ['user_message_chunk', 'user_message'].includes(entry.update?.sessionUpdate) && entry.update._meta?.promptId === messageId)
-  if (index === -1) return 'unknown'
-  let accepted = false
-  for (const entry of log.slice(index + 1)) {
-    if (entry.kind === 'done') {
-      if (entry.rejected && !accepted) return 'rejected'
-      return accepted || !entry.error ? 'done' : 'unknown'
-    }
-    if (entry.kind === 'prompt') break
-    if (['agent_message', 'agent_message_chunk', 'agent_thought', 'agent_thought_chunk', 'tool_call'].includes(entry.update?.sessionUpdate)) accepted = true
-  }
-  if (accepted) return status === 'running' ? 'running' : 'done'
-  return status === 'running' ? 'pending' : 'unknown'
+  const turn = acpHistoryTurns(log).findLast(turn => turn.requestId === messageId)
+  if (!turn) return 'unknown'
+  const running = status === 'running' && !turn.ended
+  if (turn.answered) return running ? 'running' : 'done'
+  if (turn.rejected) return 'rejected'
+  return running ? 'pending' : 'unknown'
 }
 
 /** 共用现有写入队列、重放和去重规则。断线后只查相同标识的回执，绝不重新投递。 */

@@ -74,7 +74,8 @@ export class AcpQueue {
 
   observe(entries) {
     this.native = entries.map(({ id, version, text }) => ({
-      requestId: id, version, content: [{ type: 'text', text: text ?? '' }],
+      // DSH 编辑器保存的是开始编辑时的行 ID。把版本放进该身份，使较旧的操作自然过期。
+      itemId: JSON.stringify([id, version]), requestId: id, version, content: [{ type: 'text', text: text ?? '' }],
     }))
   }
 
@@ -83,10 +84,10 @@ export class AcpQueue {
     if (typeof method !== 'string') throw new AcpHostError('无效的队列操作。', 400)
     const replacement = action.kind === 'edit' && action.content?.map(part => part.text).join('')
     if (method === 'edit' && !replacement?.trim()) throw new AcpHostError('请输入新的消息正文。', 400)
-    const item = this.native.find(row => row.requestId === id)
+    const item = this.native.find(row => row.itemId === id)
     if (item) {
       return record.transport.agent.notify('_x.ai/queue/' + method, {
-        sessionId: record.info.sessionId, id, expectedVersion: item.version, ...(replacement && { newText: replacement }),
+        sessionId: record.info.sessionId, id: item.requestId, expectedVersion: item.version, ...(replacement && { newText: replacement }),
       })
     }
     const index = this.waiting.findIndex(row => row.requestId === id)

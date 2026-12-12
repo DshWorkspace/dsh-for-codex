@@ -63,6 +63,34 @@ test('ACP 计划先记下出站身份，再按 Agent 回应确认，恢复只读
   await assert.rejects(delivery.validate('acp:removed:same:id'), /unknown agent/)
 })
 
+test('定时投递仅认同一根轮次的实质响应，跨轮及子任务不能补签回执', async t => {
+  const info = { sessionId: 'id', cwd: '/workspace' }
+  const target = 'acp:test:id'
+  const pending = { messageId: 'scheduled' }
+  const snapshot = { status: 'idle', log: [] }
+  const agent = () => ({ info: () => info, session: () => ({ snapshot }), history: { read: async () => {} } })
+  const schedule = createAcpSchedule({ agent, ownerSignal: t.signal })
+  const check = () => schedule.send(target, 'run', pending, true, () => assert.fail('未确认的投递必须保留原标识'))
+  const row = (sessionUpdate, fields) => ({ kind: 'update', replay: true, update: { sessionUpdate, ...fields } })
+  const user = promptId => row('user_message_chunk', { _meta: { promptId } })
+  const start = user('scheduled')
+  const reply = row('agent_message_chunk')
+  for (const log of [
+    [{ kind: 'prompt', requestId: 'scheduled' }, { kind: 'done', stopReason: 'cancelled' }],
+    [start, row('turn_completed'), reply],
+    [start, row('state_update', { state: 'idle' }), reply],
+    [start, user('next'), reply],
+    [start, row('tool_call', { childSessionId: 'child' })],
+  ]) {
+    snapshot.log = log
+    await assert.rejects(check(), /尚未确认/)
+  }
+  snapshot.status = 'running'
+  snapshot.log = [start, reply, user('next')]
+  assert.ok(await check())
+  assert.equal(await schedule.outstanding(target, pending.messageId), false)
+})
+
 test('共存原生任务和外部同名计划分别执行，独立页面清理只影响当前 Agent', async t => {
   const previous = globalThis.__DSH_CODEX_WEB_MODE__
   globalThis.__DSH_CODEX_WEB_MODE__ = { mode: 'aggregate', acpAgents: [{ id: 'first' }, { id: 'second' }] }

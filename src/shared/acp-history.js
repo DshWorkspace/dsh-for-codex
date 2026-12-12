@@ -1,3 +1,17 @@
+/** 取消一次等待不会中断仍被其他视图使用的目录或事件流。 */
+export async function waitForRead(operation, signal) {
+  if (!signal) return operation
+  const cancelled = Promise.withResolvers()
+  const abort = () => cancelled.reject(signal.reason)
+  signal.addEventListener('abort', abort, { once: true })
+  if (signal.aborted) abort()
+  try {
+    return await Promise.race([operation, cancelled.promise])
+  } finally {
+    signal.removeEventListener('abort', abort)
+  }
+}
+
 /** 页面和 Host 只根据握手及 Agent 公布的位置启用原生写操作。 */
 export function acpHistorySupport(capabilities = {}) {
   const { grok, sessionCapabilities: methods = {}, air = [] } = capabilities
@@ -10,7 +24,13 @@ export function acpHistorySupport(capabilities = {}) {
   }
 }
 
-/** 游标是 Agent 的不透明标识，不能用 DSH 投影的轮号冒充原生回退点。 */
+/** 根会话只在原生轮次结束时结算。v2 子会话的空闲事件不结束主轮次。 */
+export function acpTurnEnded({ kind, update }) {
+  return kind === 'done' || (!update?.childSessionId && (update?.sessionUpdate === 'turn_completed'
+    || update?.sessionUpdate === 'state_update' && update.state === 'idle'))
+}
+
+/** 展示、原生锚点和投递核对共用输入边界。分片没有身份时沿用当前输入，插话保留在原轮次。 */
 export function acpHistoryTurns(log, capabilities) {
   const turns = []
   const byMessage = new Map()
@@ -26,18 +46,22 @@ export function acpHistoryTurns(log, capabilities) {
     }
     const id = update?.messageId
     if (entry.kind === 'prompt' || kind === 'user_message_chunk' || kind === 'user_message') {
-      const marker = update?._meta?.promptIndex
-      if (!current || entry.kind === 'prompt' || current.answered
+      const { promptIndex: marker, promptId } = update?._meta ?? {}
+      const echo = current?.sent && !entry.replay && (!promptId || promptId === current.requestId)
+      if (!current || entry.kind === 'prompt' || (current.answered && !echo)
+        || (promptId && current.requestId && promptId !== current.requestId)
         || (id && current.userId && current.userId !== id)
         || (marker != null && current.promptIndex != null && marker !== current.promptIndex)) {
+        if (current) current.ended = true
         current = { start: index, content: [], index: turns.length }
         turns.push(current)
       }
+      current.requestId ??= entry.requestId ?? promptId
       if (id) current.userId = id
       if (Number.isSafeInteger(marker) && marker >= 0) current.promptIndex = marker
       if (entry.kind === 'prompt') {
         current.sent = true
-        current.content = entry.content
+        current.content = entry.content ?? []
       } else if (!current.sent && update.content) {
         if (kind === 'user_message') current.content = []
         if (Array.isArray(update.content)) current.content.push(...update.content)
@@ -48,7 +72,11 @@ export function acpHistoryTurns(log, capabilities) {
       if ((kind === 'agent_message_chunk' || kind === 'agent_message') && id) current.messageId = id
     }
     if (current && id) byMessage.set(id, current)
-    if (entry.kind === 'done') current = undefined
+    if (current && acpTurnEnded(entry)) {
+      current.ended = true
+      if (entry.rejected) current.rejected = true
+      current = undefined
+    }
   }
 
   for (const { update, current } of cursors) {

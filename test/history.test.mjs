@@ -2882,6 +2882,32 @@ test('回退检查原生线程状态，并以所选轮次为排除边界', async
   assert.equal(messages.filter(({ method }) => method === 'thread/resume').length, 1)
 })
 
+test('空闲线程回退与编辑在最后一次准备后检查队列、状态和最新轮次', async t => {
+  const thread = { id: 'warm', cwd: '/project', historyMode: 'paginated', status: { type: 'idle' } }
+  let queued = true
+  let latest = 'head'
+  let duringSkills
+  const { get, messages } = await fakeCodex(t, {
+    'thread/read': () => ({ result: { thread } }),
+    'thread/queue/list': () => ({ result: { data: queued ? [{ id: 'waiting' }] : [] } }),
+    'thread/turns/list': () => ({ result: { data: [{ id: latest }] } }),
+    'thread/items/list': () => ({ result: { data: [{ item: { id: 'input', type: 'userMessage',
+      content: [{ type: 'text', text: 'old' }] } }] } }),
+    'skills/list': () => { duringSkills(); return { result: { data: [] } } },
+    'thread/revert': () => ({ result: { thread } }),
+  })
+  const post = action => postCodex(get, 'thread-action', { action, threadId: thread.id, beforeTurnId: 'older',
+    headTurnId: 'head', itemId: 'input', text: '$review' })
+  assert.equal((await post('revert')).status, 409)
+  for (duringSkills of [() => { queued = true }, () => { latest = 'other' }, () => { thread.status.type = 'active' }]) {
+    queued = false
+    latest = 'head'
+    assert.equal((await post('edit')).status, 409)
+  }
+  assert.equal(messages.filter(({ method }) => method === 'skills/list').length, 3)
+  assert.equal(messages.some(({ method }) => ['thread/revert', 'turn/start'].includes(method)), false)
+})
+
 test('归档历史回退先核对目标，再取消归档并检查队列及恢复后的历史', async t => {
   const thread = { id: 'archived-history', historyMode: 'paginated', status: { type: 'notLoaded' } }
   let archived = true
@@ -3013,6 +3039,7 @@ test('编辑原生用户消息保留附件，回退后才发送，且只接受�
   let rejectSend = false
   let content = [image, { type: 'text', text: 'original', text_elements: [] }, mention]
   const { get, messages } = await fakeCodex(t, {
+    'thread/queue/list': () => ({ result: { data: [] } }),
     'thread/items/list': ({ turnId }) => {
       assert.equal(turnId, 'selected')
       return { result: { data: [{ item: { type: 'userMessage', id: 'opening', content } },
