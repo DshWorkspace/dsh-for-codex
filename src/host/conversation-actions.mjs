@@ -1,22 +1,19 @@
-import { createHash } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { CodexRpcError, withCodexReader } from './app-server.mjs'
-import { resolveWorkspacePaths } from './workspace-paths.mjs'
 import { replaceUserInputText, userInputText } from '../shared/user-input.js'
 import { isComposerImageUrl } from '../shared/composer-images.js'
 import { fileAttachmentOf, splitFileAttachmentInput } from '../shared/file-attachments.js'
 import { createProjectOpener } from './project-actions.mjs'
-import { hasNoMaterializedHistory, readLatestTurn, readThreadTurns } from './live-history.mjs'
+import { readLatestTurn, readThreadTurns } from './live-history.mjs'
 import { updateModelSelection, validateModelDraft } from './models.mjs'
 import { addressableThread, createThreadSubmissionQueue, findThreadSubmission, readConversationQueue, resumeThread,
   unarchiveForSubmission, waitForThreadActivity } from './thread-runtime.mjs'
 import { createThreadTitles } from './thread-titles.mjs'
 import { resolveInputSkills } from './skills.mjs'
-import { resolveWorktreeCwd, validateWorktreeSelection, worktreeConflict } from './git-worktrees.mjs'
 import { createQueuedSteers } from './queued-steers.mjs'
 import { isLocalSessionId } from '../shared/local-session.js'
-import { createFirstSubmission, explicitlyRejected, waitForFirstReceipt } from './first-submission.mjs'
+import { createFirstSubmission, explicitlyRejected } from './first-submission.mjs'
 import { threadTaskToolsConfig, requireThreadReadTool } from './codex-task-tools-config.mjs'
 import { hasThreadReferences, prepareThreadReferences } from '../shared/thread-references.js'
 
@@ -60,33 +57,6 @@ async function requireActiveThread(request, threadId) {
   const thread = await addressableThread(request, threadId)
   if (thread.status?.type !== 'active') throw conflict('turn-unavailable', '原轮次已结束或不再运行。')
   return thread
-}
-
-async function workspaceThread(thread, permission) {
-  return { thread, workspacePaths: await resolveWorkspacePaths([thread.cwd]), ...(permission && { permission }) }
-}
-
-/** DSH 提名的草稿只有仍是原生空线程、且不含待发内容时才能复用。 */
-async function reusableDraft(request, threadId, cwd, projectId) {
-  if (!threadId) return
-  const result = await request('thread/read', { threadId }).catch(error => {
-    if (error instanceof CodexRpcError && (error.code === -32600 || error.code === -32602)) return null
-    throw error
-  })
-  const thread = result?.thread
-  if (!thread || thread.status?.type !== 'idle' || thread.historyMode !== 'paginated' || thread.name || thread.preview
-    || thread.ephemeral || thread.archived || (thread.projectId ?? null) !== (projectId ?? null)) return
-  if (thread.cwd !== cwd) {
-    const paths = await resolveWorkspacePaths([thread.cwd, cwd])
-    if ((paths[thread.cwd] ?? thread.cwd) !== (paths[cwd] ?? cwd)) return
-  }
-  if ((await readConversationQueue(request, threadId)).length) return
-  try {
-    await request('thread/turns/list', { threadId, limit: 1, itemsView: 'notLoaded' })
-  } catch (error) {
-    if (hasNoMaterializedHistory(error)) return thread
-    throw error
-  }
 }
 
 function missingQueueItem() {
@@ -339,45 +309,6 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
   openProject = createProjectOpener(), enablePlan, steers = createQueuedSteers(), resolveFile,
   submitFirst = createFirstSubmission(socketPath, submit, permissions, openProject),
   scheduleTitle = createThreadTitles(socketPath, ownerSignal, submit).schedule) {
-  const worktreeStarts = new Map()
-
-  function withThreadCreation(signal, create) {
-    return permissions ? permissions.withThreadCreation(signal, create) : withCodexReader(socketPath, signal, create)
-  }
-
-  async function startDraft(rpc, cwd, projectId, retainDraft, options, signal) {
-    const started = await rpc('thread/start', {
-      cwd, historyMode: 'paginated', ...(projectId && { projectId }), ...options,
-      config: await threadTaskToolsConfig(socketPath, signal),
-    })
-    const permission = retainDraft?.(started)
-    return workspaceThread({ ...started.thread, blank: true }, permission)
-  }
-
-  async function worktreeStart(sourceId, selection, signal) {
-    const key = `${sourceId}:${selection.id}`
-    const chosen = JSON.stringify(selection)
-    let start = worktreeStarts.get(key)
-    if (start) {
-      if (start.chosen !== chosen) throw badRequest('工作树选项已变化，请重新选择。')
-      return start
-    }
-    const native = await withThreadCreation(signal, async (rpc, retainDraft) => {
-      const source = await addressableThread(rpc, sourceId)
-      if (!await reusableDraft(rpc, sourceId, source.cwd, source.projectId)) {
-        throw worktreeConflict('worktree-draft-unavailable', '此草稿已不再适合启动工作树会话。')
-      }
-      const cwd = await resolveWorktreeCwd(source.cwd, selection, signal)
-      const projectId = source.projectId ?? (await openProject(rpc, source.cwd)).project.id
-      return startDraft(rpc, cwd, projectId, retainDraft, await permissions?.startOptions(rpc, cwd), signal)
-    })
-    // Git 检出和 thread/start 都可能先于发送失败。保留原生目标，让重试继续原会话。
-    start = { chosen, native }
-    worktreeStarts.set(key, start)
-    if (worktreeStarts.size > 128) worktreeStarts.delete(worktreeStarts.keys().next().value)
-    return start
-  }
-
   async function recoverPrompt(rpc, thread, clientUserMessageId, reportQueuedForLater) {
     const result = await findThreadSubmission(rpc, thread.id, clientUserMessageId)
     const { queuedSubmission, turn } = result ?? {}
@@ -390,19 +321,12 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
     return result
   }
 
-  async function recoverWorktreePrompt(rpc, thread, clientUserMessageId, signal, reportQueuedForLater) {
-    const result = await waitForFirstReceipt(signal, () => recoverPrompt(rpc, thread, clientUserMessageId, reportQueuedForLater))
-    if (result) return result
-    throw worktreeConflict('worktree-delivery-unconfirmed', '无法确认工作树会话是否已收到消息，请查看该会话后再继续。')
-  }
-
-  async function sendPrompt(threadId, fields, parts, signal, { recover, uncertain, write, creationPermission } = {}) {
+  async function sendPrompt(threadId, fields, parts, signal, write, creationPermission) {
     const { clientUserMessageId, mode, expectedTurnId, planMode } = fields
     const reportQueuedForLater = fields.reportQueuedForLater === true
     const end = permissions?.holdCreation?.(threadId)
     try {
       return await withCodexReader(socketPath, signal, async rpc => {
-        if (recover) return { ...(await recover(rpc)), ...(planMode && { planMode }) }
         const thread = await submissionThread(rpc, threadId, fields, permissions)
         const references = hasThreadReferences(parts, threadId)
         const taskConfig = references && thread.status?.type === 'notLoaded' ? await threadTaskToolsConfig(socketPath, signal) : undefined
@@ -423,10 +347,7 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
           }
         }
         const result = await (write ? write(rpc, 'thread/queue/add', params) : rpc('thread/queue/add', params)).catch(error => {
-          if (!explicitlyRejected(error)) {
-            uncertain?.()
-            scheduleTitle(thread, clientUserMessageId)
-          }
+          if (!explicitlyRejected(error)) scheduleTitle(thread, clientUserMessageId)
           throw error
         })
         const queuedId = result.queuedSubmission?.id
@@ -450,7 +371,6 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
       const fields = await request.json().catch(() => null)
       const signal = ownerSignal ? AbortSignal.any([request.signal, ownerSignal]) : request.signal
       const { action, threadId, cwd, mode, input, clientUserMessageId, expectedTurnId, turnId } = fields ?? {}
-      let worktreeRecovery
       try {
         if (action === 'project') {
           if (typeof cwd !== 'string' || !isAbsolute(cwd)) throw badRequest('请选择绝对路径的工作目录。')
@@ -466,43 +386,14 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
           if (planMode !== undefined && (planMode !== 'plan' || mode !== 'queue' || !enablePlan)) throw badRequest('无效的计划提交。')
           const parts = promptInput(input, threadId, resolveFile)
           required(clientUserMessageId, '缺少消息 ID。')
-          if (local) {
+          if (local || fields.worktree !== undefined) {
             if (mode !== 'queue') throw badRequest('新会话的首条消息需要启动轮次。')
             return json(await submitFirst(fields, parts, signal,
-              (thread, write, creationPermission) => sendPrompt(thread.id, fields, parts, signal, { write, creationPermission }),
+              (thread, write, creationPermission) => sendPrompt(thread.id, fields, parts, signal, write, creationPermission),
               (rpc, thread, id) => recoverPrompt(rpc, thread, id, fields.reportQueuedForLater === true)))
           }
-          const worktree = fields.worktree === undefined ? undefined : validateWorktreeSelection(fields.worktree)
-          if (worktree && (mode !== 'queue' || worktree.id !== clientUserMessageId || fields.unarchive === true)) {
-            throw badRequest('工作树会话需要通过新会话的首条消息启动。')
-          }
           if (mode === 'steer' && expectedTurnId !== undefined) required(expectedTurnId, '当前轮次 ID 无效。')
-          return json(await submit(threadId, async () => {
-            const start = worktree && await worktreeStart(threadId, worktree, signal)
-            if (start) {
-              worktreeRecovery = start.accepted ? { ...start.native, thread: start.accepted.thread } : start.native
-              const digest = createHash('sha256').update(JSON.stringify({ parts, planMode })).digest('hex')
-              // 提交 ID 绑定上一次可能已送达的正文与附件。原生明确拒绝时仍可编辑后重试。
-              if ((start.accepted || start.uncertain) && start.inputDigest !== digest) {
-                throw worktreeConflict('worktree-input-changed', '草稿已编辑。请打开目标会话检查原消息，再在其中发送修改后的内容。')
-              }
-              if (start.accepted) return start.accepted
-              start.inputDigest = digest
-            }
-            const destination = start?.native.thread.id ?? threadId
-            const run = () => sendPrompt(destination, fields, parts, signal, {
-              recover: start?.uncertain ? rpc => recoverWorktreePrompt(rpc, start.native.thread, clientUserMessageId, signal, fields.reportQueuedForLater === true) : undefined,
-              uncertain: start && (() => { start.uncertain = true }),
-            })
-            if (!start) return run()
-            try {
-              const result = await submit(destination, run)
-              start.accepted = { ...start.native, ...result, thread: { ...start.native.thread, blank: false } }
-              return start.accepted
-            } finally {
-              permissions?.releaseCreation(destination)
-            }
-          }))
+          return json(await submit(threadId, () => sendPrompt(threadId, fields, parts, signal)))
         }
         if (action === 'cancel') {
           required(turnId, '缺少当前轮次 ID。')
@@ -523,12 +414,11 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
         return json(await (operation !== 'list' ? submit(threadId, run) : run()))
       } catch (error) {
         if (error instanceof CodexRpcError) {
-          const { reason, newSessionRecovery } = error.data ?? {}
-          const recovery = reason === 'worktree-delivery-unconfirmed' || reason === 'worktree-input-changed'
-          return json({ error: error.message, ...(reason && { reason }), ...(recovery && { worktreeRecovery }), ...(newSessionRecovery && { newSessionRecovery }) }, reason === 'request-too-large' ? 413 : reason ? 409
-            : error.code === -32600 || error.code === -32602 ? 400 : 502)
+          const { reason, newSessionRecovery, worktreeRecovery } = error.data ?? {}
+          const status = reason === 'request-too-large' ? 413 : reason ? 409 : worktreeRecovery ? 503
+            : error.code === -32600 || error.code === -32602 ? 400 : 502
+          return json({ error: error.message, reason, worktreeRecovery, newSessionRecovery }, status)
         }
-        if (worktreeRecovery) return json({ error: '无法确认工作树消息的投递结果。可重试原消息或打开目标会话检查。', worktreeRecovery }, 503)
         return json({ error: '无法连接 Codex App Server。' }, 503)
       }
     },
