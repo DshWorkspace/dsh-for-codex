@@ -2,7 +2,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { mergePages } from '../../shared/pages.js'
 import { modelDefaultChanged, readPage } from '../api.js'
 import { openLiveWatch } from '../live-watch.js'
-import { afterHistoryPaint, readOlderHistory } from '../history-pages.js'
+import { afterHistoryPaint, readOlderHistory, readReconnectWindow } from '../history-pages.js'
 import { inlineAttachmentId, readInlineCodexAttachments, readInlineUserImages } from '../native-chat/attachments.js'
 import { projectCodexTurnUpdate, projectCodexTurns, projectUserContent } from '../native-chat/events.js'
 import { createLiveTranscript } from '../native-chat/live.js'
@@ -478,7 +478,8 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     attachments.clear()
   }
 
-  async function receiveSnapshot({ page, status, mode, readState, historyMode = page.historyMode, selection, planMode, goal, canAcceptDirectInput, archived, threadSummary, replace, reconnecting, preferences = page.preferences }, lifetime = signal) {
+  async function receiveSnapshot({ page, status, mode, readState, historyMode = page.historyMode, selection, planMode, goal,
+    canAcceptDirectInput, archived, threadSummary, replace, replaying, reconnecting, preferences = page.preferences }, lifetime = signal) {
     if (page.titleUpdates) publishTitleHistory(page.titleUpdates)
     if (!opened || replace) {
       const images = await readInlineCodexAttachments(page.data, lifetime)
@@ -488,18 +489,9 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       if (entries.length) rebuildWindow = true
       opened = true
     } else {
-      let recent = mergePages([], page.data.toReversed())
-      let cursor = page.nextCursor
-      // 重连跨过整页时，按游标补齐两个窗口之间的轮次，已经载入的旧页继续保留。
-      while (rows.length && recent.length && cursor && !recent.some(turn => transcript.getTurn(turn.id))) {
-        const earlier = await loadPage(cursor, lifetime)
-        recent = mergePages(earlier.data.toReversed(), recent)
-        if (earlier.nextCursor === cursor) break
-        cursor = earlier.nextCursor
-      }
-      const start = recent.findIndex(turn => transcript.getTurn(turn.id))
-      const refreshed = recent.slice(Math.max(start, 0))
-      const anchor = rows.findIndex(row => row.id === recent[start]?.id)
+      const { cursor, anchorId, refreshed } = await readReconnectWindow(page, rows.length > 0,
+        transcript.getTurn, loadPage, replaying, lifetime)
+      const anchor = rows.findIndex(row => row.id === anchorId)
       if (anchor < 0) {
         // 断线期间整个已加载窗口可能被回退。游标已找不到交集时从实际快照重建。
         clearHistory(cursor)

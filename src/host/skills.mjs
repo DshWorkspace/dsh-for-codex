@@ -41,7 +41,11 @@ function firstSkillsByName(skills) {
 export async function resolveInputSkills(request, input, readCwd, previousText = '') {
   const text = userInputText(input)
   if (!text.includes('$') && !previousText.includes('$')) return input
-  const skills = text.includes('$') ? await readEnabledSkills(request, await readCwd()) : []
+  // 金额和变量也包含美元符号。目录不可用时只沿用原生绑定，仍按编辑后的正文移除旧引用。
+  const skills = text.includes('$') ? await readEnabledSkills(request, await readCwd()).catch(error => {
+    if (!(error instanceof CodexRpcError)) throw error
+    return input.filter(part => part.type === 'skill')
+  }) : []
   const first = firstSkillsByName(skills)
   const names = mentionedSkills(text, first.keys())
   const previousCandidates = new Set(first.keys())

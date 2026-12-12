@@ -1,3 +1,4 @@
+import { replayTurn } from '../shared/history-projection.js'
 import { codexSqliteHome, openCodexReader } from './app-server.mjs'
 import { readCatalogEvent } from './catalog-events.mjs'
 import { createCatalogActivityMonitor } from './catalog-activity.mjs'
@@ -408,9 +409,7 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
               : await readThreadTurns(connection.request, { threadId, limit: 25, sortDirection: 'desc', itemsView: 'full' })
             if (replaying) {
               // 摘要只确定了轮首输入的位置。若先把结尾回复放入缓存，后续按 ID 去重就无法恢复原生顺序。
-              for (const turn of page.data) {
-                if (turn.itemsView === 'summary') turn.items = turn.items[0]?.type === 'userMessage' ? [turn.items[0]] : []
-              }
+              page.data = page.data.map(replayTurn)
               // 等回放完成再让浏览器定位未读消息，避免用缓存里的旧回复确认新回执。
               if (readState?.firstUnread) {
                 pendingReadState = readState
@@ -423,7 +422,7 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
             const writing = writeHistory(encodeFrame({ type: 'snapshot', page, status: thread.status, readState, historyMode: thread.historyMode,
               planMode: readDraftPlanMode?.(threadId), goal,
               selection: modelSelectionOf(thread), canAcceptDirectInput: thread.canAcceptDirectInput, archived: thread.archived,
-              mode, preferences, ...(!awaitingPreview && { threadSummary: thread }), ...(replace && { replace: true }) }))
+              mode, preferences, ...(replaying && { replaying }), ...(!awaitingPreview && { threadSummary: thread }), ...(replace && { replace: true }) }))
             if (replaying) wake()
             else checkpoint(itemCursor)
             questionObserver?.update(thread.status)

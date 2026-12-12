@@ -1,4 +1,23 @@
 import { EventSourceParserStream } from 'eventsource-parser/stream'
+import { mergePages } from '../shared/pages.js'
+import { replayTurn } from '../shared/history-projection.js'
+
+/** 补到与缓存相交的页面后一次性合并，离线跨过很多页时避免重复复制已收集的轮次。 */
+export async function readReconnectWindow(page, hasRows, getTurn, loadPage, replaying, signal) {
+  const pages = [page.data]
+  const visited = new Set()
+  let cursor = page.nextCursor
+  while (hasRows && page.data.length && cursor && !pages.at(-1).some(turn => getTurn(turn.id))) {
+    if (visited.has(cursor)) throw new Error('Codex 返回了重复的分页游标。')
+    visited.add(cursor)
+    const earlier = await loadPage(cursor, signal)
+    pages.push(replaying ? earlier.data.map(replayTurn) : earlier.data)
+    cursor = earlier.nextCursor
+  }
+  const recent = mergePages([], pages.flat().reverse())
+  const start = recent.findIndex(turn => getTurn(turn.id))
+  return { cursor, anchorId: recent[start]?.id, refreshed: recent.slice(Math.max(0, start)) }
+}
 
 /** 等当前轮交付完成后再读取下一轮，避免在浏览器中累计待投影的历史。 */
 export async function readOlderHistory(threadId, cursor, limit, receive, signal) {

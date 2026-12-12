@@ -2,6 +2,25 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createAcpRuntime } from '../src/host/acp/routes.mjs'
+import { observeAccountRateLimits } from '../src/host/account-rate-limits.mjs'
+
+test('Codex 首读失败后仍接收广播，换账户后在途读数不能覆盖新广播', async t => {
+  const windows = usedPercent => ({ rateLimits: { limitId: 'codex', primary: { usedPercent, windowDurationMins: 300 } } })
+  const frames = []
+  let read = Promise.withResolvers()
+  const notify = observeAccountRateLimits(() => read.promise, frame => frames.push(frame), t.signal)
+  read.reject(new Error('temporary failure'))
+  await new Promise(resolve => setImmediate(resolve))
+  notify({ method: 'account/rateLimits/updated', params: windows(70) })
+  assert.equal(frames.at(-1)?.windows[0]?.remaining, 30)
+  read = Promise.withResolvers()
+  notify({ method: 'account/updated' })
+  assert.deepEqual(frames.at(-1).windows, [])
+  notify({ method: 'account/rateLimits/updated', params: windows(20) })
+  read.resolve(windows(30))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(frames.at(-1).windows[0].remaining, 80)
+})
 
 const now = Date.parse('2026-12-12T00:00:00Z')
 const resetTime = '2026-12-12T05:00:00Z'

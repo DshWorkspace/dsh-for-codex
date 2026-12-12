@@ -2256,6 +2256,31 @@ test('旧页读取失败时保持会话打开，并可重试原游标', async t 
   assert.deepEqual(cursors, ['older', 'older'])
 })
 
+test('离线新增整屏轮次后，补页摘要中的最终回复仍按条目游标顺序出现', async t => {
+  const current = mockTransport(t)
+  const history = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const emit = frame => current().onmessage({ data: JSON.stringify(frame) })
+  const preferences = { prefetch: false, openTurns: 3, manualTurns: 15 }
+  const snapshot = (page, replaying) => emit({ type: 'snapshot', mode: 'live', historyMode: 'paginated', page, preferences, replaying })
+  const first = { ...answer, id: 'first' }
+  const middle = { ...answer, id: 'middle' }
+  const final = { ...answer, id: 'final', phase: 'final_answer' }
+  const replies = () => history.events.getSnapshot().entries.filter(row => row.event.type === 'assistant/message')
+    .map(row => row.event.data.message.id)
+  await snapshot({ data: [{ ...turn('old', 'inProgress', [ask, first]), itemsView: 'full' }] })
+  await current().checkpoint('seen')
+  globalThis.fetch = async url => {
+    assert.equal(url.searchParams.get('cursor'), 'gap')
+    const page = { data: [{ ...turn('old', 'completed', [ask, final]), itemsView: 'summary' }], nextCursor: null }
+    return new Response('data: ' + JSON.stringify({ page, done: true }) + '\n\n', { headers: { 'content-type': 'text/event-stream' } })
+  }
+  await snapshot({ data: ['a', 'b', 'c'].map(id => turn(id, 'completed', [])), nextCursor: 'gap' }, true)
+  assert.deepEqual(replies(), ['first'])
+  await emit({ type: 'change', turn: { id: 'old' }, items: [middle, final], onlyIfLoaded: true })
+  await current().checkpoint('end')
+  assert.deepEqual(replies(), ['first', 'middle', 'final'])
+})
+
 test('a reconnect across a page gap fills that gap without discarding the existing window', async t => {
   const currentSource = mockTransport(t)
   const history = createCodexHistory({ effect() {} }, { id: 'thread' })

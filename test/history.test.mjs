@@ -2205,6 +2205,27 @@ test('技能候选读取冷会话和归档会话各自的目录，不改变原�
   ])
 })
 
+test('技能目录读取失败时保留普通正文、附件和仍被引用的原生技能', async t => {
+  const thread = { id: 'optional-skills', cwd: '/workspace', status: { type: 'active' } }
+  const part = text => ({ type: 'text', text, text_elements: [] })
+  const original = { type: 'skill', name: 'keep', path: '/cli/keep/SKILL.md' }
+  const image = { type: 'localImage', path: '/workspace/keep.png' }
+  const queued = { id: 'edit', input: [part('$old $keep'), image, { ...original, name: 'old' }, original] }
+  const { get, messages } = await fakeCodex(t, {
+    'thread/read': () => ({ result: { thread } }),
+    'skills/list': () => ({ error: { code: -32601, message: 'not available' } }),
+    'thread/queue/add': () => ({ result: {} }),
+    'thread/queue/list': () => ({ result: { data: [queued] } }),
+    'thread/queue/update': () => ({ result: {} }),
+  })
+  const post = fields => postCodex(get, 'conversation-action', { ...fields, threadId: thread.id })
+  const input = [part('Budget is $100, check $PATH')]
+  assert.equal((await post({ action: 'prompt', mode: 'queue', clientUserMessageId: 'first', input })).status, 200)
+  assert.deepEqual(messages.find(row => row.method === 'thread/queue/add').params.input, input)
+  assert.equal((await post({ action: 'queue', operation: 'edit', queuedSubmissionId: 'edit', text: '$keep' })).status, 200)
+  assert.deepEqual(messages.find(row => row.method === 'thread/queue/update').params.input, [part('$keep'), image, original])
+})
+
 test('普通发送和直接插话从实际 Codex 目录解析技能，保留可见正文和原生发送位置', async t => {
   const thread = { id: 'native-skills', cwd: '/old', status: { type: 'notLoaded' } }
   const { get, messages } = await fakeCodex(t, {
@@ -4035,6 +4056,7 @@ test('长轮次重连时按原生顺序补齐多页活动和摘要里的回复�
   const reader = (await get('/api/codex/watch?threadId=root&itemCursor=saved')).body.getReader()
   t.after(() => reader.cancel())
   const snapshot = JSON.parse((await readSseFrame(reader)).slice(6))
+  assert.equal(snapshot.replaying, true)
   assert.equal(snapshot.page.data[0].itemsView, 'summary')
   transcript.reconcile(snapshot.page.data[0])
   for (;;) {

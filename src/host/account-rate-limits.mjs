@@ -65,7 +65,7 @@ export function observeAccountRateLimits(request, send, signal) {
       publish()
     } catch {
       // 认证方式不提供订阅额度时入口保持隐藏，偶发读失败时保留已有窗口。
-      if (reading === read && !signal.aborted && limits) publish(true)
+      if (reading === read && !signal.aborted && limits && !read.updates) publish(true)
     } finally {
       if (reading === read) {
         reading = undefined
@@ -82,7 +82,9 @@ export function observeAccountRateLimits(request, send, signal) {
       reading = limits = updatedAt = undefined
       publish()
       void refresh()
-    } else if (method === 'account/rateLimits/updated' && limits && isCodexQuota(params?.rateLimits)) {
+    } else if (method === 'account/rateLimits/updated' && isCodexQuota(params?.rateLimits)) {
+      // 第一次读取可能还未完成或已失败，普通额度广播本身也可以建立首份快照。
+      if (!windowKeys.some(key => Number.isFinite(params.rateLimits[key]?.usedPercent))) return
       if (reading) reading.updates = mergeWindows(reading.updates, params.rateLimits)
       limits = mergeWindows(limits, params.rateLimits)
       updatedAt = Date.now()
