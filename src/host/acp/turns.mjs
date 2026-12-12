@@ -98,8 +98,10 @@ export class AcpQueue {
       const blocks = [{ type: 'text', text: replacement }, ...previous.filter(part => part.type !== 'text')]
       const content = await prepare(blocks)
       // 读取被引用的历史期间，另一端可能移除、编辑或投递了此消息。
-      if (current.content !== previous || !this.waiting.includes(current)) throw new AcpHostError('待发消息已经变化。', 409)
-      current.content = content
+      const position = this.waiting.indexOf(current)
+      if (position < 0) throw new AcpHostError('待发消息已经变化。', 409)
+      // 保留已交付版本的值，增量订阅需要区分原输入与编辑后的内容。
+      this.waiting[position] = { ...current, content }
       return
     }
     this.waiting.splice(index, 1)

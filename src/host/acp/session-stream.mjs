@@ -1,0 +1,69 @@
+import { isDeepStrictEqual } from 'node:util'
+import { isAcpSessionContext } from '../../shared/acp-files.js'
+
+const encoder = new TextEncoder()
+
+// 嵌入的其他会话正文仅发送给 Agent，浏览器保留原消息中的引用链接。
+function publicBlock(key, value) {
+  return isAcpSessionContext(value) ? { type: 'resource', resource: { uri: value.resource.uri } } : value
+}
+
+/** 每个下游单独保存已交付版本。慢读者可跨过中间版本，仍从最后发出的日志位置续读。 */
+export function sessionStream(session, signal, stop, incremental) {
+  let dispose
+  let flush
+  return new Response(new ReadableStream({
+    start(controller) {
+      if (signal.aborted) {
+        controller.close()
+        return
+      }
+      let previous
+      let length = 0
+      let last
+      const generation = session.recoveryGeneration
+      flush = () => {
+        const reconnect = generation !== session.recoveryGeneration
+        if (!reconnect && controller.desiredSize <= 0) return
+        if (previous?.revision === session.revision) return
+        const { log, ...fields } = session.snapshot
+        // Host 只追加日志，读回的增量也保留旧条目对象。回退、重放替换或重新订阅会丢失这个锚点。
+        const append = incremental && previous && (!length || log[length - 1] === last)
+        let frame
+        if (append) {
+          frame = { baseRevision: previous.revision, from: length, log: log.slice(length) }
+          const removed = []
+          for (const key of Object.keys(previous)) if (fields[key] === undefined && previous[key] !== undefined) removed.push(key)
+          if (removed.length) frame.removed = removed
+          for (const [key, value] of Object.entries(fields)) {
+            if (!isDeepStrictEqual(previous[key], value)) frame[key] = value
+          }
+        } else frame = { ...fields, log }
+        previous = fields
+        length = log.length
+        last = log.at(-1)
+        // 掉线帧须送达并结束当前流，即使读端尚未取完上个快照。
+        controller.enqueue(encoder.encode((append ? 'event: delta\n' : '') + `data: ${JSON.stringify(frame, publicBlock)}\n\n`))
+        if (reconnect) close()
+      }
+      const close = () => { dispose(); controller.close() }
+      const unsubscribe = session.subscribe(flush)
+      const heartbeat = setInterval(() => {
+        if (controller.desiredSize > 0) controller.enqueue(encoder.encode(': heartbeat\n\n'))
+      }, 20_000)
+      heartbeat.unref()
+      dispose = () => {
+        unsubscribe()
+        stop()
+        clearInterval(heartbeat)
+        signal.removeEventListener('abort', close)
+      }
+      signal.addEventListener('abort', close, { once: true })
+      flush()
+    },
+    pull() { flush?.() },
+    cancel() { dispose?.() },
+  }), { headers: {
+    'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no',
+  } })
+}

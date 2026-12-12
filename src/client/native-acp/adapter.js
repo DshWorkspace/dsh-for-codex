@@ -167,8 +167,8 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       const fiber = ctx.plugin(() => {})
       const session = createAcpSession(fiber.ctx.extend({ [scopeId]: token }), signal, agent.id, info, (latest, observed) => {
         if (bindings.get(id)?.token !== token || !infos.has(id)) return
-        const { log, ...state } = observed
-        if (log) updateHistory(log)
+        const { log, turns, ...state } = observed
+        if (log) updateHistory(log, turns)
         if (latest?.running) state.running = true
         if (remember(id, latest, state)) publish()
       }, open)

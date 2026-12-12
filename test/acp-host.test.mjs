@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
 import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local'
 import { createAcpRuntime } from '../src/host/acp/routes.mjs'
+import { watchAcpSession } from '../src/client/native-acp/transport.js'
 
 const cwd = process.cwd()
 const existingUpdatedAt = '2020-01-02T00:00:00Z'
@@ -493,6 +494,48 @@ test('分页发现并重放原始会话，审批和取消送回同一个 Agent',
   assert.deepEqual(received.find(event => event.method === 'cancel'), { method: 'cancel', sessionId: 'existing' })
   const refreshed = await json('sessions', { agentId: 'fixture' })
   assert.equal(refreshed.sessions.find(row => row.sessionId === 'existing').updatedAt, lastUpdatedAt)
+})
+
+test('增量订阅合并日志和队列变动，大段旧正文只交付一次，旧客户端仍能读取完整快照', { timeout: 7000 }, async t => {
+  const { action, fetch, watch } = await host(t)
+  const { session: { sessionId } } = await action({ action: 'new', cwd })
+  const large = 'a'.repeat(512 * 1024)
+  await action(prompt(sessionId, 'large', large))
+  const legacy = await watch(sessionId)
+  await legacy(finished(1))
+  const changes = []
+  const frames = []
+  const stop = new AbortController()
+  t.after(() => stop.abort())
+  const open = async (kind, params, signal) => {
+    const response = await fetch('watch', params, { signal })
+    return new Response(response.body.pipeThrough(new TransformStream({
+      transform(chunk, writer) { frames.push(chunk.byteLength); writer.enqueue(chunk) },
+    })), { headers: response.headers })
+  }
+  let wake
+  function until(predicate) {
+    const waiting = Promise.withResolvers()
+    wake = value => { if (predicate(value)) waiting.resolve(value) }
+    if (changes.length) wake(changes.at(-1))
+    return waiting.promise
+  }
+  watchAcpSession(open, { agentId: 'fixture', sessionId, cwd }, stop.signal, state => {
+    changes.push(state)
+    wake?.(state)
+  })
+  const first = await until(finished(1))
+  assert.equal(first.log[0].content[0].text, large)
+  await action(prompt(sessionId, 'second', 'approval'))
+  const { permissions: [{ requestId }] } = await until(state => state.permissions.length > 0)
+  await action(prompt(sessionId, 'queued', 'first draft'))
+  await until(state => state.queue.length > 0)
+  await action({ action: 'queue', sessionId, itemId: 'queued', change: { kind: 'edit', content: [{ type: 'text', text: 'edited' }] } })
+  await until(state => state.queue[0]?.content[0].text === 'edited')
+  await action({ action: 'permission', sessionId, requestId, optionId: 'allow-native' })
+  const final = await until(finished(3))
+  assert.deepEqual(final, await legacy(finished(3)))
+  assert.ok(frames.slice(1).every(size => size < 8192), String(frames))
 })
 
 test('仅有续接能力时使用原始会话 ID，历史保持为空', { timeout: 7_000 }, async t => {

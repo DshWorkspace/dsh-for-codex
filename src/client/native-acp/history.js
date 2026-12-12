@@ -97,8 +97,8 @@ export function attachAcpHistory(binding, capabilities, action, restore) {
       await action('rewind', { ...target, ...(text !== undefined && { text, requestId: randomUUID() }) })
     },
   })
-  return log => {
+  return (log, parsed) => {
     entries = undefined
-    turns = acpHistoryTurns(log, capabilities.getSnapshot())
+    turns = parsed ?? acpHistoryTurns(log, capabilities.getSnapshot())
   }
 }

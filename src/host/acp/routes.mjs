@@ -7,7 +7,7 @@ import { createSubscriptionQuota } from '../subscription-quota.mjs'
 import { AcpSession } from './session.mjs'
 import { AcpHostError, openAcpTransport, publicAcpError } from './transport.mjs'
 
-import { isAcpSessionContext } from '../../shared/acp-files.js'
+import { sessionStream } from './session-stream.mjs'
 import { waitForRead } from '../../shared/acp-history.js'
 import { createAcpSchedule } from './schedule.mjs'
 import { createAcpHistory } from './history.mjs'
@@ -18,7 +18,6 @@ import { promptBlocks } from './turns.mjs'
 import { grokRequest } from './extensions.mjs'
 
 const prefix = '/api/acp/'
-const encoder = new TextEncoder()
 
 function json(value, status = 200) {
   return Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } })
@@ -32,54 +31,6 @@ function required(value, message) {
 function directory(value) {
   if (typeof value !== 'string' || !isAbsolute(value)) throw new AcpHostError('请选择绝对路径的工作目录。', 400)
   return value
-}
-
-// 嵌入的其他会话正文仅发送给 Agent，浏览器保留原消息中的引用链接。
-function publicBlock(key, value) {
-  return isAcpSessionContext(value) ? { type: 'resource', resource: { uri: value.resource.uri } } : value
-}
-
-function sessionStream(session, signal, stop) {
-  let dispose
-  let flush
-  return new Response(new ReadableStream({
-    start(controller) {
-      if (signal.aborted) {
-        controller.close()
-        return
-      }
-      let sentRevision = -1
-      const generation = session.recoveryGeneration
-      flush = () => {
-        const reconnect = generation !== session.recoveryGeneration
-        if (!reconnect && controller.desiredSize <= 0) return
-        const snapshot = session.snapshot
-        if (sentRevision === snapshot.revision) return
-        sentRevision = snapshot.revision
-        // 掉线帧须送达并结束当前流，即使读端尚未取完上个快照。
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(snapshot, publicBlock)}\n\n`))
-        if (reconnect) close()
-      }
-      const close = () => { dispose(); controller.close() }
-      const unsubscribe = session.subscribe(flush)
-      const heartbeat = setInterval(() => {
-        if (controller.desiredSize > 0) controller.enqueue(encoder.encode(': heartbeat\n\n'))
-      }, 20_000)
-      heartbeat.unref()
-      dispose = () => {
-        unsubscribe()
-        stop()
-        clearInterval(heartbeat)
-        signal.removeEventListener('abort', close)
-      }
-      signal.addEventListener('abort', close, { once: true })
-      flush()
-    },
-    pull() { flush?.() },
-    cancel() { dispose?.() },
-  }), { headers: {
-    'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no',
-  } })
 }
 
 function createAgent(ownerSignal, subprocess, remove) {
@@ -381,7 +332,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
       const record = source.session(required(query.get('sessionId'), '缺少 ACP 会话 ID。'), query.get('cwd') ?? undefined)
       const watch = new AbortController()
       source.watch(record, AbortSignal.any([signal, watch.signal]))
-      return sessionStream(record, signal, () => watch.abort())
+      return sessionStream(record, signal, () => watch.abort(), query.get('delta') === '1')
     }),
     route('action', 'POST', async (request, signal) => {
       const body = await request.json().catch(() => null) ?? {}

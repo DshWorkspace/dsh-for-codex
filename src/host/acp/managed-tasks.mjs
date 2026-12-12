@@ -13,12 +13,19 @@ function grokTask(task) {
   }
 }
 
+// 日志替换时旧索引自动释放。订阅与管理操作共用同一份任务状态。
+const taskIndexes = new WeakMap()
+
 /** 只投影结构化事件。Claude v2 的 background 和 Grok 的任务快照都代表当时的完整列表。 */
 export function liveTasks(capabilities, log) {
-  const tasks = new Map()
-  const entries = new Map()
-  let background = []
-  for (const { update, replay } of log) {
+  let state = taskIndexes.get(log)
+  if (!state || state.capabilities !== capabilities || state.last !== log[state.length - 1]) {
+    state = { capabilities, tasks: new Map(), entries: new Map(), background: [], length: 0 }
+    taskIndexes.set(log, state)
+  }
+  const { tasks, entries } = state
+  for (let i = state.length; i < log.length; i++) {
+    const { update, replay } = log[i]
     if (!update || update.childSessionId || replay) continue
     const { sessionUpdate, asyncTaskId, terminalId, toolCallId, subagentSessionId } = update
     if (capabilities.grok) {
@@ -53,7 +60,7 @@ export function liveTasks(capabilities, log) {
       if (sessionUpdate === 'subagent_state_update') tasks.delete(key)
     }
     if (capabilities.v2 || sessionUpdate === 'subagent_update') {
-      if (sessionUpdate === 'state_update' && Array.isArray(update.background)) background = update.background
+      if (sessionUpdate === 'state_update' && Array.isArray(update.background)) state.background = update.background
       const key = sessionUpdate === 'terminal_update' ? 'terminal:' + terminalId
         : ['tool_call', 'tool_call_update'].includes(sessionUpdate) ? 'tool_call:' + toolCallId
           : sessionUpdate === 'subagent_update' ? 'subagent:' + update.sessionId : null
@@ -68,14 +75,17 @@ export function liveTasks(capabilities, log) {
       }
     }
   }
-  for (const item of background) {
+  state.length = log.length
+  state.last = log.at(-1)
+  const visible = new Map(tasks)
+  for (const item of state.background) {
     const { type, terminalId, toolCallId } = item
     if (!['terminal', 'tool_call'].includes(type)) continue
     const id = type === 'terminal' ? terminalId : toolCallId
     const key = type + ':' + id
-    if (id) tasks.set(key, { kind: type, id, ...entries.get(key) })
+    if (id) visible.set(key, { kind: type, id, ...entries.get(key) })
   }
-  return [...tasks.values()].map(item => ({ ...item, canStop: item.canStop === true }))
+  return [...visible.values()].map(item => ({ ...item, canStop: item.canStop === true }))
 }
 
 async function stopAnnounced(record, input, signal) {

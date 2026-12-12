@@ -23,9 +23,27 @@ export async function acpRequest(path, parameters, signal, action) {
   return data
 }
 
-// ACP 恢复后重新读取权威快照，操作由原调用方保存提交回执。
+/** 首帧及回退读取完整快照。增量与最近已应用版本不匹配时，让订阅从新快照恢复。 */
 export function watchAcpSession(open, parameters, signal, receive, disconnected) {
-  watchSubscription(open, 'acp', new URLSearchParams(parameters), signal, (data, event) => {
-    if (event === undefined || event === 'message' || event === 'snapshot') return receive(JSON.parse(data), signal)
-  }, disconnected)
+  let snapshot
+  const query = new URLSearchParams({ ...parameters, delta: '1' })
+  watchSubscription(open, 'acp', query, signal, async (data, event) => {
+    if (event && !['message', 'snapshot', 'delta'].includes(event)) return
+    let next = JSON.parse(data)
+    let offset = 0
+    if (event === 'delta') {
+      const { baseRevision, from, removed = [], log, ...fields } = next
+      if (!snapshot || snapshot.revision !== baseRevision || snapshot.log.length !== from) {
+        throw new Error('ACP 历史版本已变化，正在重新读取。')
+      }
+      offset = from
+      next = { ...snapshot, ...fields, log: snapshot.log.concat(log) }
+      for (const key of removed) delete next[key]
+    }
+    await receive(next, signal, offset)
+    snapshot = next
+  }, error => {
+    snapshot = undefined
+    disconnected?.(error)
+  })
 }

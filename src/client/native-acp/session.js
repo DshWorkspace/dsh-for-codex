@@ -3,8 +3,9 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { rememberAcpOptions } from './defaults.js'
 import { acpAttachments } from './content.js'
-import { acpProjections } from './projections.js'
-import { projectAcpEvents } from './events.js'
+import { createAcpProjections } from './projections.js'
+import { createAcpEventProjector } from './events.js'
+import { createAcpTurnIndex } from '../../shared/acp-history.js'
 import { acpRequest, watchAcpSession } from './transport.js'
 
 const accepted = { ok: true, value: { accepted: true } }
@@ -84,18 +85,28 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open)
     retire(requestId, observed)
   }
 
-  async function receive(snapshot, signal) {
+  let project, projectEvents, indexTurns
+  async function receive(snapshot, signal, from) {
     const { status, log, permissions, configOptions, error, acceptedRequestIds } = snapshot
     if (snapshot.info?.sessionId !== sessionId || !Array.isArray(log)) return
-    const images = await acpAttachments(log, snapshot.queue ?? [], signal, attachments)
+    // 插话原生回显可能先于 Host 回执。重建该批记录时再按提交 ID 合并两者。
+    if (from && log.slice(from).some(entry => entry.kind === 'steer')) from = 0
+    const images = await acpAttachments(log, snapshot.queue ?? [], signal, attachments, from)
     if (signal.aborted) return
-    const entries = projectAcpEvents(log, status, agentId, images, cwd)
-    const projected = acpProjections(snapshot, images)
+    if (!from) {
+      project = createAcpProjections()
+      projectEvents = createAcpEventProjector(agentId, cwd)
+      indexTurns = createAcpTurnIndex()
+    }
+    const turns = indexTurns(log, from, snapshot.capabilities)
+    const entries = projectEvents(log, from, status, images, turns)
+    const projected = project(snapshot, images, from)
     attachments = images
     plans = new Map(entries.flatMap(({ event }) => event.data.acpPlan ? [[event.data.message.id, event.data.acpPlan]] : []))
     hostRunning = status === 'running'
     const received = new Set(acceptedRequestIds)
-    for (const entry of log) {
+    for (let i = from; i < log.length; i++) {
+      const entry = log[i]
       if (entry.kind === 'prompt') received.add(entry.requestId)
     }
     for (const receipt of receipts.values()) {
@@ -133,7 +144,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open)
       next.lastAgentError = error ? acpFailure(error).message : null
     })
     const snapshotState = state.getSnapshot()
-    publish(snapshot.info, { running: snapshotState.running, blank: snapshotState.blank, log })
+    publish(snapshot.info, { running: snapshotState.running, blank: snapshotState.blank, log, turns })
     eventSource.replace(entries, false)
     if (status !== 'opening') ready.resolve(binding)
   }

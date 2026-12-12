@@ -118,10 +118,10 @@ async function fixture(t, singleSource = false) {
   new ConversationController(root, { blocks: new ComposerBlockRegistry(), maxConcurrentFileUploads: createSnapshotStore(undefined) })
   await source.start()
   let revision = 0
-  async function emit(log, status, extra = {}) {
+  async function emit(log, status, extra = {}, event) {
     const stream = await ready.promise
     const content = { info, status, revision: ++revision, log, permissions: [], configOptions: [], ...extra }
-    stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(content)}\n\n`))
+    stream.enqueue(new TextEncoder().encode((event ? 'event: ' + event + '\n' : '') + `data: ${JSON.stringify(content)}\n\n`))
     for (let attempt = 0; attempt < 40 && source.sessions.binding(rawId)?.session.getSnapshot().openState === 'loading'; attempt++) {
       await pause(1)
     }
@@ -206,6 +206,29 @@ test('ACP 会话经 DSH 普通输入发送，实时记录与旧 CLI 历史共用
   assert.equal(calls.filter(([path]) => path.endsWith('/sessions')).length, 1)
   await aggregate.sessions.refresh()
   assert.equal(row().updatedAt, Date.parse(updatedAt))
+})
+
+test('增量追加保留已完成轮次的事件身份，同一轮分片与整体替换的结果一致', async t => {
+  const { aggregate, emit } = await fixture(t)
+  const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })
+  t.after(() => reference.release())
+  const earlier = [update('user_message_chunk', 'prior', true), update('agent_message_chunk', 'old', true), done('end_turn')]
+  const recent = [{ kind: 'prompt', requestId: 'r', time: 1002, content: [{ type: 'text', text: 'current' }] },
+    update('agent_message_chunk', 'next')]
+  await emit([...earlier, ...recent], 'running')
+  const { eventSource } = await reference.ready
+  const entries = () => eventSource.getSnapshot().entries
+  const first = entries()[0]
+  const tail = [update('agent_message_chunk', ' chunk'), done('end_turn')]
+  await emit(tail, 'idle', { from: 5, baseRevision: 1 }, 'delta')
+  const merged = entries()
+  assert.equal(merged.at(-1).event.type, 'turn/end')
+  assert.equal(merged.findLast(row => row.event.type === 'assistant/message').event.data.message.content[0].text, 'next chunk')
+  assert.strictEqual(first, merged[0])
+  await emit([...earlier, ...recent, ...tail], 'idle')
+  assert.deepEqual(entries(), merged)
+  await emit(earlier, 'idle')
+  assert.equal(entries().filter(row => row.event.type === 'turn/start').length, 1)
 })
 
 test('ACP 来源转发权限、配置与取消，并允许同一原生会话继续', async t => {

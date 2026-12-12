@@ -11,7 +11,7 @@ function parts(entry) {
 }
 
 /** 用 DSH 现有图片缓存解码内联内容。只为当前快照保留引用，相同位置内容变化时重新解码。 */
-export async function acpAttachments(log, queue, signal, previous) {
+export async function acpAttachments(log, queue, signal, previous, from = 0) {
   const pending = []
   function collect(id, entry) {
     const content = parts(entry)
@@ -19,9 +19,14 @@ export async function acpAttachments(log, queue, signal, previous) {
     pending.push(readInlineUserImages(id, content.map(part => part.type === 'image'
       ? { type: 'image', url: 'data:' + part.mimeType + ';base64,' + part.data } : part), signal, previous))
   }
-  log.forEach((entry, index) => collect('acp:' + index, entry))
+  for (let index = from; index < log.length; index++) collect('acp:' + index, log[index])
   for (const entry of queue) collect('queue:' + entry.requestId, entry)
-  return new Map((await Promise.all(pending)).flat().filter(Boolean))
+  const images = new Map()
+  if (from) for (const [id, image] of previous) {
+    if (id.startsWith(inlineAttachmentId('acp', ''))) images.set(id, image)
+  }
+  for (const row of (await Promise.all(pending)).flat()) if (row) images.set(...row)
+  return images
 }
 
 export function contentBlocks(entry, key, attachments) {

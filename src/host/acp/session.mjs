@@ -340,11 +340,12 @@ export class AcpSession {
   #start(entry) {
     this.info = { ...this.info, blank: false }
     this.#error = undefined
-    this.#appendTurnActivity({ kind: 'prompt', ...entry })
     if (entry.rejected) {
       this.#receipts.set(entry.requestId, contentDigest(entry.content))
-      delete entry.rejected
+      const { rejected, ...retry } = entry
+      entry = retry
     }
+    this.#appendTurnActivity({ kind: 'prompt', ...entry })
     this.#queue.paused = false
     const running = { cancelling: false, entry, start: this.#log.length - 1 }
     this.#running = running
