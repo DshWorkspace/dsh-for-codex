@@ -11,6 +11,7 @@ const { name } = JSON.parse(await readFile(new URL('../package.json', import.met
 const scheduleFork = new URL('../forks/dsh-schedule-for-codex/', import.meta.url)
 const scheduleLicense = (await readFile(new URL('LICENSE', scheduleFork), 'utf8')).trimEnd()
 const clientLicenses = await Promise.all([
+  '@deepseek-ai/dsh-client-ui-approval', '@deepseek-ai/dsh-client-ui-chat',
   '@deepseek-ai/dsh-client-ui-conversation', '@deepseek-ai/dsh-client-ui-session-status',
   '@deepseek-ai/dsh-client-ui-message-feedback', '@deepseek-ai/dsh-client-ui-tool', '@deepseek-ai/dsh-client-ui-trajectory',
   '@tanstack/react-virtual', '@tanstack/virtual-core',

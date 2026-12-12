@@ -1,3 +1,4 @@
+import actionStyles from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/MessageIconActions.module.css'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { Button, IconClockOutlineRegular, Modal, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useState } from 'react'
@@ -23,11 +24,6 @@ const labels = {
   },
 }
 
-function matchNativeActionStyle(button) {
-  const copy = button?.closest('[data-clock="end"]')?.querySelector('button')
-  if (copy && copy !== button) button.className = copy.className
-}
-
 function TurnRevert({ messageId, useSession, requestRevert, acp, t }) {
   const paginated = useSession(state => state.historyMode === 'paginated' && !state.subagent)
   const unavailable = useSession(({ live, canAcceptDirectInput, running, openState }) => {
@@ -37,7 +33,7 @@ function TurnRevert({ messageId, useSession, requestRevert, acp, t }) {
   })
   if (acp ? unavailable || !acp.finishedTurnOfReply(messageId) : !paginated) return null
   return <Tooltip label={t(unavailable ?? 'revert')} side="bottom" openOnClick={Boolean(unavailable)}>
-    <button type="button" ref={matchNativeActionStyle} aria-label={t('revert')} aria-disabled={Boolean(unavailable) || undefined}
+    <button type="button" className={actionStyles.action} aria-label={t('revert')} aria-disabled={Boolean(unavailable) || undefined}
       data-unavailable={Boolean(unavailable) || undefined} onClick={unavailable ? undefined : () => requestRevert(messageId)}>
       <IconClockOutlineRegular />
     </button>

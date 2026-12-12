@@ -1,3 +1,5 @@
+import message from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/MessageItem.module.css'
+import actionStyles from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/MessageIconActions.module.css'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { Button, IconEditOutlineRegular, IconGoalOutlineRegular, InlineEditor, Modal, Tooltip, writeClipboard } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
@@ -8,12 +10,6 @@ const locale = 'codex.message.edit'
 const chatNode = 'conversation.chat.node'
 const historyContent = 'conversation.chat.user.content'
 const overlay = 'shell.overlay'
-const editLayout = { display: 'grid', gap: '8px', width: 'min(100%, 38rem)' }
-const editFooter = { display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }
-const editControls = { display: 'flex', alignItems: 'center', gap: '6px', marginInlineStart: 'auto' }
-const editWarning = { color: 'var(--dsw-alias-label-secondary)', fontSize: 'var(--dsh-content-font-size-secondary, 13px)' }
-const goalMarkerStyle = { display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-  width: 'calc(28px + var(--dsh-content-font-delta, 0px))', height: '100%', color: 'var(--dsw-alias-label-tertiary)' }
 const labels = {
   zh: { edit: '编辑消息', cancel: '取消', send: '发送', sending: '正在发送…',
     warning: '发送会替换这一轮及之后的对话记录。', unarchiveWarning: '发送会取消归档，并替换这一轮及之后的对话记录。',
@@ -98,12 +94,12 @@ function EditableUserMessage({ Native, session, threadId, reportFailure, tEdit, 
     const originalWithAttachments = { ...input, content: { ...input.content, text: '', extraBlocks: [] } }
     return <>
       {renderFactorySlot(name, originalWithAttachments, ...args)}
-      <div style={editLayout} data-codex-unsaved-edit data-codex-pending-edit={saving || undefined}>
+      <div className={message.userRow} data-codex-unsaved-edit data-codex-pending-edit={saving || undefined}>
         <InlineEditor label={t('edit')} value={draft} onChange={value => { if (!saving) setDraft(value) }}
           onSave={send} onCancel={cancel} />
-        <div style={editFooter}>
-          <small style={editWarning}>{t(archived ? 'unarchiveWarning' : 'warning')}</small>
-          <div style={editControls}>
+        <div className={message.attachmentRow}>
+          <small className={message.referenceSummary}>{t(archived ? 'unarchiveWarning' : 'warning')}</small>
+          <div className={message.attachmentRow}>
             <Button size="sm" variant="ghost" disabled={saving} onClick={cancel}>{t('cancel')}</Button>
             <Button size="sm" variant="primary" disabled={!canSend} onClick={send}>{t(saving ? 'sending' : archived ? 'unarchiveAndSend' : 'send')}</Button>
           </div>
@@ -117,10 +113,10 @@ function EditableUserMessage({ Native, session, threadId, reportFailure, tEdit, 
     <Native {...props} renderFactorySlot={renderContent} />
     {chrome && !editing && createPortal(<>
       {goalMessage && <Tooltip label={t('sentAsGoal')} side="bottom">
-        <span role="img" aria-label={t('sentAsGoal')} style={goalMarkerStyle}><IconGoalOutlineRegular size={15} aria-hidden /></span>
+        <span role="img" aria-label={t('sentAsGoal')} className={actionStyles.endInfo}><IconGoalOutlineRegular size={15} aria-hidden /></span>
       </Tooltip>}
       {source && <Tooltip label={t('edit')} side="bottom">
-        <button type="button" className={chrome.querySelector('button')?.className} aria-label={t('edit')} disabled={!editable}
+        <button type="button" className={actionStyles.action} aria-label={t('edit')} disabled={!editable}
           onClick={() => { headAtEdit.current = session.rewindHistory ? source.beforeTurnId : source.headTurnId; setDraft(source.text) }}><IconEditOutlineRegular /></button>
       </Tooltip>}
     </>, chrome)}

@@ -1,3 +1,5 @@
+import approval from '@deepseek-ai/dsh-client-ui-approval/src/client/ApprovalPanel.module.css'
+import context from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/ContextBody.module.css'
 import { Button, Modal, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { useRef, useState, useSyncExternalStore } from 'react'
@@ -32,9 +34,6 @@ const labels = {
     'decline.continue': 'No, continue without running it', cancel: 'Cancel turn and give new instructions',
   },
 }
-const cardWidth = { width: '100%', maxWidth: 'var(--dsh-chat-content-width, 48rem)', marginInline: 'auto', boxSizing: 'border-box' }
-const actionRow = { ...cardWidth, display: 'flex', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 8, padding: '8px 16px' }
-
 function adaptNativeChoiceLabels(ctx) {
   const available = createSnapshotStore(false)
   ctx.effect(() => {
@@ -93,16 +92,16 @@ function ApprovalRequestDetail({ request, t }) {
     request.grantRoot && t('root', { path: request.grantRoot }),
     permissions?.network?.enabled && t('networkAccess'),
   ].filter(Boolean)
-  return <div style={{ display: 'grid', gap: 6, overflowWrap: 'anywhere' }}>
-    {request.command && <code style={{ whiteSpace: 'pre-wrap' }}>{request.command}</code>}
-    {entries.map((entry, index) => <div key={index} style={{ whiteSpace: 'pre-wrap' }}>{entry}</div>)}
+  return <div className={approval.command}>
+    {request.command && <code className={context.text}>{request.command}</code>}
+    {entries.map((entry, index) => <div key={index} className={context.text}>{entry}</div>)}
     {paths.length > 0 && <details open><summary>{t('filesystem')}</summary>
       {paths.map((path, index) => <div key={index}>{path}</div>)}
     </details>}
     {request.kind === 'file-change' && (request.changes?.length ? request.changes.map(({ path, kind, diff }, index) => {
       const destination = kind.type === 'update' && kind.move_path
       const title = t(destination ? 'change.move' : `change.${kind.type}`, { path, destination })
-      return <details key={index}><summary>{title}</summary><pre style={{ whiteSpace: 'pre-wrap' }}>{diff}</pre></details>
+      return <details key={index}><summary>{title}</summary><pre className={context.text}>{diff}</pre></details>
     }) : <div>{t('snapshotPending')}</div>)}
   </div>
 }
@@ -112,20 +111,18 @@ function NativeApprovalDetail({ callId, useProjection, t }) {
   return request && <ApprovalRequestDetail request={request} t={t} />
 }
 
+/** ACP 的自定义选项及 Codex 扩展审批沿用原生审批卡的结构、滚动区和按钮行。 */
 export function ApprovalFallback({ request, pending, t, children }) {
-  return <div data-codex-approval-fallback="" aria-busy={pending} style={{ ...cardWidth,
-    overflow: 'hidden', border: '1px solid var(--dsw-alias-state-warn-secondary)', borderRadius: 'var(--dsw-radius-xl)',
-    background: 'var(--dsw-specific-input-major)', boxShadow: 'var(--dsw-shadow-lv2)',
-  }}>
-    <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 16px', fontSize: 13,
-      background: 'var(--dsw-alias-state-warn-tertiary)', color: 'var(--dsw-alias-state-warn-primary)',
-    }}><StateDot state={pending ? 'ongoing' : 'warning'} />{t('waiting')}</div>
-    <div style={{ display: 'grid', gap: 8, maxHeight: 'var(--dsh-composer-text-max-height, 45vh)', overflowY: 'auto', padding: '12px 16px 4px' }}>
-      <strong>{t(request.kind)}</strong>
-      {request.reason && <div>{request.reason}</div>}
-      <ApprovalRequestDetail request={request} t={t} />
+  return <div className={approval.root} data-codex-approval-fallback="" aria-busy={pending}>
+    <div className={`${approval.card} ${approval.withSubject}`}>
+      <div className={approval.strip}><StateDot state={pending ? 'ongoing' : 'warning'} />{t('waiting')}</div>
+      <div className={approval.body} data-approval-scroll="" role="group" aria-label={t(request.kind)} tabIndex={0}>
+        <div className={approval.headline}>{t(request.kind)}</div>
+        {request.reason && <div className={approval.description}>{request.reason}</div>}
+        <ApprovalRequestDetail request={request} t={t} />
+      </div>
+      <div className={approval.actionRow}>{children}</div>
     </div>
-    <div style={actionRow}>{children}</div>
   </div>
 }
 
@@ -174,7 +171,7 @@ function ApprovalCard({ request, renderFactorySlot, nativeLabels, t }) {
       ...(sessionAllow && { onAlways: () => decide(sessionAllow) }),
       ...(hasNativeLabels && { codexChoiceLabels: { reject: label(deny), allowAlways: label('acceptForSession') } }),
     }, { fallback }) : fallback}
-    {otherDecisions.length > 0 && <div style={actionRow}>{buttons(otherDecisions)}</div>}
+    {otherDecisions.length > 0 && <div className={`${approval.actionRow} ${approval.heading}`}>{buttons(otherDecisions)}</div>}
     {error && <p role="alert">{error}</p>}
   </section>
 }

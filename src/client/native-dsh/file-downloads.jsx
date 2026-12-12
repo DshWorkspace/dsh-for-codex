@@ -1,5 +1,5 @@
-const linksStyle = { display: 'flex', gap: '4px 12px', justifyContent: 'flex-end', flexWrap: 'wrap',
-  fontSize: 'var(--dsh-content-font-size-secondary, 13px)' }
+import message from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/MessageItem.module.css'
+
 const locale = 'codex.file.download'
 const labels = { zh: { download: '下载 {name}' }, en: { download: 'Download {name}' } }
 const userContent = 'conversation.chat.user.content'
@@ -8,7 +8,7 @@ const userContent = 'conversation.chat.user.content'
 export function FileDownloads({ files, label }) {
   const linked = files.filter(file => file?.downloadUrl)
   if (!linked.length) return null
-  return <div style={linksStyle}>
+  return <div className={`${message.attachmentRow} ${message.referenceSummary}`}>
     {linked.map((file, index) => <a key={file.downloadUrl + ':' + index}
       href={new URL(file.downloadUrl, document.baseURI).href} download={file.name}>{label(file.name)}</a>)}
   </div>
