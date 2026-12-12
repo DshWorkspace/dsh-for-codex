@@ -10,6 +10,7 @@ import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { setTimeout as delay } from 'node:timers/promises'
 import { WebSocketServer } from 'ws'
+import { createLiveTranscript } from '../src/client/native-chat/live.js'
 import { readCodex } from '../src/host/app-server.mjs'
 import { createConversationActionRoute } from '../src/host/conversation-actions.mjs'
 import { createHistoryRoutes } from '../src/host/history.mjs'
@@ -3972,6 +3973,54 @@ test('分页历史 WAL 只唤醒检查点变动的会话，rollout 单独推送�
 
   await appendFile(join(directory, `${threads[0]}.jsonl`), event('event_msg', { type: 'thread_rolled_back', num_turns: 1 }))
   assert.deepEqual(await frame(readers[0]), { type: 'rollout-facts', contextPressure: null, turnWorkingDirectories: { round: null } })
+})
+
+test('长轮次重连时按原生顺序补齐多页活动和摘要里的回复，再确认未读', { timeout: 5000 }, async t => {
+  const turnId = 'long'
+  const ask = { id: 'ask', type: 'userMessage', content: [{ type: 'text', text: '检查结果' }] }
+  const command = { id: 'command', type: 'commandExecution', status: 'completed' }
+  const progress = { id: 'progress', type: 'agentMessage', text: '正在验证', phase: 'commentary', completedAtMs: 1 }
+  const answer = { id: 'answer', type: 'agentMessage', text: '验证通过', phase: 'final_answer', completedAtMs: 2 }
+  const late = { id: 'late', type: 'subAgentActivity', kind: 'completed', agentThreadId: 'child' }
+  const items = [ask, command, progress, answer, late]
+  const rows = items.map(item => ({ turnId, item }))
+  const readState = { firstUnread: { type: 'turn', turnId }, revision: 'done' }
+  const { get } = await fakeCodex(t, {
+    'thread/read': () => ({ result: { thread: { id: 'root', historyMode: 'paginated' }, readState } }),
+    'thread/turns/list': ({ itemsView }) => ({ result: { data: [{ id: turnId, status: 'completed', itemsView,
+      items: itemsView === 'summary' ? [ask, answer] : [] }] } }),
+    'thread/items/list': ({ turnId, limit, sortDirection, cursor }) => {
+      if (turnId) return { result: { data: rows.slice(0, limit), nextCursor: 'more' } }
+      if (sortDirection === 'desc') return { result: { data: rows.slice(-1), backwardsCursor: 'end' } }
+      return { result: cursor === 'saved' ? { data: rows.slice(1, 3), nextCursor: 'page-2' } : { data: rows.slice(3) } }
+    },
+  })
+  assert.equal((await postCodex(get, 'history-preferences', { firstItems: 2 })).status, 200)
+  // 首次打开没有旧缓存，仍要立即展示摘要里的回复。
+  const fresh = (await get('/api/codex/watch?threadId=root')).body.getReader()
+  t.after(() => fresh.cancel())
+  const opening = JSON.parse((await readSseFrame(fresh)).slice(6))
+  assert.deepEqual(opening.page.data[0].items, [ask, answer])
+  assert.deepEqual(opening.readState, readState)
+
+  const transcript = createLiveTranscript()
+  transcript.reconcile({ id: turnId, status: 'inProgress', items: [ask, command] })
+  const reader = (await get('/api/codex/watch?threadId=root&itemCursor=saved')).body.getReader()
+  t.after(() => reader.cancel())
+  const snapshot = JSON.parse((await readSseFrame(reader)).slice(6))
+  assert.equal(snapshot.page.data[0].itemsView, 'summary')
+  transcript.reconcile(snapshot.page.data[0])
+  for (;;) {
+    const frame = await readSseFrame(reader)
+    if (frame.startsWith('id: end\n')) break
+    const change = JSON.parse(frame.slice(6))
+    assert.equal(change.type, 'change')
+    transcript.reconcile(change.turn, change.items)
+  }
+  assert.deepEqual(transcript.getTurn(turnId).items.map(item => item.id), items.map(item => item.id))
+  assert.equal(snapshot.readState, undefined)
+  assert.equal(JSON.parse((await readSseFrame(reader)).slice(6)).type, 'history-details-changed')
+  assert.deepEqual(JSON.parse((await readSseFrame(reader)).slice(6)), { type: 'reading-receipt', readState })
 })
 
 test('SSE 重连沿用先前的条目游标，回放初始快照之外的较早活动', { timeout: 5000 }, async t => {

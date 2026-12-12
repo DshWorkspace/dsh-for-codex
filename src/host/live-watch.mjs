@@ -401,19 +401,31 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
             const itemHead = thread.historyMode === 'paginated' ? await readItemTail(connection.request, threadId, true) : undefined
             const itemCursor = itemHead?.cursor
             const fromCursor = !replace && itemCursor && resumeCursor ? resumeCursor : itemCursor
+            const replaying = fromCursor !== itemCursor
             const preferences = await readPreferences?.().catch(() => defaultHistoryPreferences)
             const page = preferences ? await readOpeningHistory(connection.request, thread, sqliteHome, preferences,
-              fromCursor === itemCursor ? itemHead : undefined)
+              replaying ? undefined : itemHead)
               : await readThreadTurns(connection.request, { threadId, limit: 25, sortDirection: 'desc', itemsView: 'full' })
-            const anchor = fromCursor === itemCursor && itemHead ? { turnId: itemHead.turnId, itemId: itemHead.itemId } : undefined
+            if (replaying) {
+              // 摘要只确定了轮首输入的位置。若先把结尾回复放入缓存，后续按 ID 去重就无法恢复原生顺序。
+              for (const turn of page.data) {
+                if (turn.itemsView === 'summary') turn.items = turn.items[0]?.type === 'userMessage' ? [turn.items[0]] : []
+              }
+              // 等回放完成再让浏览器定位未读消息，避免用缓存里的旧回复确认新回执。
+              if (readState?.firstUnread) {
+                pendingReadState = readState
+                readState = undefined
+              }
+            }
+            const anchor = !replaying && itemHead ? { turnId: itemHead.turnId, itemId: itemHead.itemId } : undefined
             tail = createHistoryTail(connection.request, thread, page, fromCursor, anchor)
             awaitingPreview = !thread.name && !thread.preview
             const writing = writeHistory(encodeFrame({ type: 'snapshot', page, status: thread.status, readState, historyMode: thread.historyMode,
               planMode: readDraftPlanMode?.(threadId), goal,
               selection: modelSelectionOf(thread), canAcceptDirectInput: thread.canAcceptDirectInput, archived: thread.archived,
               mode, preferences, ...(!awaitingPreview && { threadSummary: thread }), ...(replace && { replace: true }) }))
-            if (fromCursor === itemCursor) checkpoint(itemCursor)
-            else wake()
+            if (replaying) wake()
+            else checkpoint(itemCursor)
             questionObserver?.update(thread.status)
             while (pendingNotifications.length) {
               const { message, bytes } = takeNotification()
