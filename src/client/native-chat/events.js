@@ -356,6 +356,7 @@ function turnEvents(turn, number, {
     emit('turn/end', milliseconds(turn.completedAt) ?? lastTime, {
       ...turnIdentity,
       reason: turnEndReason(turn),
+      ...(turn.durationMs != null && { codexDurationMs: turn.durationMs }),
       ...(goalCompletion && { codexGoalCompletion: goalCompletion }),
       ...(turn.error && { codexError: turn.error }),
     })

@@ -1,0 +1,73 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { registerHooks } from 'node:module'
+import test from 'node:test'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { transformSync } from 'esbuild'
+import { updateCodexStats } from '../src/client/native-dsh/rollout-projection.js'
+
+// 用实际 DSH 底栏与轮尾组件验证数据契约。仅替换依赖浏览器的基础控件。
+const primitives = `
+  export const IconGaugeOutlineRegular = 'i', IconDatabaseOutlineRegular = 'i',
+    IconBranchOutlineRegular = 'i', IconCheckOutlineRegular = 'i', IconCopyOutlineRegular = 'i'
+  export const Tooltip = props => props.children, useDismissOnOutsidePointer = () => {}, useClipboardCopy = () => ({})
+`
+const hook = registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === '@deepseek-ai/dsh-client-ui-primitives') {
+      return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(primitives) }
+    }
+    return next(specifier, context)
+  },
+  load(url, context, next) {
+    if (url.endsWith('.module.css')) return { format: 'module', shortCircuit: true, source: 'export default {}' }
+    const loader = /\.(jsx|tsx|ts)$/.exec(url)?.[1]
+    if (!loader) return next(url, context)
+    const { code } = transformSync(readFileSync(new URL(url), 'utf8'), { loader, jsx: 'automatic' })
+    return { format: 'module', shortCircuit: true, source: code }
+  },
+})
+const { installPerformanceUsage } = await import('../src/client/native-dsh/performance-usage.jsx')
+const { ActivityPill, UsagePill } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/StatsPills.tsx')
+const { TurnTailNodeView } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnTailNodeView.tsx')
+const { zh } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/locale.ts')
+const { zh: common } = await import('@deepseek-ai/dsh-client-locale/src/locales/zh.ts')
+hook.deregister()
+
+test('DSH 简洁与详细模式显示各自的读数，其他来源保留原生速度和轮尾', () => {
+  const activity = { options: { id: 'activity' }, inject: () => ({}), component: ActivityPill }
+  const usage = { options: { id: 'usage' }, inject: () => ({}), component: UsagePill }
+  const tail = { options: { key: 'turn-tail' }, inject: () => ({}), component: TurnTailNodeView }
+  const text = dict => (key, values) => dict[key].replace(/\{(\w+)\}/g, (_, name) => values[name])
+  let copy
+  installPerformanceUsage({
+    effect: install => install(), on: () => () => {},
+    locale: { register: (_, labels) => { copy = labels.zh }, bind: () => text(copy) },
+    slots: { entries: slot => slot === 'conversation.composer.dock' ? [activity, usage] : [tail] },
+  }, id => id === 'codex')
+  const turn = { start: { data: { codexTurnId: 'answer' } } }
+  const node = { location: { kind: 'turn', turn }, data: { turn: 1, seq: 10,
+    closing: { finalNode: { messageId: 'reply', seq: 9 }, blocks: [{ kind: 'text', text: 'OK' }] } } }
+  const tokenUsage = { uncachedInputTokens: 20, cacheReadTokens: 70, cacheWriteTokens: 10, outputTokens: 40, totalTokens: 140 }
+  const projections = {
+    tokenUsage, sessionStats: { turns: 1, steps: 1, decodeMs: 1000, decodeTokens: 99 },
+    codexStats: updateCodexStats(undefined, { answer: { calls: 2, durationMs: 4000, ttftMs: 250, usage: tokenUsage } }),
+  }
+  const render = (entry, mode, id = 'codex') => renderToStaticMarkup(createElement(entry.component, {
+    ...entry.inject(id), t: text({ ...common, ...zh }), node, renderSlot: () => null, useAccess: () => false,
+    useChat: select => select({ legacy: { nodes: [] }, locations: { getTurn: () => [] }, timeline: { turnOrder: [1] } }),
+    useProjection: (key, select = value => value) => select(projections[key]), usePerformanceUsage: select => select(mode),
+  }))
+  assert.match(render(activity, 'detailed'), /1 轮 · 2 次调用.*整轮 10 tok\/s/)
+  assert.match(render(usage, 'compact'), /缓存命中 70%/)
+  assert.match(render(usage, 'detailed'), /140 tok/)
+  assert.match(render(tail, 'detailed'), /首 Token 250毫秒.*整轮均速 10 tok\/s.*用量 140 tok/)
+  assert.doesNotMatch(render(tail, 'compact'), /首 Token|用量/)
+  assert.match(render(activity, 'compact', 'native'), /99 tok\/s/)
+  assert.doesNotMatch(render(tail, 'detailed', 'native'), /首 Token|用量/)
+  node.location.turn = { start: { data: { codexTurnId: 'legacy' } }, end: { data: { codexDurationMs: 7200 } } }
+  const legacy = render(tail, 'detailed')
+  assert.match(legacy, /本轮耗时 7.2秒/)
+  assert.doesNotMatch(legacy, /首 Token|用量|tok\/s/)
+})

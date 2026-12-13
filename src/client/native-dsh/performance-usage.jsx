@@ -1,0 +1,111 @@
+import { IconGaugeOutlineRegular, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import { TurnUsagePanel } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnUsagePanel.tsx'
+import { formatDuration } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/StatsPills.tsx'
+import { formatTokensPerSecond } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/message-chrome.ts'
+import { formatExactTokens } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/token-format.ts'
+import pill from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnUsagePanel.module.css'
+import { adaptSlot } from './slot-adapter.js'
+
+const locale = 'codex.performance'
+const dock = 'conversation.composer.dock'
+const labels = {
+  zh: {
+    counts: '{turns} 轮 · {steps} 次调用', turns: '{turns} 轮', duration: '累计轮次耗时',
+    ttft: '平均首 Token 延迟', speed: '整轮均速（含工具和等待）', rate: '整轮 {rate}',
+    turnDuration: '本轮耗时 {duration}', turnTtft: '首 Token {duration}', turnRate: '整轮均速 {rate}（含工具和等待）',
+  },
+  en: {
+    counts: '{turns} turns · {steps} calls', turns: '{turns} turns', duration: 'Total turn time',
+    ttft: 'Average turn TTFT', speed: 'Turn rate including tools and waits', rate: 'Overall {rate}',
+    turnDuration: 'Turn time {duration}', turnTtft: 'TTFT {duration}', turnRate: '{rate} including tools and waits',
+  },
+}
+
+function SessionActivity({ Native, label, useProjection, t, ...props }) {
+  const stats = useProjection('codexStats')
+  if (!stats) return null
+  // 原生组件按模型步骤命名时间字段。只在这个组件内适配整轮读数和文案，
+  // 避免其他统计消费者把工具等待算成模型解码时间。
+  const display = {
+    turns: stats.byTurn.size, steps: stats.calls || stats.byTurn.size,
+    llmMs: stats.durationMs, toolMs: 0, ttftMs: stats.ttftMs, ttftSteps: stats.ttftTurns,
+    decodeMs: stats.timedMs, decodeTokens: stats.timedTokens,
+  }
+  function activityText(key, values) {
+    if (key === 'stats.counts') return label(stats.calls ? 'counts' : 'turns', values)
+    if (key === 'stats.dialog.llmTime') return label('duration')
+    if (key === 'stats.dialog.ttft') return label('ttft')
+    if (key === 'stats.dialog.speed') return label('speed')
+    if (key === 'message.tokensPerSecond') return label('rate', { rate: t(key, values) })
+    return t(key, values)
+  }
+  return <Native {...props} t={activityText} useProjection={key => key === 'sessionStats' ? display : useProjection(key)} />
+}
+
+function SessionUsage({ Native, t, ...props }) {
+  const reasoning = props.useProjection('tokenUsage', usage => usage?.reasoningTokens)
+  function usageText(key, values) {
+    if (key !== 'message.turnUsage.output' || reasoning == null) return t(key, values)
+    const tokens = t('message.turnUsage.count', { count: formatExactTokens(reasoning, t) })
+    return t(key) + t('message.turnUsage.reasoning', { tokens })
+  }
+  return <Native {...props} t={usageText} />
+}
+
+function TurnTiming({ durationMs, ttftMs, usage, label, t }) {
+  const duration = durationMs != null && formatDuration(durationMs, t)
+  const first = ttftMs != null && label('turnTtft', { duration: t('duration.milliseconds', { milliseconds: ttftMs }) })
+  const text = [
+    duration && label('turnDuration', { duration }), first,
+    durationMs > 0 && usage && label('turnRate', {
+      rate: t('message.tokensPerSecond', { tps: formatTokensPerSecond(usage.outputTokens * 1000 / durationMs) }),
+    }),
+  ].filter(Boolean).join(' · ')
+  return <Tooltip label={text} openOnClick>
+    <button type="button" className={pill.trigger} aria-label={text}>
+      <IconGaugeOutlineRegular />
+      <span className={pill.label}>{duration || first}</span>
+    </button>
+  </Tooltip>
+}
+
+function TurnPerformance({ Native, label, node, renderSlot, ...props }) {
+  const turnId = node.location.turn?.start?.data.codexTurnId
+  const stats = props.useProjection('codexStats', value => value?.byTurn.get(turnId))
+  const detailed = props.usePerformanceUsage(mode => mode === 'detailed')
+  // 原生历史可能比 rollout 更早返回结束时间，也可能是唯一可用的计时来源。
+  const durationMs = stats?.durationMs ?? node.location.turn?.end?.data.codexDurationMs
+  const timed = durationMs != null || stats?.ttftMs != null
+  if (!detailed || (!timed && !stats?.usage)) return <Native {...props} node={node} renderSlot={renderSlot} />
+  // 轮次用量没有可靠的逐消息归属。直接交给原生轮尾面板，不伪造助手消息或流片段。
+  const usage = stats?.usage
+  const view = usage ? { ...node, data: { ...node.data, tokenUsage: usage } } : node
+  const slot = node.data.closing?.finalNode.messageId ? 'conversation.chat.assistant-actions' : 'conversation.chat.turnTail'
+  function renderWithTiming(name, owner, ...args) {
+    const children = renderSlot(name, owner, ...args)
+    if (name !== slot) return children
+    return <>{children}
+      {timed && <TurnTiming durationMs={durationMs} ttftMs={stats?.ttftMs} usage={usage} label={label} t={props.t} />}
+      {!node.data.closing && usage && <TurnUsagePanel usage={usage} t={props.t} />}
+    </>
+  }
+  return <Native {...props} node={view} renderSlot={renderWithTiming} />
+}
+
+/** 只改 Codex 会话的底栏和轮次尾部。两处共用 DSH 的「性能与用量」偏好。 */
+export function installPerformanceUsage(ctx, ownsSession) {
+  ctx.effect(() => ctx.locale.register(locale, labels))
+  const label = ctx.locale.bind(locale)
+  for (const [slot, match, Component] of [
+    [dock, entry => entry.options.id === 'activity', SessionActivity],
+    [dock, entry => entry.options.id === 'usage', SessionUsage],
+    ['conversation.chat.node', entry => entry.options.key === 'turn-tail', TurnPerformance],
+  ]) {
+    adaptSlot(ctx, slot, match, (inject, Native) => ({
+      inject: (id, ...args) => ({ ...inject(id, ...args), codexPerformance: ownsSession(id) }),
+      component: ({ codexPerformance, ...props }) => codexPerformance
+        ? <Component {...props} Native={Native} label={label} />
+        : <Native {...props} />,
+    }))
+  }
+}

@@ -156,6 +156,50 @@ test('上下文表采用原生上次上下文总量和窗口容量', async t => 
   assert.deepEqual((await reader.read()).contextPressure, { pressureTokens: 5000, contextWindow: 20000 })
 })
 
+test('累计用量按轮拆分，重复快照、迟到计时和回退只推送变化的轮次', async t => {
+  await mkdir('.runtime', { recursive: true })
+  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'usage-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'native.jsonl')
+  const event = (type, fields) => JSON.stringify({ type: 'event_msg', payload: { type, ...fields } }) + '\n'
+  const usage = (input, read, write, output, reasoning) => ({
+    input_tokens: input, cached_input_tokens: read, cache_write_input_tokens: write,
+    output_tokens: output, reasoning_output_tokens: reasoning, total_tokens: input + output,
+  })
+  const tokens = (total, last = total) => event('token_count', { info: {
+    total_token_usage: total, last_token_usage: last, model_context_window: 8000,
+  } })
+  const first = tokens(usage(100, 60, 10, 25, 7))
+  const next = tokens(usage(300, 210, 20, 60, 17), usage(200, 150, 10, 35, 10))
+  await writeFile(path, event('task_started', { turn_id: 'a' }) + first + first + next)
+  const facts = createRolloutFacts(path, t.signal)
+  const read = () => facts.read({ changesOnly: true })
+  const total = { uncachedInputTokens: 70, cacheReadTokens: 210, cacheWriteTokens: 20,
+    outputTokens: 60, reasoningTokens: 17, totalTokens: 360 }
+  assert.deepEqual(await read(), {
+    tokenUsage: total, contextPressure: { pressureTokens: 235, contextWindow: 8000 },
+    turnStats: { a: { calls: 2, usage: total } },
+  })
+  await appendFile(path, event('task_started', { turn_id: 'b' }) + next + event('token_count', { info: null }))
+  assert.equal(await read(), null)
+  await appendFile(path, tokens(usage(550, 260, 20, 70, 20), usage(250, 50, 0, 10, 3)))
+  const partial = await read()
+  const second = { calls: 1, usage: { uncachedInputTokens: 200, cacheReadTokens: 50, cacheWriteTokens: 0,
+    outputTokens: 10, reasoningTokens: 3, totalTokens: 260 } }
+  assert.deepEqual(partial.turnStats, { b: second })
+  assert.equal(partial.tokenUsage.totalTokens, 620)
+  await appendFile(path, event('task_complete', { turn_id: 'a', duration_ms: 1500, time_to_first_token_ms: 0 }))
+  assert.deepEqual(await read(), { turnStats: { a: { calls: 2, usage: total, durationMs: 1500, ttftMs: 0 } } })
+  await appendFile(path, event('turn_aborted', { turn_id: 'b', duration_ms: 2100 }))
+  assert.deepEqual(await read(), { turnStats: { b: { ...second, durationMs: 2100 } } })
+  await appendFile(path, event('thread_rolled_back', { num_turns: 1 }))
+  assert.deepEqual(await read(), {
+    tokenUsage: total, contextPressure: { pressureTokens: 235, contextWindow: 8000 }, turnStats: { b: null },
+  })
+  await writeFile(path, event('task_started', { turn_id: 'other' }))
+  assert.deepEqual(await read(), { tokenUsage: null, contextPressure: null, turnStats: { a: null } })
+})
+
 test('读取文件状态期间取消 rollout 扫描会安全结束', async t => {
   await mkdir('.runtime', { recursive: true })
   const dir = await mkdtemp(join(process.cwd(), '.runtime', 'facts-'))

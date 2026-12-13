@@ -436,6 +436,39 @@ test('保留计划的原生条目身份和正文，供聊天及侧栏共用', as
   assert.equal(await session.readPlanMarkdown('unknown', item.id), undefined)
 })
 
+test('整轮速度按已计时的输出加权，增量替换、回退和重连与已加载的消息窗口无关', async t => {
+  const source = mockTransport(t)
+  const { session, events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const send = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const usage = () => session.projections.faceOf('tokenUsage').getSnapshot()
+  const stats = () => session.projections.faceOf('codexStats').getSnapshot()
+  await send({ type: 'snapshot', mode: 'live', page: { data: [turn('active', 'inProgress', [ask])] } })
+  const messages = events.getSnapshot()
+  const older = { calls: 2, durationMs: 2000, ttftMs: 500, usage: { outputTokens: 80 } }
+  const active = { calls: 1, usage: { outputTokens: 20 } }
+  const tokenUsage = { uncachedInputTokens: 90, cacheReadTokens: 70, cacheWriteTokens: 10, outputTokens: 100 }
+  await send({ type: 'rollout-facts', tokenUsage, turnStats: { older, active, legacy: { durationMs: 3000 } } })
+  assert.deepEqual(usage(), tokenUsage)
+  assert.equal(stats().timedTokens / stats().timedMs * 1000, 40)
+  assert.equal(stats().durationMs, 5000)
+  assert.equal(stats().ttftTurns, 1)
+  const completed = { ...active, durationMs: 8000, ttftMs: 1500 }
+  await send({ type: 'rollout-facts', turnStats: { active: completed } })
+  assert.equal(stats().calls, 3)
+  assert.equal(stats().timedTokens / stats().timedMs * 1000, 10)
+  assert.equal(stats().ttftMs / stats().ttftTurns, 1000)
+  assert.equal(events.getSnapshot(), messages)
+  await send({ type: 'rollout-facts', turnStats: { active: null, legacy: null } })
+  assert.equal(stats().byTurn.size, 1)
+  assert.equal(stats().timedTokens, 80)
+  await source().onopen()
+  assert.equal(stats(), undefined)
+  assert.equal(usage(), undefined)
+  await send({ type: 'rollout-facts', turnStats: { older } })
+  assert.equal(stats().calls, 2)
+  assert.equal(stats().durationMs, 2000)
+})
+
 test('活动轮次显示自己的权限，切换后续权限和重新连接按轮次核对', async t => {
   const source = mockTransport(t)
   const { session } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })

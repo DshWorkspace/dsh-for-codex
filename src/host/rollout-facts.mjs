@@ -6,6 +6,7 @@ import { permissionOf } from '../shared/permissions.js'
 import { planModeOf } from '../shared/plan-mode.js'
 import { goalCommandObjective } from '../shared/user-input.js'
 import { goalCompletion } from '../shared/goal-completion.js'
+import { recordTokenUsage, recordTurnTiming } from './rollout-usage.mjs'
 
 const statuses = new Set(['pending', 'in_progress', 'completed'])
 const userCancelled = /^(?:aborted by user(?: after \d[\d.msµnh ]*)?\.?|Wall time: \d+(?:\.\d+)? seconds\r?\naborted by user)\s*$/i
@@ -44,9 +45,10 @@ export function createRolloutFacts(path, signal, threadId) {
   if (!path || !isAbsolute(path)) return undefined
   const pendingPlans = new Map()
   const pendingToolCalls = new Map()
-  const pendingDirectories = new Map()
-  let turnDirectories
-  let rebuildDirectories = false
+  const pendingTurns = new Map()
+  const turnDirectories = new Map()
+  const turnStats = new Map()
+  let rebuildTurns = false
   let turns = []
   let offset = 0
   let line = ''
@@ -76,7 +78,7 @@ export function createRolloutFacts(path, signal, threadId) {
   }
 
   function consume(text) {
-    if (!/task_started|turn_started|thread_rolled_back|thread_goal_(?:updated|cleared)|UserMessage|plan_update|update_plan|(?:create|update)_goal|function_call_output|token_count|thread_settings_applied|turn_context|custom_tool_call|exec_command|shell_command/.test(text)) return
+    if (!/task_started|turn_started|task_complete|turn_complete|turn_aborted|thread_rolled_back|thread_goal_(?:updated|cleared)|UserMessage|plan_update|update_plan|(?:create|update)_goal|function_call_output|token_count|thread_settings_applied|turn_context|custom_tool_call|exec_command|shell_command/.test(text)) return
     let record
     try { record = JSON.parse(text) } catch { return }
     const value = record.payload
@@ -93,7 +95,7 @@ export function createRolloutFacts(path, signal, threadId) {
       if (owner && typeof value?.cwd === 'string' && isAbsolute(value.cwd)) {
         owner.id ??= turnId
         owner.cwd = value.cwd
-        if (owner.id) pendingDirectories.set(owner.id, owner.cwd)
+        if (owner.id) pendingTurns.set(owner.id, owner)
       }
       const mode = planModeOf(value)
       if (mode) {
@@ -115,6 +117,12 @@ export function createRolloutFacts(path, signal, threadId) {
         }
         pendingPlans.clear()
         pendingToolCalls.clear()
+      } else if (value?.type === 'task_complete' || value?.type === 'turn_complete' || value?.type === 'turn_aborted') {
+        const turn = value.turn_id ? turns.findLast(turn => turn.id === value.turn_id) : turns.at(-1)
+        if (turn?.id) {
+          recordTurnTiming(turn, value)
+          pendingTurns.set(turn.id, turn)
+        }
       } else if (value?.type === 'thread_rolled_back' && Number.isSafeInteger(value.num_turns) && value.num_turns > 0) {
         turns.splice(Math.max(0, turns.length - value.num_turns))
         pendingPlans.clear()
@@ -151,11 +159,16 @@ export function createRolloutFacts(path, signal, threadId) {
           pending.add('todos')
         }
       } else if (value?.type === 'token_count') {
+        const turn = currentTurn()
+        if (recordTokenUsage(turn, value.info, project.tokenUsage())) {
+          pending.add('tokenUsage')
+          if (turn.id) pendingTurns.set(turn.id, turn)
+        }
         const pressureTokens = value.info?.last_token_usage?.total_tokens
         const contextWindow = value.info?.model_context_window
         if (Number.isSafeInteger(pressureTokens) && pressureTokens >= 0 && Number.isSafeInteger(contextWindow) && contextWindow > 0) {
           // Codex 使用上一轮的 total_tokens 作为活跃上下文大小，整个会话的累计用量另有字段。
-          currentTurn().contextPressure = { pressureTokens, contextWindow }
+          turn.contextPressure = { pressureTokens, contextWindow }
           pending.add('contextPressure')
         }
       } else if (value?.type === 'thread_settings_applied') {
@@ -232,6 +245,7 @@ export function createRolloutFacts(path, signal, threadId) {
 
   const project = {
     todos: () => turns.findLast(turn => turn.todos !== undefined)?.todos,
+    tokenUsage: () => turns.findLast(turn => turn.totalUsage)?.totalUsage,
     contextPressure: () => turns.findLast(turn => turn.contextPressure !== undefined)?.contextPressure,
     settingsStamp: () => settingsChanges ? `${generation}:${settingsChanges}` : undefined,
     permission() {
@@ -254,30 +268,30 @@ export function createRolloutFacts(path, signal, threadId) {
 
   function invalidateProjection() {
     for (const key of Object.keys(project)) pending.add(key)
-    rebuildDirectories = true
+    rebuildTurns = true
   }
 
-  function readDirectoryChanges() {
-    if (rebuildDirectories) {
-      pendingDirectories.clear()
-      for (const id of turnDirectories?.keys() ?? []) pendingDirectories.set(id, null)
-      for (const { id, cwd } of turns) {
-        if (id && cwd) pendingDirectories.set(id, cwd)
+  function readTurnChanges(changes) {
+    if (rebuildTurns) {
+      pendingTurns.clear()
+      for (const id of turnDirectories.keys()) pendingTurns.set(id, null)
+      for (const id of turnStats.keys()) pendingTurns.set(id, null)
+      for (const turn of turns) if (turn.id) pendingTurns.set(turn.id, turn)
+      rebuildTurns = false
+    }
+    // 常规追加只核对涉及的轮次。回退和换文件时才重建，向客户端显式发送已删除的键。
+    for (const [key, field, saved] of [['turnWorkingDirectories', 'cwd', turnDirectories], ['turnStats', 'stats', turnStats]]) {
+      const updates = []
+      for (const [id, turn] of pendingTurns) {
+        const value = turn?.[field]
+        if (isDeepStrictEqual(saved.get(id), value)) continue
+        if (value === undefined) saved.delete(id)
+        else saved.set(id, value)
+        updates.push([id, value ?? null])
       }
-      rebuildDirectories = false
+      if (updates.length) changes[key] = Object.fromEntries(updates)
     }
-    if (!pendingDirectories.size) return undefined
-    turnDirectories ??= new Map()
-    const changes = []
-    // 常规追加只核对本批 turn_context 涉及的轮次，回退或换文件时才核对全部目录。
-    for (const [id, cwd] of pendingDirectories) {
-      if (turnDirectories.get(id) === (cwd ?? undefined)) continue
-      if (cwd === null) turnDirectories.delete(id)
-      else turnDirectories.set(id, cwd)
-      changes.push([id, cwd])
-    }
-    pendingDirectories.clear()
-    if (changes.length) return Object.fromEntries(changes)
+    pendingTurns.clear()
   }
 
   async function scan(filePath, changesOnly) {
@@ -323,11 +337,11 @@ export function createRolloutFacts(path, signal, threadId) {
         changes[key] = value ?? null
       }
       pending.clear()
-      const directories = readDirectoryChanges()
-      if (directories) changes.turnWorkingDirectories = directories
+      readTurnChanges(changes)
       if (!Object.keys(changes).length) return null
       return changesOnly ? changes : {
-        ...previous, ...(turnDirectories && { turnWorkingDirectories: Object.fromEntries(turnDirectories) }),
+        ...previous, ...(turnDirectories.size && { turnWorkingDirectories: Object.fromEntries(turnDirectories) }),
+        ...(turnStats.size && { turnStats: Object.fromEntries(turnStats) }),
       }
     } finally {
       await file.close()

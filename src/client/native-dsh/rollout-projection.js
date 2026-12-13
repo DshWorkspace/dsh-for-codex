@@ -1,5 +1,33 @@
 import { goalCompletion } from '../../shared/goal-completion.js'
 
+function countTurn(stats, turn, sign) {
+  if (!turn) return
+  stats.calls += sign * (turn.calls ?? 0)
+  stats.durationMs += sign * (turn.durationMs ?? 0)
+  if (turn.ttftMs != null) {
+    stats.ttftMs += sign * turn.ttftMs
+    stats.ttftTurns += sign
+  }
+  // 还没有结束的轮次也会累计 Token。速度的分子与分母必须覆盖同一组轮次。
+  if (turn.durationMs > 0 && turn.usage) {
+    stats.timedMs += sign * turn.durationMs
+    stats.timedTokens += sign * turn.usage.outputTokens
+  }
+}
+
+/** 从全会话的增量记录维护统计，翻页和聊天窗口裁剪不改变合计。 */
+export function updateCodexStats(previous, updates) {
+  const stats = previous ? { ...previous, byTurn: new Map(previous.byTurn) }
+    : { byTurn: new Map(), calls: 0, durationMs: 0, ttftMs: 0, ttftTurns: 0, timedMs: 0, timedTokens: 0 }
+  for (const [id, turn] of Object.entries(updates)) {
+    countTurn(stats, stats.byTurn.get(id), -1)
+    if (turn === null) stats.byTurn.delete(id)
+    else stats.byTurn.set(id, turn)
+    countTurn(stats, turn, 1)
+  }
+  return stats.byTurn.size ? stats : undefined
+}
+
 /** 每个会话只为受补充记录影响的已加载轮次重新投影。历史替换和重连共用失效逻辑。 */
 export function createRolloutProjection(rowsById, transcript, renderTurn, publish) {
   const pendingRolloutTurns = new Set()

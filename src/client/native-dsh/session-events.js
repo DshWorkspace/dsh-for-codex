@@ -14,7 +14,7 @@ import { modelSelectionOf, withModelDefault } from '../../shared/model-selection
 import { permissionOf } from '../../shared/permissions.js'
 import { planModeOf } from '../../shared/plan-mode.js'
 import { createHistoryNavigation } from './history-navigation.js'
-import { createRolloutProjection } from './rollout-projection.js'
+import { createRolloutProjection, updateCodexStats } from './rollout-projection.js'
 import { createSessionQueue } from './session-queue.js'
 import { projectAsyncQuestions, projectNativeQuestions } from './native-questions.js'
 
@@ -72,6 +72,8 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   const attachments = new Map()
   const todos = createSnapshotStore(undefined)
   const contextPressure = createSnapshotStore(undefined)
+  const tokenUsage = createSnapshotStore(undefined)
+  const codexStats = createSnapshotStore(undefined)
   const { queueStore, inbox, publishQueue, captureQueueView, queuedImageUrl } =
     createSessionQueue(thread.id, signal, enqueue, publishQuestions)
   const codexQuestions = createSnapshotStore([])
@@ -93,6 +95,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   let modelDefault
   const modelSelection = createSnapshotStore({ lastUsed: null, next: nativeSelection })
   const projections = new Map([['todos', todos], ['contextPressure', contextPressure], ['goal', goalProjection], ['plan', planProjection],
+    ['tokenUsage', tokenUsage], ['codexStats', codexStats],
     ['modelSelection', modelSelection], ['inbox', inbox], ['codexQuestions', codexQuestions], ['userQuestions', userQuestions],
     ['codexApprovals', codexApprovals], ['codexMcpRequests', codexMcpRequests], ['permissions', permissions],
     ['historyDetails', historyDetails], ['titleHistory', titleHistory]])
@@ -575,6 +578,8 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       if (frame.type === 'rollout-facts') {
         if ('todos' in frame) todos.set(frame.todos ?? undefined)
         if ('contextPressure' in frame) contextPressure.set(frame.contextPressure ?? undefined)
+        if ('tokenUsage' in frame) tokenUsage.set(frame.tokenUsage ?? undefined)
+        if (frame.turnStats) codexStats.set(updateCodexStats(codexStats.getSnapshot(), frame.turnStats))
         rollout.update(frame)
         if ('turnPermission' in frame) {
           recordedTurnPermission = frame.turnPermission ?? undefined
@@ -639,6 +644,8 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       // 新连接会重新扫描 rollout，旧文件被替换时不保留上一连接的补充条目。
       if (mode === 'connecting') {
         titleHistory.set(new Map())
+        tokenUsage.set(undefined)
+        codexStats.set(undefined)
         rollout.reset()
         recordedTurnPermission = undefined
         lastSavedPlanMode = undefined
