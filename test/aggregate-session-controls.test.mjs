@@ -18,9 +18,17 @@ const hook = registerHooks({
     if (specifier === '@deepseek-ai/dsh-client-store') return { shortCircuit: true, url: storeModule }
     const source = {
       react: `export const createElement = (type, props, ...children) => ({ type, props, children });
-        export const useCallback = value => value, useSyncExternalStore = (_subscribe, snapshot) => snapshot()`,
-      'react/jsx-runtime': 'export const jsx = (type, props) => ({ type, props }), jsxs = jsx',
-      '@deepseek-ai/dsh-client-ui-primitives': 'export const Toast = null',
+        export const useCallback = value => value, useSyncExternalStore = (_subscribe, snapshot) => snapshot(),
+          useLayoutEffect = () => {}, useRef = current => ({ current }), cloneElement = null, isValidElement = null
+        let state
+        export function useState(initial) {
+          state ??= initial
+          return [state, next => { state = typeof next === 'function' ? next(state) : next }]
+        }`,
+      'react/jsx-runtime': 'export const Fragment = Symbol(), jsx = (type, props) => ({ type, props }), jsxs = jsx',
+      'react-dom': 'export const createPortal = null',
+      '@deepseek-ai/dsh-client-ui-primitives': 'export const Toast = null, Button = null, IconChevronDownOutlineRegular = null, Menu = null',
+      './source-brand.jsx': 'export const SourceMark = null',
       './model-default-settings.jsx': 'export function installModelDefaultSettings() {}',
       './codex-settings.jsx': "export const codexSettingsItem = 'settings.codex.item'",
       '@deepseek-ai/dsh-client-ui-trajectory/src/client/TrajectoryView.tsx': 'export function TrajectoryView() {}',
@@ -38,11 +46,43 @@ const hook = registerHooks({
 const { installModelPicker } = await import('../src/client/native-dsh/model-picker.js')
 const { installPermissions } = await import('../src/client/native-dsh/permissions.js')
 const { installTrajectory } = await import('../src/client/native-dsh/trajectory.jsx')
+const { withWorkspaceSourceMenu } = await import('../src/client/native-dsh/harness-picker.jsx')
 hook.deregister()
 const { createSnapshotStore } = await import(storeModule)
 
 const rawId = 'same'
 const displayId = 'codex:same'
+
+test('工作区新建菜单保持触发行的操作区可见，关闭后仍跟随原生菜单', () => {
+  const Browser = withWorkspaceSourceMenu('workspace', { getSnapshot: () => null })
+  const row = { kind: 'workspace', value: { workspaceId: 'one', displayTitle: 'One' } }
+  const button = { closest: () => row, getAttribute: () => '新建 One' }
+  let nativeOpener = null
+  const render = hooks => Browser({
+    ...hooks, t: (_, { name }) => '新建 ' + name,
+    useContextMenu: () => ({ getTriggerProps: (_, handlers, opener) => ({
+      ...handlers, onContextMenu: () => { nativeOpener = opener },
+    }) }),
+  }).props.children[0].props
+  const current = () => render({ useContextMenuOpener: select => select(nativeOpener) })
+  const click = { target: { closest: () => button }, currentTarget: row, stopPropagation() {} }
+  const trigger = current().useContextMenu().getTriggerProps(row, undefined, 'first')
+  trigger.onClickCapture(click)
+  assert.equal(current().useContextMenuOpener(id => id === 'first'), true)
+  assert.equal(current().useContextMenuOpener(id => id === 'second'), false)
+  trigger.onClickCapture(click)
+  assert.equal(current().useContextMenuOpener(id => id === 'first'), false)
+  trigger.onContextMenu()
+  assert.equal(current().useContextMenuOpener(id => id === 'first'), true)
+
+  // 旧版 DSH 按菜单目标判断行是否展开，不提供 opener。
+  const legacy = () => render({ useContextMenuTarget: select => select(null) })
+  const oldTrigger = legacy().useContextMenu().getTriggerProps(row)
+  oldTrigger.onClickCapture(click)
+  assert.equal(legacy().useContextMenuTarget(target => target?.value.workspaceId === 'one'), true)
+  oldTrigger.onClickCapture(click)
+  assert.equal(legacy().useContextMenuTarget(target => target !== null), false)
+})
 
 function controls(t, { remote, session, entries, fetch }) {
   const disposers = []

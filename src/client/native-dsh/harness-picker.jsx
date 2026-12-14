@@ -121,8 +121,8 @@ export function withWorkspaceSourceMenu(Native, picker) {
 
     function useContextMenu() {
       const menu = props.useContextMenu()
-      return { ...menu, getTriggerProps(row, handlers) {
-        const original = menu.getTriggerProps(row, handlers)
+      return { ...menu, getTriggerProps(row, handlers, opener) {
+        const original = menu.getTriggerProps(row, handlers, opener)
         if (row?.kind !== 'workspace') return original
         const label = props.t('actions.newSession.aria', { name: row.value.displayTitle })
         return { ...original, onClickCapture(event) {
@@ -132,22 +132,28 @@ export function withWorkspaceSourceMenu(Native, picker) {
             || button.closest('[data-row-key]') !== event.currentTarget) return
           event.stopPropagation()
           trigger.current = button
-          setTarget(current => current?.value.workspaceId === row.value.workspaceId ? null : row)
+          setTarget(current => current?.row.value.workspaceId === row.value.workspaceId ? null : { row, opener })
         } }
       } }
     }
 
+    // DSH 按触发行的 opener 保持操作区可见，旧版按菜单目标判断。
+    // 鼠标移出工作区时「＋」必须仍在布局中，原生菜单才能继续以它定位。
+    function useContextMenuOpener(select) {
+      return props.useContextMenuOpener(native => select(target?.opener ?? native))
+    }
+
     function useContextMenuTarget(select) {
-      const native = props.useContextMenuTarget(select)
-      return target === null ? native : select(target) || native
+      return props.useContextMenuTarget(native => select(target?.row ?? native))
     }
 
     return <>
-      <Native {...props} useContextMenu={useContextMenu} useContextMenuTarget={useContextMenuTarget} />
+      <Native {...props} useContextMenu={useContextMenu}
+        useContextMenuOpener={useContextMenuOpener} useContextMenuTarget={useContextMenuTarget} />
       <span hidden ref={boundary}>
         <SourceMenu picker={picker} selected={source} open={target !== null} onClose={close} anchor={null}
           anchorRef={trigger} returnFocus={returnFocus} onPick={id => {
-            const { workspaceId } = target.value
+            const { workspaceId } = target.row.value
             props.actions.setGroupExpanded(workspaceId, true)
             picker.start(props, id, workspaceId)
           }} />
