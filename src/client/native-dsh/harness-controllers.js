@@ -70,7 +70,8 @@ function projectList(snapshot, sourceId, sessionId) {
   const byId = Object.fromEntries(Object.entries(snapshot.byId).map(([id, row]) => [sessionId(id), {
     ...row, id: sessionId(row.id),
     ...(row.parentId !== undefined && { parentId: sessionId(row.parentId) }),
-    projectionValues: { ...row.projectionValues, agentPreset: harnessPresetId(sourceId) },
+    // 只有 DSH 复用或恢复草稿时需要来源预设。正式会话的预设会被原生标题栏直接展示。
+    ...(row.blank && { projectionValues: { ...row.projectionValues, agentPreset: harnessPresetId(sourceId) } }),
   }]))
   const projectionsBySession = Object.fromEntries(Object.entries(snapshot.projectionsBySession).map(([id, projection]) => {
     const catalog = projection.values.subagentCatalog
@@ -230,6 +231,13 @@ export function createHarnessControllers(sources, restore, baseId,
   function workspaceTargets(id) {
     const entry = workspaceProjection.getSnapshot().index.get(id)
     return entry ? entry.group.members : []
+  }
+
+  // 整组归档需要单个来源一次完成活动检查和归档，不能只处理聚合目录的主成员。
+  function archiveWorkspaceTarget(id) {
+    const members = workspaceTargets(id)
+    const target = members[0]
+    if (members.length === 1 && !target.implicit && owners.get(target.sourceId).workspaces.archiveAllSessions) return target
   }
 
   function manageWorkspace(id) {
@@ -441,11 +449,18 @@ export function createHarnessControllers(sources, restore, baseId,
       return projectWorkspace(await source.workspaces.insertSessionBefore(workspace.workspaceId, raw, anchor), source.sessionId, source.workspaceId)
     },
     archiveSession: (id, options) => mutateSession(id, 'archiveSession', options),
+    async archiveAllSessions(id) {
+      const target = archiveWorkspaceTarget(id)
+      if (!target) throw new Error('此工作区不能由单一来源批量归档。')
+      const source = owners.get(target.sourceId)
+      const archived = await source.workspaces.archiveAllSessions(target.nativeId)
+      return archived.map(source.sessionId)
+    },
     unarchiveSession: id => mutateSession(id, 'unarchiveSession'),
     pinSession: id => mutateSession(id, 'pinSession'),
     unpinSession: id => mutateSession(id, 'unpinSession'),
   }
 
-  return { sessions, workspaces, sessionIdentity, workspaceIdentity, workspaceTargets, manageWorkspace,
+  return { sessions, workspaces, sessionIdentity, workspaceIdentity, workspaceTargets, manageWorkspace, archiveWorkspaceTarget,
     workspaceAliases: () => workspaceProjection.getSnapshot().index }
 }

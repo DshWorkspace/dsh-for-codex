@@ -278,7 +278,7 @@ export function installPermissions(ctx, catalog, signal, aggregate = false) {
   }))
 
   // 共用原生权限确认交互，混排同时保留 DSH 的 General 设置。
-  adaptSlot(ctx, 'settings.general.item', entry => entry.options.id === 'permission', (inject, Native) => {
+  adaptSlot(ctx, 'settings.general.group.display.item', entry => entry.options.id === 'permission', (inject, Native) => {
     const dispose = ctx.slots.inject(codexSettingsItem, () => ctx.slots.register({
       name: codexSettingsItem, id: 'permission', order: -20, locale: 'settings.permission',
       inject: (...args) => {

@@ -57,12 +57,14 @@ async function migrateLegacyPatch(home, path, pendingBackup, oldBundles) {
       const { id, name, ...options } = entry
       if (oldIds.has(id) && (name === pluginName || previousPluginIds.has(name))) continue
       const base = byId.get(id)
-      if (!base || base.name !== name) {
+      // 旧极简配置把浏览器后端直接写进默认行。迁移时交给当前组合选择后端，保留原有覆盖。
+      const oldPicker = id === 'directory-picker' && name === '@deepseek-ai/dsh-host-directory-picker-browse'
+      if (!base || (base.name !== name && !oldPicker)) {
         insert.push(entry)
         continue
       }
       const changes = Object.entries(options).filter(([key, value]) => !isDeepStrictEqual(value, base[key]))
-      if (changes.length) overrides.push({ id, name, ...Object.fromEntries(changes) })
+      if (changes.length) overrides.push({ id, name: base.name, ...Object.fromEntries(changes) })
     }
     return [...insert.length ? [{ ...patch, insert }] : [], ...overrides]
   })

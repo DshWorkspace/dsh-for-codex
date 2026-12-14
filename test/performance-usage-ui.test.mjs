@@ -15,7 +15,7 @@ const primitives = `
 `
 const hook = registerHooks({
   resolve(specifier, context, next) {
-    if (specifier === '@deepseek-ai/dsh-client-ui-primitives') {
+    if (specifier === '@deepseek-ai/dsh-client-ui-primitives' || specifier === '@deepseek-ai/dsh-client-ui-primitives/client') {
       return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(primitives) }
     }
     return next(specifier, context)

@@ -42,6 +42,17 @@
       name: '@deepseek-ai/dsh-api-remotes'
     - id: settings-controller
       name: '@deepseek-ai/dsh-api-settings-controller'
+    # Web 外壳通过这些原生组件向所有客户端插件提供同一份 React 和界面服务。
+    - id: ui-responsive
+      name: '@deepseek-ai/dsh-client-ui-responsive'
+    - id: ui-react
+      name: '@deepseek-ai/dsh-client-ui-react'
+    - id: ui-slots
+      name: '@deepseek-ai/dsh-client-ui-slots'
+    - id: ui-primitives
+      name: '@deepseek-ai/dsh-client-ui-primitives'
+    - id: ui-dockkit
+      name: '@deepseek-ai/dsh-client-ui-dockkit'
     - id: ui-renderer
       name: '@deepseek-ai/dsh-client-ui-renderer'
     - id: ui-settings
@@ -71,9 +82,11 @@
     - id: ui-workspace
       name: '@deepseek-ai/dsh-client-ui-workspace'
     - id: directory-picker
-      name: '@deepseek-ai/dsh-host-directory-picker-browse'
+      name: '@deepseek-ai/dsh-host-directory-picker-auto'
     - id: ui-directory-picker
       name: '@deepseek-ai/dsh-client-ui-directory-picker-browse'
+    - id: ui-directory-picker-native
+      name: '@deepseek-ai/dsh-client-ui-directory-picker-native'
     - id: ui-sidebar
       name: '@deepseek-ai/dsh-client-ui-sidebar'
     - id: resources

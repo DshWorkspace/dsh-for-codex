@@ -228,15 +228,15 @@ test('混排入口使用原生启动图，隔离官方服务并从实际 Cordis 
   assert.equal(localStorage.getItem('dsh.codex.conversation.codex-session'), 'codex draft')
 
   const { outputFiles } = await build({
-    entryPoints: [fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-client-modules/src/client/entries.ts'))],
+    stdin: {
+      contents: `export { ClientEntries } from './entries.ts'
+        export { parseBootManifest } from './manifest.ts'`,
+      resolveDir: fileURLToPath(new URL('./', import.meta.resolve('@deepseek-ai/dsh-client-modules/src/client/entries.ts'))),
+    },
     bundle: true, format: 'esm', write: false,
   })
-  const { ClientEntries } = await import(`data:text/javascript,${encodeURIComponent(outputFiles[0].text)}`)
-  const manifest = {
-    modules: graph.entries.map(row => ({ ...row, inject: [], external: [] })),
-    plugins: graph.entries.map(({ id }) => ({ id })),
-    release: graph.release,
-  }
+  const { ClientEntries, parseBootManifest } = await import(`data:text/javascript,${encodeURIComponent(outputFiles[0].text)}`)
+  const manifest = parseBootManifest(graph)
   const routineGraphs = []
   entries = new ClientEntries({ manifest }, {
     update(next) { routineGraphs.push(next) }, prune() {},

@@ -25,6 +25,7 @@ function installCatalogAccess(ctx, combined) {
         if (!support[action.slice('session/'.length)]) return denied
       }
     }
+    if (kind === 'workspace' && action === 'workspace/archiveAllSessions' && !combined.archiveWorkspaceTarget(id)) return denied
     if (kind === 'workspace' && (action === 'workspace/delete' || action === 'workspace/rename')) {
       const members = combined.workspaceTargets(id)
       const editable = combined.manageWorkspace(id)

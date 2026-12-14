@@ -7,18 +7,23 @@
 +  if (!content.every(block => block.type === 'text' || block.type === 'image' || block.type === 'file')) return null
    return extractTextContent(content)
  }
-@@ -160,5 +161,9 @@
+@@ -173,9 +174,13 @@
 +  const editingRow = editing === null ? undefined : queue.find(row => row.id === editing.id)
 +  const canSave = editing !== null && editingRow !== undefined
 +    && (editing.text.trim() !== '' || queueAttachments(editingRow.content).length > 0)
 +
-   const saveEdit = async (): Promise<void> => {
+   const saveEdit = useCallback(async (): Promise<void> => {
 -    if (editing === null || editing.text.trim() === '') return
 +    if (editing === null || !canSave || busy !== null) return
-     if (await applyAction(
+     await applyAction(
        editing.id,
        { kind: 'edit', content: [{ type: 'text', text: editing.text }] },
-@@ -244,7 +249,7 @@
+       t('queue.editFailed'),
+       cancelEdit,
+     )
+-  }, [applyAction, cancelEdit, editing, t])
++  }, [applyAction, busy, cancelEdit, canSave, editing, t])
+@@ -269,7 +274,7 @@
                              type="button"
                              className={css.action}
                              aria-label={t('queue.save')}

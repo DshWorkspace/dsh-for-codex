@@ -29,8 +29,8 @@ const { outputFiles } = await build({
   },
   jsx: 'automatic', platform: 'node', format: 'esm', bundle: true, write: false,
   plugins: [{ name: 'headless-ui', setup(builder) {
-    builder.onResolve({ filter: /^(react|react\/jsx-runtime|@deepseek-ai\/dsh-client-(store|ui-primitives))$/ },
-      input => ({ path: input.path, namespace: 'headless-ui' }))
+    builder.onResolve({ filter: /^(react|react\/jsx-runtime|@deepseek-ai\/dsh-client-(store|ui-primitives(\/client)?))$/ },
+      input => ({ path: input.path.replace(/\/client$/, ''), namespace: 'headless-ui' }))
     builder.onLoad({ filter: /.*/, namespace: 'headless-ui' }, input => ({ contents: fixtures[input.path] }))
   } }],
 })

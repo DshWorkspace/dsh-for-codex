@@ -14,7 +14,6 @@ const clientLicenses = await Promise.all([
   '@deepseek-ai/dsh-client-ui-approval', '@deepseek-ai/dsh-client-ui-chat',
   '@deepseek-ai/dsh-client-ui-conversation', '@deepseek-ai/dsh-client-ui-session-status',
   '@deepseek-ai/dsh-client-ui-message-feedback', '@deepseek-ai/dsh-client-ui-tool', '@deepseek-ai/dsh-client-ui-trajectory',
-  '@tanstack/react-virtual', '@tanstack/virtual-core',
 ].map(async name => {
   const notice = await readFile(new URL('./LICENSE', import.meta.resolve(`${name}/package.json`)), 'utf8')
   return `/*! ${name}\n${notice.trimEnd()}\n*/`
@@ -39,6 +38,7 @@ const client = await build({
     'react',
     'react-dom',
     'react/jsx-runtime',
+    '@tanstack/react-virtual',
     '@deepseek-ai/cordis',
     '@deepseek-ai/dsh-client-store',
     '@deepseek-ai/dsh-client-ui-primitives',

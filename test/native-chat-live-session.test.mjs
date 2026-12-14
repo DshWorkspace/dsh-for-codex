@@ -34,10 +34,10 @@ const hook = registerHooks({
         IconEditOutlineRegular = null, IconQueueOutlineRegular = null, IconSendOutlineRegular = null,
         IconTrashOutlineRegular = null, Tooltip = null`,
       react: `export const createElement = (type, props, ...children) => ({ type, props, children });
-        export const useState = value => [value, () => {}], useEffect = null, useId = null, useLayoutEffect = null,
+        export const useState = value => [value, () => {}], useCallback = fn => fn, useEffect = null, useId = null, useLayoutEffect = null,
           useMemo = read => read(), useRef = value => ({ current: value }), useSyncExternalStore = null`,
       'react/jsx-runtime': 'export const Fragment = Symbol(), jsx = (type, props) => ({ type, props }), jsxs = jsx',
-    }[specifier]
+    }[specifier.replace(/\/client$/, '')]
     if (source) return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent(source)}` }
     return next(specifier, context)
   },

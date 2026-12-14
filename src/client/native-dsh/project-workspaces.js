@@ -95,8 +95,8 @@ export function installProjectWorkspaces(ctx, catalog, aggregate = false, combin
         if (!aggregateAccess.has(key)) {
           const owner = this
           const resolve = () => {
-            const target = projectManagement.has(action)
-              ? combined.manageWorkspace(id) : combined.workspaceIdentity(id)
+            const target = action === 'workspace/archiveAllSessions' ? combined.archiveWorkspaceTarget(id)
+              : projectManagement.has(action) ? combined.manageWorkspace(id) : combined.workspaceIdentity(id)
             return target ? source.call(owner, kind, target.nativeId, action) : unavailable
           }
           aggregateAccess.set(key, {
@@ -118,6 +118,7 @@ export function installProjectWorkspaces(ctx, catalog, aggregate = false, combin
         }
         return aggregateAccess.get(key)
       }
+      if (kind === 'workspace' && action === 'workspace/archiveAllSessions') return unavailable
       const workspaceId = kind === 'workspace' && nativeWorkspaceId(id)
       if (workspaceId && projectActions.has(action) && !workspaceProjectId(workspaceId)) return unavailable
       return source.call(this, kind, id, action)

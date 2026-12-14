@@ -144,7 +144,7 @@ test('混排模型菜单各用自己的目录，且 Codex 选择写入原始线�
   const nativeRequests = []
   const modelCatalog = async () => ({ ok: true, value: dshCatalog })
   const selectModel = async selection => { nativeRequests.push(selection); return { ok: true } }
-  const remote = { session: { modelCatalog, selectModel } }
+  const remote = { models: { catalog: modelCatalog }, session: { selectModel } }
   const native = { available: true, directory: createSnapshotStore({ groups: dshCatalog.groups }),
     select: selection => selectModel({ ...selection, sessionId: rawId }) }
   function NativePicker() {}
@@ -159,9 +159,9 @@ test('混排模型菜单各用自己的目录，且 Codex 选择写入原始线�
   const removeCommand = ctx.commandUi.register({ name: 'model', available: () => true })
   t.after(removeCommand)
 
-  assert.strictEqual(remote.session.modelCatalog, modelCatalog)
+  assert.strictEqual(remote.models.catalog, modelCatalog)
   assert.strictEqual(remote.session.selectModel, selectModel)
-  assert.deepEqual((await remote.session.modelCatalog()).value, dshCatalog)
+  assert.deepEqual((await remote.models.catalog()).value, dshCatalog)
   assert.equal(commands.get('model').available({ sessionId: rawId }), true)
   assert.equal(commands.get('model').available({ sessionId: displayId }), false)
   assert.strictEqual(slot.inject(rawId), native)
@@ -209,7 +209,7 @@ test('混排权限读取和修改指向 Codex 原始线程，DSH 菜单及 Gener
   const general = { options: { id: 'permission' }, inject: () => native, component: NativePermission }
   const codexRequests = []
   const { ctx, registrations, signal } = controls(t, { session, remote,
-    entries: { 'conversation.input.permission': picker, 'settings.general.item': general }, async fetch(url, request) {
+    entries: { 'conversation.input.permission': picker, 'settings.general.group.display.item': general }, async fetch(url, request) {
       if (!request.method) {
         codexRequests.push([url.pathname, Object.fromEntries(url.searchParams)])
         return Response.json({ profiles: [{ id: ':read-only' }], permission: cached })

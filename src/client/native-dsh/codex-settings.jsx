@@ -14,8 +14,8 @@ export const codexTitleSettings = 'settings.codex.title'
 
 const locale = 'codex.settings'
 const labels = {
-  zh: { history: '会话加速', title: '自动标题更新' },
-  en: { history: 'Session loading', title: 'Automatic title updates' },
+  zh: { 'general.nav': 'Codex on DSH', sessions: '会话设置', history: '会话加速', title: '自动标题更新' },
+  en: { 'general.nav': 'Codex on DSH', sessions: 'Session settings', history: 'Session loading', title: 'Automatic title updates' },
 }
 const folds = [[codexHistorySettings, 'history'], [codexTitleSettings, 'title']]
 
@@ -95,7 +95,9 @@ function CodexSettingsGroup({ title, children }) {
 
 function CodexSettings({ renderSlot, loadModelCatalog, t }) {
   useEffect(() => { void loadModelCatalog() }, [loadModelCatalog])
-  return <GeneralSection renderSlot={(_, props) => <>
+  // 只向原生分组页提供本插件的会话设置，避免重复渲染通用设置中的其他分组。
+  const groups = [{ id: 'sessions', label: t('sessions') }]
+  return <GeneralSection t={t} useGroups={select => select(groups)} renderSlot={(_, props) => <>
     {renderSlot(codexSettingsItem, props)}
     {folds.map(([slot, label]) => <CodexSettingsGroup key={slot} title={t(label)}>
       {renderSlot(slot, props)}

@@ -42,13 +42,12 @@ import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-client-connection/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { ScheduleId, ScheduleCatalogEntry, ScheduleDeleteResult } from '../host/client.ts'
+import type { ScheduleId, ScheduleCatalogEntry, ScheduleDeleteResult, ScheduleEditResult, ScheduleRunResult } from '../host/client.ts'
 import { createCatalogSource, type CatalogDeleteOutcome } from './catalog-source.ts'
 import { createClearEnded } from './clear-ended.ts'
 import { createDeleteToastSource, ScheduleDeleteToast } from './DeleteToast.tsx'
 import { SCHEDULE_TASK_ID, SCHEDULE_TASK_KIND, scheduleTaskDefinition } from './definition.ts'
 import { ScheduleCatalogAction } from './ScheduleCatalogAction.tsx'
-import { scheduleTurnDefinition } from './schedule-turn.ts'
 import { ScheduleTaskTab, type ScheduleTaskBindingInjected, type ScheduleTaskCatalogInjected, type ScheduleTaskTabInjected } from './ScheduleTaskTab.tsx'
 import { ScheduleTaskTabTitle } from './ScheduleTaskTabTitle.tsx'
 import { SessionScheduleHover } from './SessionScheduleHover.tsx'
@@ -65,7 +64,7 @@ import { en as managerEn, ja as managerJa, es as managerEs, fr as managerFr, de 
 const MANAGER_NS = 'schedule.manager'
 const PANEL_ID = 'codex-schedules' as MainPanelId
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** Active Schedule catalog copy. */
     'schedule.catalog': ScheduleCatalogKey
@@ -124,7 +123,7 @@ export function apply(ctx: ClientContext, transport: {
     const manager = createCatalogSource<ScheduleCatalogEntry>({
       list: () => transport.request('catalog'),
       remove: async (id): Promise<RemoteResult<ScheduleDeleteResult>> => {
-        const result = await transport.request('edit', { id, action: 'delete' })
+        const result = await transport.request<ScheduleEditResult>('edit', { id, action: 'delete' })
         if (!result.ok) return result
         return { ok: true, value: 'deleted' in result.value ? { id, deleted: true } : { id, deleted: false, code: 'schedule_not_found' } }
       },
@@ -173,7 +172,7 @@ export function apply(ctx: ClientContext, transport: {
       onOpenSession: openSession,
       hostActions: {
         edit: async (request) => {
-          const result = await settle(() => transport.request('edit', request))
+          const result = await settle(() => transport.request<ScheduleEditResult>('edit', request))
           if (result === undefined) return { failed: 'host.saveError' }
           if (!result.ok) return { failed: inputCorrection(result.error) ?? 'host.saveError' }
           await refresh()
@@ -181,14 +180,14 @@ export function apply(ctx: ClientContext, transport: {
           return { failed: result.value.code === 'schedule_conflict' ? 'host.conflict' : 'detail.missing' }
         },
         run: async (id) => {
-          const result = await settle(() => transport.request('run', { id }))
+          const result = await settle(() => transport.request<ScheduleRunResult>('run', { id }))
           if (result === undefined || !result.ok) return { failed: 'host.runError' }
           await refresh()
           if (!('code' in result.value)) return 'queued'
           return { failed: result.value.code === 'schedule_execution_pending' ? 'host.executionPending' : 'detail.missing' }
         },
         loadNewSessionInterval: async () => {
-          const result = await settle(() => transport.request('deliveryLimits'))
+          const result = await settle(() => transport.request<{ readonly newSessionIntervalSeconds: number }>('deliveryLimits'))
           return result?.ok === true ? result.value.newSessionIntervalSeconds : undefined
         },
       },
@@ -225,7 +224,7 @@ export function apply(ctx: ClientContext, transport: {
           deleteToast.reportClear(outcome)
         },
         onCreateTask: async (request) => {
-          const result = await settle(() => transport.request('create', request))
+          const result = await settle(() => transport.request<ScheduleCatalogEntry>('create', request))
           if (result === undefined) return { failed: 'host.createError' }
           if (!result.ok) return { failed: inputCorrection(result.error) ?? 'host.createError' }
           manager.retainCreated(result.value)

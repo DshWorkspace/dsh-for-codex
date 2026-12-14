@@ -15,6 +15,7 @@ const restoredWebEntries = [
   'client-hmr', 'plugin-inventory', 'ui-plugin-manager', 'ui-shortcuts',
   'message-quotes', 'ui-secret-mask', 'remote-connection',
   'terminal-controller', 'ui-sidebar-terminal',
+  'ui-responsive', 'ui-react', 'ui-slots', 'ui-primitives', 'ui-dockkit', 'ui-directory-picker-native',
 ]
 
 async function fixture(t) {
@@ -51,7 +52,8 @@ test('默认启动保留旧 Profile 的配置和已保存的网页设置', { ski
   const defaults = await readFile(join(root, 'profile', 'cordis.patch.yml'), 'utf8')
   const omitted = new Set(['ui-goal', 'ui-sidebar-files', fileActions.id, ...restoredWebEntries])
   const previousDefaults = parseEntryYaml(defaults).map(patch => patch.insert ? {
-    insert: patch.insert.filter(entry => !omitted.has(entry.id)),
+    insert: patch.insert.filter(entry => !omitted.has(entry.id)).map(entry => entry.id === 'directory-picker'
+      ? { ...entry, name: '@deepseek-ai/dsh-host-directory-picker-browse' } : entry),
   } : patch)
   const customEntry = { id: 'local-entry', name: './local.mjs', config: { label: 'local' } }
   const previousPatch = stringifyEntryYaml([...previousDefaults, { insert: [customEntry] }])
@@ -68,6 +70,9 @@ test('默认启动保留旧 Profile 的配置和已保存的网页设置', { ski
     id: 'ui-sidebar-files', name: '@deepseek-ai/dsh-client-ui-sidebar-files', disabled: true,
   })
   const effective = parseEntryYaml(config)
+  assert.deepEqual(effective.filter(entry => entry.id === 'directory-picker'), [
+    { id: 'directory-picker', name: '@deepseek-ai/dsh-host-directory-picker-auto' },
+  ])
   for (const id of restoredWebEntries) {
     assert.equal(effective.filter(entry => entry.id === id && entry.disabled !== true).length, 1, id)
   }

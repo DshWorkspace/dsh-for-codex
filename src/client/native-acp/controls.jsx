@@ -119,15 +119,15 @@ export function installAcpControls(ctx, ownsSession) {
   installAcpCommands(ctx, ownsSession)
   // 极简 Host 没有原生 DSH 模型和权限服务。全局预热读取空目录，各会话按来源查询真实选项。
   if (globalThis.__DSH_CODEX_WEB_MODE__?.standalone) {
-    ctx.inject(['remote.session'], scope => scope.effect(() =>
-      replaceMethod(scope.get('remote.session'), 'modelCatalog', async () => ({
+    ctx.inject(['remote.models'], scope => scope.effect(() =>
+      replaceMethod(scope.get('remote.models'), 'catalog', async () => ({
         ok: true, value: { groups: [], failures: [], routableProviders: [] },
       }))))
     ctx.inject(['remote.permissionPresets'], scope => scope.effect(() =>
       replaceMethod(scope.get('remote.permissionPresets'), 'catalog', async () => ({
         ok: true, value: { options: [], defaultOptions: [] },
       }))))
-    adaptSlot(ctx, 'settings.general.item', item => item.options.id === 'permission',
+    adaptSlot(ctx, 'settings.general.group.display.item', item => item.options.id === 'permission',
       () => ({ inject: () => ({}), component: () => null }))
   }
   ctx.effect(() => ctx.locale.register(locale, labels))

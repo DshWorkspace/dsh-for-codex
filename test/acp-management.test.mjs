@@ -43,7 +43,7 @@ async function loadControls() {
       if (specifier === 'react/jsx-runtime') return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(
         'export const Fragment = Symbol(), jsx = (type, props) => ({ type, props }), jsxs = jsx') }
       if (specifier === 'react') return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(hooks) }
-      if (specifier === '@deepseek-ai/dsh-client-ui-primitives') return {
+      if (specifier === '@deepseek-ai/dsh-client-ui-primitives' || specifier === '@deepseek-ai/dsh-client-ui-primitives/client') return {
         shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(primitives),
       }
       return next(specifier, context)
@@ -56,11 +56,58 @@ async function loadControls() {
       return { format: 'module', shortCircuit: true, source: code }
     },
   })
-  try { return await import('../src/client/native-acp/management.jsx') } finally { hook.deregister() }
+  try {
+    const { installAcpManagement } = await import('../src/client/native-acp/management.jsx')
+    const { installManagedTasks } = await import('../src/client/native-acp/managed-tasks.jsx')
+    const { installBackgroundTerminals } = await import('../src/client/native-dsh/background-terminals.jsx')
+    const { SessionPanelActivityHub } = await import('@deepseek-ai/dsh-client-ui-session-panel/src/client/activities.ts')
+    return { installAcpManagement, installManagedTasks, installBackgroundTerminals, SessionPanelActivityHub }
+  } finally { hook.deregister() }
 }
 
+test('原生会话面板按来源观察后台任务，停止操作使用原生线程 ID，关闭后释放订阅', async t => {
+  const { installManagedTasks, installBackgroundTerminals, SessionPanelActivityHub } = await loadControls()
+  const hub = new SessionPanelActivityHub()
+  const listeners = new Set()
+  const terminals = new Map([['same', [{ processId: '17', command: 'npm test', cwd: '/project' }]]])
+  let snapshot = { acpManagement: { tasks: [{ id: '17', kind: 'task', command: 'npm run build' }] } }
+  const subscribe = listener => { listeners.add(listener); return () => listeners.delete(listener) }
+  const ctx = {
+    sessionPanelActivities: hub,
+    sessions: { binding: () => ({ session: { getSnapshot: () => snapshot, subscribe } }) },
+    inject: (keys, apply) => { if (keys.every(key => key in ctx)) apply(ctx) },
+    effect: mount => { const stop = mount(); if (stop) t.after(stop) },
+    locale: { register: () => {}, bind: () => key => key },
+    slots: { inject: () => {} },
+  }
+  const previous = globalThis.document
+  globalThis.document = { baseURI: 'http://dsh.test/' }
+  t.after(() => { globalThis.document = previous })
+  const sent = []
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    sent.push(JSON.parse(init.body))
+    return Response.json({})
+  })
+  installBackgroundTerminals(ctx, { getSnapshot: () => terminals, subscribe },
+    id => id.startsWith('codex:') ? id.slice(6) : undefined)
+  installManagedTasks(ctx, id => id.startsWith('agent:'))
+  const release = [hub.hold('same'), hub.hold('codex:same'), hub.hold('agent:same')]
+  const tasks = id => [...hub.items.getSnapshot().get(id).values()].flat()
+  assert.deepEqual(tasks('same'), [])
+  assert.deepEqual(tasks('agent:same').map(item => item.text), ['npm run build'])
+  const [item] = tasks('codex:same')
+  assert.equal(item.text, 'npm test')
+  await item.onStop()
+  assert.deepEqual(sent, [{ action: 'terminate-background-terminal', threadId: 'same', processId: '17' }])
+  snapshot = { acpManagement: { tasks: [] } }
+  for (const notify of listeners) notify()
+  assert.deepEqual(tasks('agent:same'), [])
+  for (const stop of release) stop()
+  assert.equal(listeners.size, 0)
+})
+
 test('Grok 技能和设置绑定所选来源，只读历史仍能浏览插件且不自动连接 MCP', async t => {
-  const { installAcpManagement } = await loadControls()
+  const { installAcpManagement, SessionPanelActivityHub } = await loadControls()
   const previous = globalThis.__DSH_CODEX_WEB_MODE__
   globalThis.__DSH_CODEX_WEB_MODE__ = { mode: 'aggregate' }
   t.after(() => { globalThis.__DSH_CODEX_WEB_MODE__ = previous })
@@ -75,6 +122,7 @@ test('Grok 技能和设置绑定所选来源，只读历史仍能浏览插件且
   const session = { manage, sessionId: 'g:owner', getSnapshot: () => state,
     subscribe: notify => { update = notify; return () => {} } }
   const ctx = {
+    sessionPanelActivities: new SessionPanelActivityHub(),
     feedbackUi: { openSession: () => {} }, on: () => () => {},
     inject: (_, setup) => setup(ctx), effect: effect => { const stop = effect(); if (stop) t.after(stop) },
     locale: { register: () => {}, bind: () => key => key },

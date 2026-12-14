@@ -126,6 +126,24 @@ function source(id, phase = 'ready') {
   return { id, sessions, workspaces, calls, workspace }
 }
 
+test('整组归档只交给具有批量接口的唯一工作区，目录归组变化后不会误操作主来源', async () => {
+  const dsh = source('dsh')
+  const codex = source('codex')
+  dsh.workspaces.archiveAllSessions = async id => { dsh.calls.push(id); return ['same'] }
+  const paths = observable({})
+  const view = codex.workspaces.list.getSnapshot()
+  codex.workspaces.list.set({ ...view, items: [{ ...codex.workspace, path: '/alias' }] })
+  const combined = createHarnessControllers([dsh, codex], undefined, 'dsh', { paths })
+  const id = combined.workspaces.list.getSnapshot().items.find(row => row.path === '/project').workspaceId
+  assert.deepEqual(await combined.workspaces.archiveAllSessions(id), ['same'])
+  assert.equal(combined.archiveWorkspaceTarget('codex:codex-project'), undefined)
+  paths.set({ '/alias': '/project' })
+  assert.equal(combined.archiveWorkspaceTarget(id), undefined)
+  await assert.rejects(combined.workspaces.archiveAllSessions(id), /单一来源/)
+  assert.deepEqual(dsh.calls, ['dsh-project'])
+  assert.deepEqual(codex.calls, [])
+})
+
 test('失效子会话只清理同一个待恢复的导航地址', async () => {
   const { clearUnavailableChildSelection } = await import('../src/client/native-dsh/harness-selection.js')
   const saved = { sessionId: 'codex:child', subagentAddress: { parentSessionId: 'codex:parent', childSessionId: 'codex:child' } }
@@ -395,6 +413,7 @@ test('显式来源只能复用自己的草稿，项目路由保留原生工作�
   const { sessions, workspaces, workspaceIdentity } = createHarnessControllers([dsh, codex, grok])
   assert.equal(harnessPresetId('codex'), 'harness:codex')
   assert.equal(sessions.list.getSnapshot().byId['codex:blank'].projectionValues.agentPreset, 'harness:codex')
+  assert.equal(sessions.list.getSnapshot().byId['codex:same'].projectionValues?.agentPreset, undefined)
   assert.deepEqual(workspaces.list.getSnapshot().items.map(item => item.workspaceId),
     ['/project', '/Project'].map(aggregateDirectoryWorkspaceId))
   assert.deepEqual(workspaceIdentity('dsh-project'), { sourceId: 'dsh', nativeId: 'dsh-project' })

@@ -24,7 +24,7 @@ Codex 持有项目、会话历史、模型、权限和执行状态。网页通�
 
 ## 已验证版本
 
-- **Codex App Server** `0.171.0`
-- **DeepSeek Harness（DSH）** `0.2.3-alpha.2`
+- **Codex App Server** `0.177.1`
+- **DeepSeek Harness（DSH）** `0.3.0-rc.2`
 
 [安装与使用](manual/guide.md) · [给 AI 助手的安装指南](manual/ai-install.md) · [架构](https://github.com/lingsamuel/dsh-for-codex/blob/master/docs/architecture.md)

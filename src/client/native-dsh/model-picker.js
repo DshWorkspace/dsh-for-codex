@@ -100,7 +100,7 @@ export function installModelPicker(ctx, signal, aggregate = false) {
 
   // Codex 与 DSH 各自复用原生目录控制器，避免 Codex 菜单污染 DSH 的宿主目录。
   const codexCatalog = aggregate
-    ? new ModelCatalogDirectory({ remote: { session: { modelCatalog: loadModelCatalog } } })
+    ? new ModelCatalogDirectory({ remote: { models: { catalog: loadModelCatalog } } })
     : undefined
   const codexDirectories = new Map()
   if (aggregate) {
@@ -109,11 +109,10 @@ export function installModelPicker(ctx, signal, aggregate = false) {
       for (const directory of codexDirectories.values()) directory.resetConnected()
     })
   } else {
-    ctx.inject(['remote', 'remote.session', 'sessions'], scope => {
+    ctx.inject(['remote', 'remote.models', 'remote.session', 'sessions'], scope => {
       scope.effect(() => {
-        const remote = scope.remote.session
-        const restoreCatalog = replaceMethod(remote, 'modelCatalog', loadModelCatalog)
-        const restoreSelect = replaceMethod(remote, 'selectModel', input => selectModel(scope.sessions, input))
+        const restoreCatalog = replaceMethod(scope.remote.models, 'catalog', loadModelCatalog)
+        const restoreSelect = replaceMethod(scope.remote.session, 'selectModel', input => selectModel(scope.sessions, input))
         return () => { restoreSelect(); restoreCatalog() }
       })
     })
@@ -123,8 +122,9 @@ export function installModelPicker(ctx, signal, aggregate = false) {
     const existing = codexDirectories.get(binding)
     if (existing) return existing
     const { session } = binding
-    const directory = new ModelDirectory({ selectModel: input => selectModel(sessions, input) },
-      sessionId, () => available, codexCatalog, session.projections.faceOf('modelSelection'), () => session.getSnapshot().blank)
+    const directory = new ModelDirectory(selection => selectModel(sessions, { sessionId, ...selection }),
+      sessionId, () => sessions.subagentAddress(sessionId), codexCatalog,
+      session.projections.faceOf('modelSelection'), () => session.getSnapshot().blank)
     codexDirectories.set(binding, directory)
     binding.ctx.effect(() => () => {
       directory.dispose()
