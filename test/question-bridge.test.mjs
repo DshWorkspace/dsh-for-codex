@@ -79,6 +79,104 @@ async function nativeQuestions(t, { status = waiting, approvals = [], fileDetail
   return { socketPath, sockets, frames, request, resolved, response, answers }
 }
 
+test('实时文字在运行时共享原生连接，中途加入补齐开头，并沿用 CLI 问答', { timeout: 3000 }, async t => {
+  const status = { type: 'active', activeFlags: [] }
+  const native = await nativeQuestions(t, { status })
+  const owner = new AbortController()
+  const first = new AbortController()
+  t.after(() => owner.abort())
+  const bridge = createQuestionBridge(native.socketPath, owner.signal)
+  const frames = []
+  let next = Promise.withResolvers()
+  const observer = bridge.observe(threadId, frame => {
+    frames.push(frame)
+    next.resolve(frame)
+  }, first.signal)
+  observer.update(status)
+  assert.equal((await next.promise).requests[0].requestId, 42)
+  const [client] = native.sockets.clients
+  const send = (method, values) => client.send(JSON.stringify({ method, params: { threadId, turnId: 'turn', ...values } }))
+  const item = { type: 'agentMessage', id: 'a', phase: 'commentary', text: '' }
+  const delta = text => send('item/agentMessage/delta', { itemId: 'a', delta: text })
+  next = Promise.withResolvers()
+  native.resolved(client, 42)
+  assert.deepEqual((await next.promise).requests, [])
+  next = Promise.withResolvers()
+  delta('缺少开头的尾句')
+  send('item/started', { startedAtMs: 100, item })
+  send('item/agentMessage/delta', { threadId: 'other', itemId: 'a', delta: '其他会话' })
+  send('item/agentMessage/delta', { turnId: 'other', itemId: 'a', delta: '其他轮' })
+  send('item/reasoning/textDelta', { itemId: 'a', delta: '忽略' })
+  delta('正在')
+  const initial = { type: 'assistant-text', turnId: 'turn', itemId: 'a', startedAtMs: 100, text: '正在' }
+  assert.deepEqual(await next.promise, initial)
+  next = Promise.withResolvers()
+  delta('核')
+  delta('对')
+  assert.equal((await next.promise).delta, '核对')
+  const replayed = []
+  next = Promise.withResolvers()
+  bridge.observe(threadId, frame => {
+    replayed.push(frame)
+    if (replayed.length > 1) next.resolve(frame)
+  }, owner.signal).update(waiting)
+  assert.deepEqual(replayed, [{ ...initial, text: '正在核对' }])
+  first.abort()
+  delta('…')
+  send('item/completed', { item: { ...item, text: '已核对' }, completedAtMs: 201 })
+  assert.equal((await next.promise).text, '已核对')
+  assert.equal(frames.length, 4)
+  assert.equal(native.frames.filter(frame => frame.method === 'thread/resume').length, 1)
+  assert.deepEqual(native.answers, [])
+  const closed = once(client, 'close')
+  owner.abort()
+  await closed
+})
+
+test('实时文字断线后撤掉残句，重连从原生重放的前缀续接', { timeout: 5000 }, async t => {
+  const status = { type: 'active', activeFlags: [] }
+  const native = await nativeQuestions(t, { status, questions: [] })
+  const owner = new AbortController()
+  t.after(() => owner.abort())
+  const bridge = createQuestionBridge(native.socketPath, owner.signal)
+  let next = Promise.withResolvers()
+  const waitingFor = once(native.sockets, 'connection')
+  bridge.observe(threadId, frame => next.resolve(frame), owner.signal).update(status)
+  const start = (client, text) => client.send(JSON.stringify({ method: 'item/started',
+    params: { threadId, turnId: 'turn', startedAtMs: 123, item: { type: 'agentMessage', id: 'a', text } } }))
+  const [first] = await waitingFor
+  const resumed = client => new Promise(resolve => client.on('message', raw => {
+    if (JSON.parse(raw).method === 'thread/resume') resolve()
+  }))
+  await resumed(first)
+  start(first, '未完成')
+  assert.equal((await next.promise).text, '未完成')
+  next = Promise.withResolvers()
+  const joined = once(native.sockets, 'connection')
+  first.terminate()
+  assert.equal((await next.promise).text, '')
+  const [second] = await joined
+  await resumed(second)
+  next = Promise.withResolvers()
+  start(second, '完整前缀')
+  assert.equal((await next.promise).text, '完整前缀')
+  const closed = once(second, 'close')
+  second.send(JSON.stringify({ method: 'thread/status/changed', params: { threadId, status: { type: 'idle' } } }))
+  await closed
+})
+
+test('实时文字复核时会话已卸载，保持只读', { timeout: 3000 }, async t => {
+  const native = await nativeQuestions(t, { status: { type: 'notLoaded' } })
+  const owner = new AbortController()
+  t.after(() => owner.abort())
+  const bridge = createQuestionBridge(native.socketPath, owner.signal)
+  const connected = once(native.sockets, 'connection')
+  bridge.observe(threadId, () => assert.fail('冷会话不接收预览或交互'), owner.signal).update({ type: 'active' })
+  const [client] = await connected
+  await once(client, 'close')
+  assert.deepEqual(native.frames.filter(frame => frame.id).map(frame => frame.method), ['initialize', 'thread/read'])
+})
+
 test('原生等待问答只在被查看时订阅，并保留 CLI 决定的解析顺序', { timeout: 5_000 }, async t => {
   const native = await nativeQuestions(t)
   const controller = new AbortController()
@@ -93,7 +191,7 @@ test('原生等待问答只在被查看时订阅，并保留 CLI 决定的解析
   const post = (requestId, answers = answer, id = threadId) => bridge.route.fetch(new Request('http://local/api/codex/question-answer', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ threadId: id, requestId, answers }),
   }))
-  observer.update({ type: 'active', activeFlags: [] })
+  observer.update({ type: 'idle' })
   assert.equal((await post('approval')).status, 409)
   assert.deepEqual(native.frames, [])
   observer.update(waiting)

@@ -72,7 +72,7 @@ function* historyChangeFrames({ turn, items, onlyIfLoaded }, lastPage, watchingS
   yield encodeBatch(finalPrefix)
 }
 
-/** 只消费 daemon 广播和原生历史读取增量，生产生命周期归当前订阅。 */
+/** 每个会话独立跟随原生历史，当前查看者还共享运行中的交互与助手文字。 */
 export function createWatchRoute(socketPath, ownerSignal, questions, backgroundTerminals, readDraftPlanMode, steers, readPreferences,
   watchTitleHistory, models) {
   const watchNativeUnread = createNativeUnreadMonitor()
@@ -196,7 +196,7 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
           signal.addEventListener('abort', stop, { once: true })
           if (signal.aborted) { stop(); return }
 
-          const questionObserver = observeQuestions ? questions?.observe(threadId, send, signal) : undefined
+          let questionObserver
 
           function checkpoint(cursor = '') {
             cursor ??= ''
@@ -427,6 +427,8 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
               mode, preferences, ...(replaying && { replaying }), ...(!awaitingPreview && { threadSummary: thread }), ...(replace && { replace: true }) }))
             if (replaying) wake()
             else checkpoint(itemCursor)
+            // 共享连接会同步重放文字前缀和请求，必须排在本窗口的历史快照之后。
+            if (observeQuestions) questionObserver ??= questions?.observe(threadId, send, signal)
             questionObserver?.update(thread.status)
             while (pendingNotifications.length) {
               const { message, bytes } = takeNotification()

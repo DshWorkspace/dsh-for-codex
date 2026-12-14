@@ -4,7 +4,7 @@ import { modelDefaultChanged, readPage } from '../api.js'
 import { openLiveWatch } from '../live-watch.js'
 import { afterHistoryPaint, readOlderHistory, readReconnectWindow } from '../history-pages.js'
 import { inlineAttachmentId, readInlineCodexAttachments } from '../native-chat/attachments.js'
-import { projectCodexTurnUpdate, projectCodexTurns } from '../native-chat/events.js'
+import { projectCodexTurnUpdate, projectCodexTurns, projectTextDelta } from '../native-chat/events.js'
 import { createLiveTranscript } from '../native-chat/live.js'
 import { trajectoryCoordinates } from '../native-chat/trajectory.js'
 import { remoteFailure } from './catalog.js'
@@ -333,6 +333,24 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     }
   }
 
+  function receiveText(frame) {
+    const turn = transcript.receiveText(frame)
+    if (!turn) return
+    const tail = rows.at(-1)
+    const entry = tail?.id === turn.id && projectTextDelta(tail.entries.at(-1), frame)
+    if (entry) {
+      tail.entries.push(entry)
+      appendedEntries.push(entry)
+    } else renderTurn(turn, Infinity)
+    publish()
+  }
+
+  function clearPreviews() {
+    const affected = transcript.clearPreviews()
+    for (const turn of affected) renderTurn(turn, Infinity)
+    if (affected.length) publish()
+  }
+
   function renderTurn(next, firstChanged) {
     const row = rowsById.get(next.id)
     const existing = row?.entries
@@ -342,7 +360,8 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       firstSeq: existing?.[0].event.seq ?? tail.at(-1).event.seq + 1,
       beforeTurn: existing ? existing[0].event.data.turn + 1 : tail[0].event.data.turn + 2,
     }
-    const { offset, entries } = projectCodexTurnUpdate(next, projectionOptions(options), firstChanged)
+    const projection = projectionOptions({ ...options, previews: transcript.previewsFor(next.id) })
+    const { offset, entries } = projectCodexTurnUpdate(next, projection, firstChanged)
     if (!row) {
       const added = { id: next.id, entries }
       rows.push(added)
@@ -410,6 +429,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   }
 
   function clearHistory(cursor) {
+    transcript.clearPreviews()
     cancelProgressiveHistory()
     cancelHistoryDetails()
     nextCursor = cursor
@@ -560,6 +580,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
         reconnecting: false }, lifetime)
       if (frame.type === 'model-selection') return publishModel(frame.selection, frame.modelDefault)
       if (frame.type === 'model-default') return publishModel(nativeSelection, frame.selection)
+      if (frame.type === 'assistant-text' && watchingInteractions) return receiveText(frame)
       if (frame.type === 'questions' && watchingInteractions) {
         liveQuestions = frame.requests
         return publishQuestions()
@@ -641,6 +662,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
 
   function changeMode(mode, lifetime) {
     return enqueue(async () => {
+      clearPreviews()
       // 新连接会重新扫描 rollout，旧文件被替换时不保留上一连接的补充条目。
       if (mode === 'connecting') {
         titleHistory.set(new Map())
@@ -1023,6 +1045,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     watch = nextWatch
     triedFallback = false
     if (!selected) {
+      void enqueue(clearPreviews)
       liveQuestions = []
       codexApprovals.set([])
       codexMcpRequests.set([])

@@ -16,6 +16,38 @@ function itemIsOlder(previous, item) {
 /** 按原生 ID 合并会话持有的轮次。条目数组随更新复用，变更结果保留被替换的条目及其最早位置。 */
 export function createLiveTranscript() {
   const byId = new Map()
+  const previews = new Map()
+
+  /** 文字可能先于轮首记录到达。只缓存预览，直到历史确认轮次后才允许投影和交互。 */
+  function receiveText({ turnId, itemId, startedAtMs, text, delta }) {
+    const record = byId.get(turnId)
+    if (record && (record.turn.status !== 'inProgress' || record.ids.has(itemId))) return
+    const pending = previews.get(turnId)
+    if (text === '') {
+      if (!pending?.delete(itemId)) return
+      if (!pending.size) previews.delete(turnId)
+    } else if (text !== undefined) {
+      const messages = pending ?? new Map()
+      messages.set(itemId, { itemId, startedAtMs, text })
+      if (!pending) previews.set(turnId, messages)
+    } else {
+      const message = pending?.get(itemId)
+      if (!message) return
+      message.text += delta
+    }
+    return record?.turn
+  }
+
+  /** 断线或切换视图时只重绘确实展示过临时文字的轮次。 */
+  function clearPreviews() {
+    const affected = []
+    for (const id of previews.keys()) {
+      const record = byId.get(id)
+      if (record) affected.push(record.turn)
+    }
+    previews.clear()
+    return affected
+  }
 
   /** 合并原生条目。投影失败时，可在下一次合并前回退本次修改。 */
   function reconcile(turn, updates = turn.items ?? [], prefixIds) {
@@ -31,12 +63,14 @@ export function createLiveTranscript() {
     const ids = record?.ids ?? new Map()
     const changes = new Map()
     const originalLength = items.length
+    const pending = previews.get(turn.id)
     function rollback() {
       for (const [index, previous] of changes) {
         if (index < originalLength) items[index] = previous
         else ids.delete(items[index].id)
       }
       items.length = originalLength
+      if (pending) previews.set(turn.id, pending)
       if (record) byId.set(turn.id, record)
       else byId.delete(turn.id)
     }
@@ -65,6 +99,12 @@ export function createLiveTranscript() {
         if (moved !== -1) firstChanged = Math.min(firstChanged, moved)
       }
       const merged = { ...next, items: orderedItems }
+      // 正式记录按原生 ID 接管文字。暂存旧集合，投影失败时和原生条目一起撤回。
+      if (pending) {
+        const remaining = next.status === 'inProgress' ? new Map([...pending].filter(([id]) => !ids.has(id))) : undefined
+        if (remaining?.size) previews.set(turn.id, remaining)
+        else previews.delete(turn.id)
+      }
       byId.set(turn.id, { turn: merged, ids: orderedIds })
       return { turn: merged, firstChanged, changes: [...changes].map(([index, previous]) => ({ item: items[index], previous })), rollback }
     } catch (error) {
@@ -73,5 +113,14 @@ export function createLiveTranscript() {
     }
   }
 
-  return { reconcile, getTurn: id => byId.get(id)?.turn, forgetTurn: id => byId.delete(id) }
+  return {
+    reconcile,
+    getTurn: id => byId.get(id)?.turn,
+    receiveText, clearPreviews,
+    previewsFor: id => previews.get(id)?.values(),
+    forgetTurn(id) {
+      previews.delete(id)
+      byId.delete(id)
+    },
+  }
 }

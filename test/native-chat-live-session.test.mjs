@@ -1839,6 +1839,118 @@ test('DSH 基座用独立会话来源列出、打开、显示消息和发送', a
   assert.equal(requests.mock.callCount(), 0)
 })
 
+test('实时文字在真实 DSH 聊天中逐段出现，工具之后另起步骤，历史接手时只留一份', async t => {
+  const { Context, UiConversation, registerAssistantConversationNode, registerChatConversationView } = await loadDshAssembly({
+    'dsh-client-ui-conversation/src/client/conversation/assembly.ts': 'UiConversation',
+    'dsh-client-ui-chat/src/client/conversation-nodes/assistant.ts': 'registerAssistantConversationNode',
+    'dsh-client-ui-chat/src/client/conversation-nodes/chat-snapshot-builder.ts': 'registerChatConversationView',
+  })
+  const source = mockTransport(t)
+  const ctx = new Context()
+  const sessionId = 'thread'
+  const { events } = createCodexHistory({ effect: install => t.after(install()) }, { id: sessionId })
+  const retained = createSnapshotStore({ retainedFacets: { conversation: 1 } })
+  t.after(() => retained.set({}))
+  const owner = { ctx, sessionId, eventSource: events }
+  const conversation = new UiConversation(ctx, { binding: () => owner, retainInfo: () => retained })
+  registerAssistantConversationNode(ctx)
+  registerChatConversationView(ctx)
+  const chat = conversation.binding(sessionId)
+  chat.activate('chat')
+  const messages = () => {
+    const view = chat.target('chat').getSnapshot()
+    return view.order.map(key => {
+      const { blocks, status, step } = view.nodes.get(key).data
+      return [step, status, blocks[0].text]
+    })
+  }
+  const emit = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const current = turn('active', 'inProgress', [ask])
+  const stream = (itemId, change) => emit({ type: 'assistant-text', turnId: current.id, itemId, startedAtMs: 100_100, ...change })
+  const history = (items, status = 'inProgress') => emit({ type: 'change', turn: { id: current.id, status }, items })
+  await emit({ type: 'snapshot', page: { data: [current] }, mode: 'live' })
+  await stream('progress', { text: '正在' })
+  assert.deepEqual(messages(), [[1, 'running', '正在']])
+  const first = events.getSnapshot()
+  await stream('progress', { delta: '核对' })
+  assert.equal(events.getSnapshot().change.kind, 'append')
+  assert.equal(first.entries.at(-1).event.data.chunk.text, '正在')
+  assert.deepEqual(messages(), [[1, 'running', '正在核对']])
+  const progress = { ...answer, id: 'progress', text: '核对完成', phase: 'commentary' }
+  const tool = { id: 'cmd', type: 'dynamicToolCall', status: 'completed', output: 'ok' }
+  await history([progress, tool])
+  await stream('progress', { text: '迟到的完成事件' })
+  await stream(answer.id, { text: '结' })
+  await stream(answer.id, { delta: '论' })
+  assert.deepEqual(messages(), [[1, 'settled', '核对完成'], [2, 'running', '结论']])
+  await stream(answer.id, { text: '最终结论' })
+  assert.deepEqual(messages().at(-1), [2, 'running', '最终结论'])
+  const final = { ...answer, text: '最终结论', phase: 'final_answer' }
+  await history([final], 'completed')
+  assert.deepEqual(messages(), [[1, 'settled', '核对完成'], [2, 'settled', '最终结论']])
+  const entries = events.getSnapshot().entries
+  assert.deepEqual(entries, projectCodexTurns([turn(current.id, 'completed', [ask, progress, tool, final])],
+    { firstSeq: entries[0].event.seq }))
+})
+
+test('实时文字能先于轮次到达，断线、回退和异常终态移除未确认预览', async t => {
+  const source = mockTransport(t)
+  const { events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const emit = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const partial = () => events.getSnapshot().entries.filter(e => e.type === 'transient').map(e => e.event.data.chunk.text).join('')
+  const preview = { type: 'assistant-text', turnId: 'active', itemId: 'answer', startedAtMs: 100_100 }
+  const current = turn('active', 'inProgress', [ask])
+  const snapshot = { type: 'snapshot', mode: 'live', page: { data: [current] } }
+  await emit({ ...snapshot, page: { data: [] } })
+  await emit({ ...preview, text: '开头' })
+  await emit({ ...preview, delta: '中间' })
+  await emit({ type: 'change', turn: current, items: [ask] })
+  assert.equal(partial(), '开头中间')
+  await source().onerror()
+  assert.equal(partial(), '')
+  await source().onopen()
+  await emit(snapshot)
+  await emit({ ...preview, delta: '无开头' })
+  assert.equal(partial(), '')
+  await emit({ ...preview, text: '新的开头' })
+  assert.equal(partial(), '新的开头')
+  await emit({ ...preview, text: '' })
+  assert.equal(partial(), '')
+  for (const status of ['interrupted', 'failed']) {
+    await emit({ ...snapshot, replace: true })
+    await emit({ ...preview, text: '部分' })
+    await emit({ type: 'change', turn: { id: current.id, status }, items: [] })
+    await emit({ ...preview, text: '迟到' })
+    assert.equal(partial(), '')
+  }
+  await emit({ ...snapshot, replace: true })
+  await emit({ ...preview, text: '回退前' })
+  await emit({ ...snapshot, replace: true })
+  assert.equal(partial(), '')
+})
+
+test('切走后实时文字不写入最近会话缓存，重新打开只采用新连接的前缀', async t => {
+  const source = mockTransport(t)
+  const retention = createSnapshotStore({ connectionCount: 1 })
+  const { events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' }, undefined, retention)
+  await Promise.resolve()
+  const snapshot = { data: JSON.stringify({ type: 'snapshot', mode: 'live', page: { data: [turn('active', 'inProgress', [ask])] } }) }
+  const text = value => ({ data: JSON.stringify({ type: 'assistant-text', itemId: 'reply', turnId: 'active', text: value, startedAtMs: 101_000 }) })
+  const previous = source()
+  await previous.onmessage(snapshot)
+  const before = events.getSnapshot().entries
+  await previous.onmessage(text('旧开头'))
+  assert.equal(events.getSnapshot().entries.at(-1).event.data.chunk.text, '旧开头')
+  retention.set({ connectionCount: 0 })
+  await previous.onmessage(text('迟到的回答'))
+  assert.deepEqual(events.getSnapshot().entries, before)
+  retention.set({ connectionCount: 1 })
+  await source().onmessage(snapshot)
+  await source().onmessage(text('新开头'))
+  await previous.onmessage(text('已失效'))
+  assert.equal(events.getSnapshot().entries.at(-1).event.data.chunk.text, '新开头')
+})
+
 test('取消补录后的无时间戳条目增量进入实际 DSH 组装器', async t => {
   const { Context, UiConversation, ConversationNodeAssembler } = await loadDshAssembly({
     'dsh-client-ui-conversation/src/client/conversation/assembly.ts': 'UiConversation',

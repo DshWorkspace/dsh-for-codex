@@ -1,10 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { openCodexReader } from './app-server.mjs'
+import { createAssistantText } from './assistant-text.mjs'
 import { approvalResponse, hydrateFileApproval, projectApprovalRequest } from './approval-requests.mjs'
 import { mcpElicitationResponse, projectMcpElicitation } from './mcp-elicitation.mjs'
 
-const isWaiting = status => status?.type === 'active'
-  && status.activeFlags?.some(flag => flag === 'waitingOnUserInput' || flag === 'waitingOnApproval')
 const isRequestId = value => (typeof value === 'string' && value.length > 0) || Number.isSafeInteger(value)
 const isObject = value => value && typeof value === 'object' && !Array.isArray(value)
 
@@ -21,7 +20,7 @@ function requestAnswers(questions, answers) {
   return Object.fromEntries(entries.map(([id, { answers }]) => [id, { answers }]))
 }
 
-/** 为正在查看且等待用户操作的线程建立一次短期订阅，转交原生问答、审批和 MCP 请求。 */
+/** 当前查看者共用运行期间的原生订阅，接收助手文字并转交问答、审批和 MCP 请求。 */
 export function createQuestionBridge(socketPath, ownerSignal) {
   const watched = new Map()
 
@@ -45,7 +44,15 @@ export function createQuestionBridge(socketPath, ownerSignal) {
     clearTimeout(state.retry)
     state.retry = undefined
     state.subscription?.abort()
+    state.text.clear()
     clearRequests(state)
+  }
+
+  function update(state, status) {
+    state.active = status?.type === 'active'
+    if (state.active) void attach(state)
+    // 历史观察与交互使用不同连接，已有请求仍由原生 resolved 通知关闭。
+    else if (status == null || !state.requests.size) release(state)
   }
 
   function publishRequest(state, id, type, request) {
@@ -74,14 +81,14 @@ export function createQuestionBridge(socketPath, ownerSignal) {
       state.requests.delete(params.requestId)
       state.submitting.delete(params.requestId)
       publish(state, entry.type)
-      if (!state.waiting && !state.requests.size) release(state)
+      if (!state.active && !state.requests.size) release(state)
       return
     }
     if (method === 'thread/status/changed') {
-      state.waiting = isWaiting(params.status)
-      if (!state.waiting && !state.requests.size) release(state)
+      update(state, params.status)
       return
     }
+    if (id === undefined) return state.text.receive(method, params)
     if (!isRequestId(id) || state.requests.has(id)) return
     if (method === 'mcpServer/elicitation/request') {
       publishRequest(state, id, 'mcp-requests', projectMcpElicitation(params))
@@ -99,30 +106,32 @@ export function createQuestionBridge(socketPath, ownerSignal) {
   }
 
   async function attach(state) {
-    if (!state.waiting || !state.listeners.size || state.subscription || state.retry) return
+    if (!state.active || !state.listeners.size || state.subscription || state.retry) return
     const subscription = new AbortController()
     state.subscription = subscription
     let connection
     try {
       connection = await openCodexReader(socketPath, subscription.signal, message => receive(state, message))
       state.connection = connection
-      // 等待状态可能已变化。再次读回状态，避免恢复已离开的线程或把冷线程载入运行时。
+      // 广播可能已经过时。只在查看者仍在、线程仍活跃时加入，不为浏览历史唤醒冷线程。
       const { thread } = await connection.request('thread/read', { threadId: state.threadId })
-      if (!isWaiting(thread.status) || thread.archived || thread.ephemeral || thread.canAcceptDirectInput === false) {
-        state.waiting = false
+      subscription.signal.throwIfAborted()
+      if (thread.status?.type !== 'active' || thread.archived || thread.ephemeral || thread.canAcceptDirectInput === false) {
+        state.active = false
         return
       }
       // 热恢复只附加当前连接。Codex 在回复后重放未解决请求，既有 CLI 连接仍可回答。
       await connection.request('thread/resume', { threadId: state.threadId, excludeTurns: true })
       await connection.closed
     } catch {
-      // 订阅失败时保留独立的历史流，等待期间继续尝试重放。
+      // 订阅失败时保留独立的历史流，运行期间继续尝试加入。
     } finally {
       connection?.close()
       state.connection = undefined
       state.subscription = undefined
+      state.text.clear()
       clearRequests(state)
-      if (state.waiting && state.listeners.size) {
+      if (state.active && state.listeners.size) {
         state.retry = setTimeout(() => {
           state.retry = undefined
           void attach(state)
@@ -136,10 +145,12 @@ export function createQuestionBridge(socketPath, ownerSignal) {
     const lifetime = ownerSignal ? AbortSignal.any([signal, ownerSignal]) : signal
     if (lifetime.aborted) return { update() {} }
     if (!watched.has(threadId)) {
-      watched.set(threadId, { threadId, listeners: new Set(), requests: new Map(), submitting: new Set() })
+      const listeners = new Set()
+      watched.set(threadId, { threadId, listeners, text: createAssistantText(listeners), requests: new Map(), submitting: new Set() })
     }
     const state = watched.get(threadId)
     state.listeners.add(listener)
+    state.text.replay(listener)
     for (const type of new Set([...state.requests.values()].map(entry => entry.type))) {
       listener(frame(state, type))
     }
@@ -151,11 +162,7 @@ export function createQuestionBridge(socketPath, ownerSignal) {
     }, { once: true })
     return {
       update(status) {
-        if (lifetime.aborted) return
-        state.waiting = isWaiting(status)
-        if (state.waiting) void attach(state)
-        // 被动流与订阅使用不同连接，已有请求仍由原生 resolved 通知关闭。
-        else if (status == null || !state.requests.size) release(state)
+        if (!lifetime.aborted) update(state, status)
       },
     }
   }

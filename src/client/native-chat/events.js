@@ -182,7 +182,7 @@ function mergeCancelledToolCalls(items, cancelled, firstChanged, previous) {
 
 function turnEvents(turn, number, {
   provider = 'codex', model = '', createdAt, attachments, cancelledToolCalls, turnWorkingDirectories,
-  goalInputs, goalCompletions, renderMarkdown = renderChatMarkdown, liveTurns, fileThreadId,
+  goalInputs, goalCompletions, renderMarkdown = renderChatMarkdown, liveTurns, fileThreadId, previews,
 }, firstChanged = 0) {
   const source = { kind: 'model', provider, model }
   const cancelled = cancelledToolCalls?.get(turn.id)
@@ -252,6 +252,17 @@ function turnEvents(turn, number, {
   let { offset = 0, step = 0, activity = false, hasUserInput = false, lastTime = startedAt } = checkpoints?.[from - 1] ?? {}
   if (checkpoints) checkpoints.length = from
   const coordinates = () => ({ turn: number, step })
+  function beginItem(start, end, startsMessage) {
+    // DSH 每步容纳一条助手消息。预览和正式记录共用分步规则，首步保留轮首输入。
+    if (step === 0 || (activity && startsMessage)) {
+      if (step > 0) emit('step/end', lastTime, coordinates())
+      step++
+      emit('step/start', start, coordinates())
+      activity = false
+    }
+    lastTime = end
+  }
+
   function projectItem(item) {
     const isSubagentActivity = item.type === 'subAgentActivity'
     if (isSubagentActivity && !subagentActivityKinds.includes(item.kind)) return
@@ -264,14 +275,7 @@ function turnEvents(turn, number, {
 
     const start = item.startedAtMs ?? item.completedAtMs ?? lastTime
     const end = item.completedAtMs ?? start
-    // DSH 以 step 存放一条 Assistant 消息，首步需包含用户输入以生成正常的对话导航。
-    if (step === 0 || (activity && (isAssistant || isUser))) {
-      if (step > 0) emit('step/end', lastTime, coordinates())
-      step++
-      emit('step/start', start, coordinates())
-      activity = false
-    }
-    lastTime = end
+    beginItem(start, end, isAssistant || isUser)
 
     if (item.type === 'codexQuestionReply') {
       emit('user/message', end, { id: item.id, role: 'user', content: [textBlock(JSON.stringify(questionReplyContent(item.replies)))],
@@ -351,6 +355,14 @@ function turnEvents(turn, number, {
     liveTurns.set(turn.id, { checkpoints, firstTimedIndex, startedAt, goalMessageId, goalItemIndex, openCompactionIndex, cancelledMerge })
   } else liveTurns?.delete(turn.id)
 
+  // 预览只占用显示窗口的末尾，不写进原生条目检查点。历史补齐时从原来的步骤重新接续。
+  if (previews) {
+    for (const { itemId, startedAtMs, text } of previews) {
+      beginItem(startedAtMs, startedAtMs, true)
+      emit('assistant/live-chunk', startedAtMs, { ...coordinates(), attemptId: itemId, chunk: textDelta(text) })
+      activity = true
+    }
+  }
   if (turn.status !== 'inProgress') {
     if (step > 0) emit('step/end', lastTime, coordinates())
     emit('turn/end', milliseconds(turn.completedAt) ?? lastTime, {
@@ -364,8 +376,22 @@ function turnEvents(turn, number, {
   return { offset, events }
 }
 
+function textDelta(text) {
+  return { type: 'text-delta', index: 0, text }
+}
+
 function eventEntries(events, start) {
-  return events.map((event, index) => ({ type: 'event', event: { ...event, seq: start + index } }))
+  return events.map((event, index) => ({
+    type: event.type === 'assistant/live-chunk' ? 'transient' : 'event', event: { ...event, seq: start + index },
+  }))
+}
+
+/** 连续文字直接追加到同一助手步骤。历史插入或前缀替换仍走正常的轮次投影。 */
+export function projectTextDelta(previous, { itemId, delta }) {
+  if (!delta || previous?.type !== 'transient' || previous.event.data.attemptId !== itemId) return
+  const { event } = previous
+  return { type: 'transient', event: { ...event, seq: event.seq + 1, time: Date.now(),
+    data: { ...event.data, chunk: textDelta(delta) } } }
 }
 
 /** 从首个变化的原生条目继续转换，给出应替换的事件后缀及其位置。 */
