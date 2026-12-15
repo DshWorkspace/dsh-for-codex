@@ -1,17 +1,3 @@
-/** 取消一次等待不会中断仍被其他视图使用的目录或事件流。 */
-export async function waitForRead(operation, signal) {
-  if (!signal) return operation
-  const cancelled = Promise.withResolvers()
-  const abort = () => cancelled.reject(signal.reason)
-  signal.addEventListener('abort', abort, { once: true })
-  if (signal.aborted) abort()
-  try {
-    return await Promise.race([operation, cancelled.promise])
-  } finally {
-    signal.removeEventListener('abort', abort)
-  }
-}
-
 /** 页面和 Host 只根据握手及 Agent 公布的位置启用原生写操作。 */
 export function acpHistorySupport(capabilities = {}) {
   const { grok, sessionCapabilities: methods = {}, air = [] } = capabilities

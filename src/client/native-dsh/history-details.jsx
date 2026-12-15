@@ -1,4 +1,6 @@
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { cloneElement, memo, useEffect, useRef } from 'react'
+import { adaptChildren } from './element-tree.js'
 import { adaptSlot } from './slot-adapter.js'
 
 const locale = 'codex.history.details'
@@ -33,6 +35,43 @@ function openTurnId({ timeline }) {
   return turn?.status === 'open' ? turn.start?.data.codexTurnId : undefined
 }
 
+// DSH 的折叠状态由过程行自己持有。只在它仍有原生标题和内容容器时裁剪首次挂载的成员。
+const HistoryProcess = memo(function HistoryProcess({ render, ...props }) {
+  const group = render(props)
+  const root = group?.props
+  const [header, body] = Array.isArray(root?.children) ? root.children : []
+  const open = header?.props?.children?.props?.open
+  const expanded = open || root?.['data-group-expanded-mode']
+  const shown = useRef(false)
+  useEffect(() => {
+    // 展开过的行保留原生局部状态和收起动画，也继续支持浏览器页面查找。
+    if (expanded) shown.current = true
+  }, [expanded])
+  if (shown.current || open !== false || expanded || !Object.hasOwn(root, 'data-step-process')
+    || root.children.length !== 2 || !Object.hasOwn(body?.props ?? {}, 'data-step-process-body')) return group
+  const content = adaptChildren(body, element => {
+    const { members } = element.props
+    if (!Array.isArray(members)) return element
+    const visible = members.filter(member => {
+      const node = props.nodeStore.get(member.key)
+      const tool = node?.kind === 'tool-call' && node.data.root
+      // 问答的历史定位和可见回执依赖工具行锚点，始终保留。运行中的轮次也不裁剪。
+      return !tool || tool.kind !== 'tool-result' || tool.meta?.codexQuestionReply || node.location.turn?.status !== 'closed'
+    })
+    return visible.length === members.length ? element : cloneElement(element, { members: visible })
+  })
+  return content === body ? group : cloneElement(group, {}, header, content)
+})
+
+/** 沿用 DSH 的 memo 聊天流与分组，其他来源和未识别的插槽实现原样渲染。 */
+const HistoryFlow = memo(function HistoryFlow({ render, ...props }) {
+  return adaptChildren(render(props), element => {
+    const group = element.type?.type
+    if (typeof group !== 'function' || !element.props.groupKey || !element.props.nodeStore) return element
+    return <HistoryProcess key={element.key} render={group} {...element.props} />
+  })
+})
+
 /** 在摘要所属的轮次显示补读状态和失败重试。会话负责合并原生条目和取消失效的读取。 */
 export function installHistoryDetails(ctx) {
   ctx.effect(() => ctx.locale.register(locale, labels))
@@ -48,7 +87,9 @@ export function installHistoryDetails(ctx) {
       component({ historySession, ...props }) {
         const turnId = props.useChat(openTurnId)
         return <>
-          <Native {...props} />
+          {historySession?.loadHistoryDetails && typeof Native.type === 'function'
+            ? <HistoryFlow render={Native.type} {...props} />
+            : <Native {...props} />}
           {turnId && <HistoryDetails turnId={turnId} historySession={historySession} useProjection={props.useProjection} t={t} />}
         </>
       },

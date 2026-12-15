@@ -716,6 +716,11 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     pending?.controller.abort()
   }
 
+  function interacting() {
+    for (const view of historyViews) if (view.interacting?.()) return true
+    return false
+  }
+
   /** 预取和手动加载共享当前游标。手动点击可接续已经发出的预读。 */
   function startProgressiveHistory(limit, manual) {
     if (!historyView || !nextCursor || limit <= 0) return
@@ -750,6 +755,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
           await readOlderHistory(thread.id, cursor, job.limit - job.delivered, async page => {
             if (page.nextCursor === cursor) throw new Error('Codex 返回了重复的分页游标。')
             const images = await readInlineCodexAttachments(page.data, lifetime)
+            if (!isManual() && interacting()) await afterHistoryPaint(lifetime, () => !isManual() && interacting())
             const committed = await enqueue(() => {
               if (progressiveHistory !== job || nextCursor !== cursor) return false
               const before = rows.length
@@ -880,18 +886,24 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   async function loadHistoryDetails(turnId, owner = signal) {
     const detail = partialTurns.get(turnId)
     if (!detail || !historyView) return false
-    if (detail.request) return detail.request
+    if (detail.request) {
+      if (owner === signal) detail.manual = true
+      return detail.request
+    }
     const controller = new AbortController()
     detail.controller = controller
     const lifetime = AbortSignal.any([owner, signal, historyView.signal, controller.signal])
     const cursor = detail.cursor
     const descending = state.getSnapshot().historyMode === 'paginated'
     detail.error = false
+    detail.manual = owner === signal
     detail.request = Promise.resolve().then(async () => {
       try {
         const page = await readPage('history-items', { threadId: thread.id, turnId, ...(cursor && { cursor }),
           ...(descending && { sortDirection: 'desc' }), ...(!cursor && detail.beforeItem && { beforeItem: detail.beforeItem }) }, lifetime)
         if (cursor && page.nextCursor === cursor) throw new Error('Codex 返回了重复的分页游标。')
+        // 排队前让出主线程，实时消息不应被后台详情的等待挡住。搜索定位可接管同一个请求。
+        if (!detail.manual && interacting()) await afterHistoryPaint(lifetime, () => !detail.manual && interacting())
         return await enqueue(async () => {
           if (partialTurns.get(turnId) !== detail) return false
           const pageIds = page.data.map(item => item.id)
@@ -912,7 +924,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
             publish()
             publishState()
             publishQuestions()
-          }, owner === signal)
+          }, detail.manual)
           return true
         }, lifetime)
       } catch {

@@ -212,7 +212,7 @@ export function createHistoryCatalog(signal, open) {
       state.readStates[threadId] = readState
       const unread = readState.firstUnread != null
       if (unread && !state.unreadIds.includes(threadId)) state.unreadIds.push(threadId)
-      if (!unread) state.unreadIds = state.unreadIds.filter(id => id !== threadId)
+      if (!unread && state.unreadIds.includes(threadId)) state.unreadIds = state.unreadIds.filter(id => id !== threadId)
     })
   }
 
@@ -401,6 +401,7 @@ export function createHistoryCatalog(signal, open) {
       const thread = child ?? threads[index]
       if (!thread) return
       const updated = withThreadStatus(thread, status)
+      if (thread.blank === updated.blank && JSON.stringify(thread.status) === JSON.stringify(status)) return
       // 首次执行后，尚未重新读取的清单或启动增量也不能把该会话恢复成可复用草稿。
       if (thread.blank && !updated.blank) threadChanges.set(threadId, updated)
       store.update(state => {
@@ -414,12 +415,12 @@ export function createHistoryCatalog(signal, open) {
     },
     applyUnread({ replace, added, removed }) {
       followsLocalReceipts = true
-      store.update(state => {
-        const ids = new Set(replace ? [] : state.unreadIds)
-        for (const id of removed) ids.delete(id)
-        for (const id of added) ids.add(id)
-        state.unreadIds = [...ids]
-      })
+      const previous = store.getSnapshot().unreadIds
+      const ids = new Set(replace ? [] : previous)
+      for (const id of removed) ids.delete(id)
+      for (const id of added) ids.add(id)
+      if (ids.size === previous.length && previous.every(id => ids.has(id))) return
+      store.update(state => { state.unreadIds = [...ids] })
     },
     select(thread, explicit = false) {
       store.update(state => {
@@ -456,7 +457,8 @@ export function createHistoryCatalog(signal, open) {
     } else if (frame.type === 'thread') {
       const { id, thread, readState, workspacePaths, confirmedCreation } = frame
       const { childThreads, threads } = store.getSnapshot()
-      const previous = childThreads[id] ?? threads.find(thread => thread.id === id)
+      const index = threads.findIndex(thread => thread.id === id)
+      const previous = childThreads[id] ?? threads[index]
       const status = observedStatuses.get(id) ?? thread?.status ?? previous?.status
       // 仅归档清单和显式归档事件提供这个字段。普通摘要更新应保留已有状态。
       const archived = thread?.archived ?? previous?.archived
@@ -492,10 +494,16 @@ export function createHistoryCatalog(signal, open) {
       }
       Object.assign(changedPaths, workspacePaths)
       store.update(state => {
-        state.threads = applyChanges(state.threads, [[id, current]])
-        if (current) seedActivity(state, [current])
-        else delete state.activityByThread[id]
-        sortThreadsByActivity(state)
+        if (current) {
+          const activity = state.activityByThread[id]
+          if (index < 0) state.threads.push(current)
+          else state.threads[index] = current
+          seedActivity(state, [current])
+          if (index < 0 || state.activityByThread[id] !== activity) sortThreadsByActivity(state)
+        } else {
+          if (index >= 0) state.threads.splice(index, 1)
+          delete state.activityByThread[id]
+        }
         if (current && !thread.blank) recordNewThreads(state, [current], confirmedCreation)
         Object.assign(state.workspacePaths, workspacePaths)
         if (current && state.selected?.id === id) state.selected = current

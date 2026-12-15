@@ -89,6 +89,22 @@ export async function readHistoryItemPage(request, threadId, turnId, cursor, lim
   return { data: page.data.map(flattenHistoryItem), nextCursor: page.nextCursor }
 }
 
+/** 中间插入会触发 DSH 重建窗口。在同一连接合并轻量页，达到详情预算就交还原生游标。 */
+export async function readHistoryItemBatch(request, threadId, turnId, cursor, sortDirection) {
+  const data = []
+  let bytes = 0
+  const pages = iterateCodexPages(next => readHistoryItemPage(request, threadId, turnId, next,
+    Math.min(itemPageSize, detailItems - data.length), sortDirection), cursor)
+  for await (const page of pages) {
+    data.push(...page.data)
+    bytes += jsonBytes(page.data)
+    // 不截断最后一页，否则客户端恢复时会跳过已读取但还没有交付的条目。
+    if (!page.nextCursor || data.length >= detailItems || bytes >= detailBytes) {
+      return { data, nextCursor: page.nextCursor }
+    }
+  }
+}
+
 async function readFullTurn(request, threadId, turn, estimate, maxItems, maxBytes) {
   if (estimate?.items > maxItems || estimate?.bytes > maxBytes) return null
   if (turn.itemsView !== 'summary') {

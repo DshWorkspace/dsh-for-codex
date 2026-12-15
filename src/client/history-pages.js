@@ -37,11 +37,16 @@ export async function readOlderHistory(threadId, cursor, limit, receive, signal)
   throw signal.reason ?? new Error('Codex 历史在读取完成前中断。')
 }
 
-/** 两帧之间允许浏览器先绘制并处理输入，隐藏页面则等恢复可见或取消。 */
-export function afterHistoryPaint(signal) {
+/** 后台交付优先让出输入和滚动时段，单批最多额外等约 750 毫秒，隐藏页面等恢复或取消。 */
+export function afterHistoryPaint(signal, interacting) {
   if (signal.aborted || typeof requestAnimationFrame !== 'function') return Promise.resolve()
   return new Promise(resolve => {
-    let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(finish) })
+    const deadline = performance.now() + 750
+    let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(check) })
+    function check() {
+      if (interacting?.() && performance.now() < deadline) frame = requestAnimationFrame(check)
+      else finish()
+    }
     function finish() {
       cancelAnimationFrame(frame)
       signal.removeEventListener('abort', finish)

@@ -3,6 +3,7 @@ import { once } from 'node:events'
 import { createConnection } from 'node:net'
 import { promisify } from 'node:util'
 import WebSocket from 'ws'
+import { waitForRead } from '../shared/wait-for-read.js'
 
 const run = promisify(execFile)
 const maxFrameBytes = 16 * 1024 * 1024
@@ -16,14 +17,34 @@ export class CodexRpcError extends Error {
   }
 }
 
-export async function findCodexSocket(signal) {
-  const executable = process.env.DSH_CODEX_BIN || 'codex'
-  const { stdout } = await run(executable, ['app-server', 'daemon', 'version'], { signal })
+let discovery
+
+async function discoverSocket(executable) {
+  const { stdout } = await run(executable, ['app-server', 'daemon', 'version'], { timeout: 15_000 })
   const daemon = JSON.parse(stdout)
   if (daemon.status !== 'running' || !daemon.socketPath) {
     throw new Error('当前环境没有可连接的 Codex App Server。')
   }
   return daemon.socketPath
+}
+
+function currentDiscovery() {
+  const executable = process.env.DSH_CODEX_BIN || 'codex'
+  const home = process.env.CODEX_HOME || process.env.HOME
+  if (discovery?.executable !== executable || discovery.home !== home) {
+    const pending = { executable, home, promise: discoverSocket(executable) }
+    discovery = pending
+    pending.promise.catch(() => {
+      if (discovery === pending) discovery = undefined
+    })
+  }
+  return discovery
+}
+
+/** 共享当前 CLI 和 Codex 主目录下的地址发现，调用者取消只结束自己的等待。 */
+export async function findCodexSocket(signal) {
+  signal?.throwIfAborted()
+  return waitForRead(currentDiscovery().promise, signal)
 }
 
 function sendJson(ws, value, callback) {
@@ -50,7 +71,22 @@ function sendJson(ws, value, callback) {
 /** 接收原生 RPC 回复、服务端请求与 daemon 广播。onMessage 同时收到原始消息的字节数。 */
 export async function openCodexReader(socketPath, signal, onMessage = () => {}) {
   const setup = AbortSignal.any([signal, AbortSignal.timeout(15_000)])
-  const endpoint = socketPath || await findCodexSocket(setup)
+  if (socketPath) return connectReader(socketPath, signal, setup, onMessage)
+  setup.throwIfAborted()
+  const source = currentDiscovery()
+  const endpoint = await waitForRead(source.promise, setup)
+  try {
+    return await connectReader(endpoint, signal, setup, onMessage)
+  } catch (error) {
+    // daemon 重启后原 socket 可能消失。只恢复握手，不在这里重试调用方的业务操作。
+    if (setup.aborted || !['ENOENT', 'ECONNREFUSED'].includes(error.code)) throw error
+    if (discovery === source) discovery = undefined
+    const next = await findCodexSocket(setup)
+    return connectReader(next, signal, setup, onMessage)
+  }
+}
+
+async function connectReader(endpoint, signal, setup, onMessage) {
   setup.throwIfAborted()
   const ws = new WebSocket('ws://localhost/', {
     createConnection: () => createConnection({ path: endpoint }),

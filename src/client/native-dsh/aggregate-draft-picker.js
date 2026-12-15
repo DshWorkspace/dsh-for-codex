@@ -6,8 +6,16 @@ export function createAggregateDraftPicker(sources, { sessionIdentity, sessions,
   const byId = new Map(sources.map(source => [source.id, source]))
   const available = id => choices.some(source => source.id === id)
   const sessionSource = id => byId.get(sessionIdentity(id).sourceId)
-  const currentSession = () => Object.values(sessions.list.getSnapshot().byId)
-    .find(session => (session.retainedBy?.mainView ?? 0) > 0)
+  let previousRows
+  let retained
+  function currentSession() {
+    const rows = sessions.list.getSnapshot().byId
+    if (rows !== previousRows) {
+      previousRows = rows
+      retained = Object.values(rows).find(session => (session.retainedBy?.mainView ?? 0) > 0)
+    }
+    return retained
+  }
   const workspaceOf = id => workspaces.list.getSnapshot().items.find(workspace => workspace.sessionIds.includes(id))
   const stagedSource = () => byId.get(staged.getSnapshot())
   function sourceForSession(id) {

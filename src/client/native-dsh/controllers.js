@@ -128,9 +128,11 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
         const nextNative = catalog.store.getSnapshot()
         const nextLocal = localSessions.getSnapshot()
         if (nextNative !== native || nextLocal !== local) {
+          const threads = nextNative.threads === native?.threads && nextLocal === local
+            ? merged.threads : nextLocal.length ? [...nextNative.threads, ...nextLocal] : nextNative.threads
           native = nextNative
           local = nextLocal
-          merged = { ...native, threads: [...native.threads, ...local] }
+          merged = { ...native, threads }
         }
         return merged
       }
@@ -177,7 +179,11 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
   function syncSessions() {
     syncManualOrder()
     const snapshot = projected.getSnapshot().sessions
-    list.set({ ...snapshot, phase: initialization === 'ready' ? snapshot.phase : 'pending' })
+    const phase = initialization === 'ready' ? snapshot.phase : 'pending'
+    const current = list.getSnapshot()
+    if (current.byId === snapshot.byId && current.ids === snapshot.ids && current.phase === phase
+      && current.projectionsBySession === snapshot.projectionsBySession) return
+    list.set(phase === snapshot.phase ? snapshot : { ...snapshot, phase })
   }
 
   function retainInfo(id) {

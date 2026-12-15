@@ -2,7 +2,7 @@ import { AcpHostError } from './transport.mjs'
 import { catalogInfo, listHistory, searchHistory } from './history-catalog.mjs'
 import { readGrokHistory, readTranscript, readHistoryOptions } from './history-read.mjs'
 import { mutateHistory } from './history-actions.mjs'
-import { waitForRead } from '../../shared/acp-history.js'
+import { waitForRead } from '../../shared/wait-for-read.js'
 
 const actions = new Set(['search', 'rename', 'archive', 'unarchive', 'delete', 'fork', 'rewind'])
 const recentLimit = 16

@@ -93,6 +93,46 @@ test('聚合页的 Codex 目录就绪时由 DSH 导航继续恢复原会话', ()
   assert.deepEqual(codex.sessions.list.getSnapshot().ids, ['same-id'])
 })
 
+test('千条会话的已读、状态和选中变化只更新相关行，移动时保留其他工作区', t => {
+  const threads = Array.from({ length: 1200 }, (_, i) => ({
+    id: 't' + i, cwd: '/project-' + i % 80, updatedAt: i, name: '记录' + i, status: { type: 'idle' },
+  }))
+  const store = createSnapshotStore({ projects: [], threads, workspacePaths: {}, newThreadIds: [], childThreads: {} })
+  const ctx = { slots: { subscribe() {} }, effect: install => install(), inject() {} }
+  const codex = createCodexControllers(ctx, { store }, undefined, undefined, true)
+  codex.start()
+  const list = codex.sessions.list
+  const spaces = codex.workspaces.list
+  const actors = t.mock.fn()
+  const groups = t.mock.fn()
+  t.after(list.subscribe(actors))
+  t.after(spaces.subscribe(groups))
+  const before = list.getSnapshot()
+  const initial = spaces.getSnapshot()
+  const set = fields => store.set({ ...store.getSnapshot(), ...fields })
+  set({ unreadIds: ['t5'] })
+  assert.equal(actors.mock.callCount(), 0)
+  assert.equal(groups.mock.callCount(), 0)
+  const active = { ...threads[5], status: { type: 'active' } }
+  set({ threads: threads.with(5, active) })
+  const running = list.getSnapshot()
+  assert.equal(running.byId.t5.running, true)
+  assert.equal(running.ids, before.ids)
+  assert.deepEqual(running.ids.filter(id => running.byId[id] !== before.byId[id]), ['t5'])
+  set({ threads: threads.with(5, { ...active, status: { ...active.status } }) })
+  assert.equal(actors.mock.callCount(), 1)
+  set({ selected: active })
+  assert.equal(list.getSnapshot().byId.t5.retainedBy.mainView, 1)
+  assert.equal(spaces.getSnapshot(), initial)
+  assert.equal(groups.mock.callCount(), 0)
+  set({ threads: threads.with(5, { ...active, cwd: '/elsewhere' }) })
+  const moved = spaces.getSnapshot()
+  assert.equal(moved.items.find(row => row.path === '/project-5').sessionIds.includes('t5'), false)
+  assert.deepEqual(moved.items.find(row => row.path === '/elsewhere').sessionIds, ['t5'])
+  assert.equal(moved.items.find(row => row.path === '/project-7'), initial.items.find(row => row.path === '/project-7'))
+  assert.equal(groups.mock.callCount(), 1)
+})
+
 test('混排页的原生问答按发起会话交回 DSH', async t => {
   const nativeAnswer = t.mock.fn(async () => ({ ok: true, value: true }))
   const questions = Object.create({ answer: nativeAnswer })
@@ -2123,6 +2163,29 @@ test('实时活动与历史回放共享子智能体状态，重复条目保留�
   ])
   assert.strictEqual(activities().at(-1), streamed.at(-1))
   assert.equal(history.events.getSnapshot().entries.some(({ event }) => event.type === 'tool/call'), false)
+})
+
+test('目录和会话重放相同状态与未读清单时不重复通知，等待标记仍即时显示', async t => {
+  mockTransport(t)
+  const active = { type: 'active', activeFlags: [] }
+  const thread = { id: 'running', status: active }
+  globalThis.fetch = async url => Response.json({
+    projects: [], threads: url.pathname.endsWith('/archived') ? [] : [thread], workspacePaths: {}, complete: true,
+  })
+  const lifetime = new AbortController()
+  t.after(() => lifetime.abort())
+  const catalog = createHistoryCatalog(lifetime.signal)
+  await new Promise(setImmediate)
+  const changed = t.mock.fn()
+  t.after(catalog.store.subscribe(changed))
+  catalog.setStatus(thread.id, { ...active })
+  catalog.applyUnread({ replace: true, added: [], removed: [] })
+  assert.equal(changed.mock.callCount(), 0)
+  catalog.applyUnread({ added: [thread.id], removed: [] })
+  catalog.applyUnread({ added: [thread.id], removed: [] })
+  catalog.setStatus(thread.id, { ...active, activeFlags: ['waitingOnApproval'] })
+  assert.equal(changed.mock.callCount(), 2)
+  assert.deepEqual(catalog.store.getSnapshot().threads[0].status.activeFlags, ['waitingOnApproval'])
 })
 
 test('项目归属通知早于归档清单时保留归档状态，显式取消归档仍生效', async t => {

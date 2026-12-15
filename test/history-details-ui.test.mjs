@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { transformSync } from 'esbuild'
+import { createElement, memo } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 
 const source = new URL('../src/client/native-dsh/history-details.jsx', import.meta.url)
 
@@ -30,11 +32,11 @@ function elementWith(node, match) {
   return node?.props && elementWith(node.props.children, match)
 }
 
-async function fixture() {
+async function fixture(nativeFlow = () => null) {
   const { installHistoryDetails } = await load()
   const registrations = new Map()
   const dictionaries = new Map()
-  const flow = { inject: () => ({}), component: () => null }
+  const flow = { inject: () => ({}), component: nativeFlow }
   const turn = { start: { data: { codexTurnId: 'native-turn' } }, status: 'open' }
   const timeline = { turnOrder: [15], turns: new Map([[15, turn]]) }
   const details = { 'native-turn': { loading: false } }
@@ -63,9 +65,34 @@ async function fixture() {
   const tail = registrations.get('conversation.chat.turnTail')
   return { turn, details, requests,
     tail: () => tail.component({ ...props, turn, ...tail.inject('thread'), t: ctx.locale.bind(tail.locale) }),
-    flow: () => flow.component({ ...props, ...flow.inject('thread') }),
+    flow: (extra = {}) => flow.component({ ...props, ...flow.inject('thread'), ...extra }),
   }
 }
+
+test('已折叠的历史过程延迟挂载工具，展开、平铺和运行中的过程保留全部内容', async () => {
+  const members = ['command', 'question', 'reasoning'].map(key => ({ key }))
+  const Header = ({ open }) => createElement('button', { 'aria-expanded': open }, '过程')
+  const Members = ({ members }) => members.map(member => member.key)
+  const Group = memo(({ open, flat }) => createElement('div', { 'data-step-process': '', 'data-group-expanded-mode': flat || undefined },
+    createElement('div', {}, createElement(Header, { open })),
+    createElement('div', { 'data-step-process-body': '' }, createElement(Members, { members }))))
+  const Flow = memo(props => createElement(Group, { ...props, groupKey: 'tools' }))
+  const { flow } = await fixture(Flow)
+  function render(status, open, flat = false, extra = {}) {
+    const nodeStore = { get: key => ({
+      kind: key === 'reasoning' ? 'assistant-step' : 'tool-call', location: { kind: 'step', turn: { status } },
+      data: { root: { kind: 'tool-result', meta: { codexQuestionReply: key === 'question' } } },
+    }) }
+    return renderToStaticMarkup(flow({ nodeStore, open, flat, ...extra }))
+  }
+  const collapsed = render('closed', false)
+  assert.doesNotMatch(collapsed, /command/)
+  assert.match(collapsed, /questionreasoning/)
+  assert.match(render('closed', true), /commandquestionreasoning/)
+  assert.match(render('open', false), /commandquestionreasoning/)
+  assert.match(render('closed', false, true), /commandquestionreasoning/)
+  assert.match(render('closed', false, false, { historySession: undefined }), /commandquestionreasoning/)
+})
 
 const button = node => elementWith(node, element => element.type === 'button')
 const status = node => elementWith(node, element => element.props?.role === 'status')?.props.children

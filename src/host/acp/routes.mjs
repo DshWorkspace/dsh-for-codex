@@ -8,7 +8,7 @@ import { AcpSession } from './session.mjs'
 import { AcpHostError, openAcpTransport, publicAcpError } from './transport.mjs'
 
 import { sessionStream } from './session-stream.mjs'
-import { waitForRead } from '../../shared/acp-history.js'
+import { waitForRead } from '../../shared/wait-for-read.js'
 import { createAcpSchedule } from './schedule.mjs'
 import { createAcpHistory } from './history.mjs'
 import { createAcpFiles } from './files.mjs'

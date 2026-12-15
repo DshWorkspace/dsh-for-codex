@@ -124,7 +124,7 @@ export function createCatalogReader(socketPath, signal, cacheDirectory) {
   const pending = new Map()
 
   async function openSource() {
-    if (!cacheDirectory) return { endpoint: socketPath }
+    if (!cacheDirectory) return
     const timeout = AbortSignal.timeout(15_000)
     const discoverySignal = signal ? AbortSignal.any([signal, timeout]) : timeout
     const endpoint = socketPath || await findCodexSocket(discoverySignal)
@@ -132,7 +132,6 @@ export function createCatalogReader(socketPath, signal, cacheDirectory) {
     const cached = await readCatalogCache(cachePath)
     discoverySignal.throwIfAborted()
     if (cached) snapshot = cached
-    return { endpoint, cachePath }
   }
 
   return async function readCatalog(complete, freshRequired = false) {
@@ -140,7 +139,7 @@ export function createCatalogReader(socketPath, signal, cacheDirectory) {
       source = undefined
       throw error
     })
-    const { endpoint, cachePath } = await source
+    await source
     const fresh = refreshedAt !== null && Date.now() - refreshedAt < 60_000
     if (!freshRequired && snapshot && fresh && (!complete || snapshot.complete)) {
       return snapshot
@@ -150,7 +149,8 @@ export function createCatalogReader(socketPath, signal, cacheDirectory) {
     if (pending.has(complete)) return pending.get(complete)
 
     const previous = snapshot
-    const refresh = loadCatalog(endpoint, signal, complete).then(async ({ result, persisted }) => {
+    // 自动发现的地址不能固化成显式配置，daemon 重启后连接入口会重新发现。
+    const refresh = loadCatalog(socketPath, signal, complete).then(async ({ result, persisted }) => {
       if (!complete && snapshot?.complete) {
         if (snapshot !== previous) return snapshot
         // 快速索引已经覆盖已保存的分页历史，保留需要完整扫描的旧记录直到校验完成。
@@ -163,7 +163,10 @@ export function createCatalogReader(socketPath, signal, cacheDirectory) {
         refreshedAt = Date.now()
       }
       // 新会话发送之前只由 App Server 持有。清单缓存仅记录原生历史中的线程。
-      if (complete && cachePath) await saveCatalogCache(cachePath, { ...result, threads: persisted }, signal)
+      if (complete && cacheDirectory) {
+        const cachePath = catalogCachePath(cacheDirectory, socketPath || await findCodexSocket(signal))
+        await saveCatalogCache(cachePath, { ...result, threads: persisted }, signal)
+      }
       return snapshot
     }).catch(error => {
       if (complete || signal?.aborted) throw error

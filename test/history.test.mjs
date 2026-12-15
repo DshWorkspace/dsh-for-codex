@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
-import { appendFile, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
@@ -82,6 +82,73 @@ function postCodex(get, path, fields) {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fields),
   })
 }
+
+test('自动发现复用同一地址，等待者独立取消，失效后只重新建立连接', { skip: process.platform === 'win32' }, async t => {
+  const first = await fakeCodex(t, { ping: () => ({ result: 'first' }) })
+  const second = await fakeCodex(t, { ping: () => ({ result: 'second' }) })
+  const previous = process.env.DSH_CODEX_BIN
+  const cli = join(first.directory, 'codex')
+  const target = join(first.directory, 'daemon')
+  const calls = join(first.directory, 'calls')
+  await writeFile(cli, `#!/bin/sh
+echo discover >> "${calls}"
+cat "${target}"
+`, { mode: 0o700 })
+  const select = socketPath => writeFile(target, JSON.stringify({ status: 'running', socketPath }))
+  await select(first.socketPath)
+  process.env.DSH_CODEX_BIN = cli
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_CODEX_BIN
+    else process.env.DSH_CODEX_BIN = previous
+  })
+  const ping = (socket, signal) => readCodex('ping', {}, socket, signal)
+  const observer = new AbortController()
+  const cancelled = ping(undefined, observer.signal)
+  const remaining = Promise.all([ping(), ping()])
+  observer.abort()
+  await assert.rejects(cancelled, { name: 'AbortError' })
+  assert.deepEqual(await remaining, ['first', 'first'])
+  assert.equal(await ping(second.socketPath), 'second')
+  assert.equal(await ping(), 'first')
+  assert.equal(await readFile(calls, 'utf8'), 'discover\n')
+  await select(second.socketPath)
+  await rename(first.socketPath, join(first.directory, 'moved.sock'))
+  await assert.rejects(ping(first.socketPath))
+  assert.deepEqual(await Promise.all([ping(), ping()]), ['second', 'second'])
+  assert.equal(await readFile(calls, 'utf8'), 'discover\ndiscover\n')
+  assert.equal(second.messages.filter(row => row.method === 'ping').length, 3)
+})
+
+test('轮内详情在同一连接合并原生分页，按条目和体积限制交付并续读', async t => {
+  const items = Array.from({ length: 1160 }, (_, n) => ({ item: { id: String(n), type: 'agentMessage', text: '消息' } }))
+  const { get, messages } = await fakeCodex(t, {
+    'thread/read': () => ({ result: { thread: { id: 'thread', historyMode: 'paginated' } } }),
+    'thread/items/list': ({ cursor, limit, sortDirection }) => {
+      assert.equal(sortDirection, 'desc')
+      const start = cursor ? Number(cursor.slice(1)) : 0
+      const end = Math.min(items.length, start + Math.min(limit, 25))
+      return { result: { data: items.slice(start, end), nextCursor: end < items.length ? 'p' + end : null } }
+    },
+  })
+  const read = async cursor => (await get('/api/codex/history-items?threadId=thread&turnId=t&sortDirection=desc'
+    + (cursor ? '&cursor=' + cursor : ''))).json()
+  const first = await read()
+  assert.ok(first.data.length > 25 && first.data.length <= 500)
+  assert.equal(messages.filter(row => row.method === 'initialize').length, 1)
+  const order = first.data.map(row => row.id)
+  let next = first.nextCursor
+  while (next) {
+    const page = await read(next)
+    assert.ok(page.data.length && page.data.length <= 500)
+    order.push(...page.data.map(row => row.id))
+    next = page.nextCursor
+  }
+  assert.deepEqual(order, items.map(row => row.item.id))
+  items[0].item.text = '字'.repeat(200_000)
+  const large = await read()
+  assert.equal(large.data[0].text, items[0].item.text)
+  assert.equal(large.nextCursor, 'p25')
+})
 
 test('手动历史读取先交付最近的一轮，再等待下一轮', async t => {
   const blocked = Promise.withResolvers()

@@ -381,6 +381,47 @@ test('外部来源掉线与重连保留 DSH 可用性及独立快照生命周期
   active.release()
 })
 
+test('聚合工作区的多行观察共享上游订阅，最后一行离开后释放', () => {
+  const codex = source('codex')
+  const store = codex.workspaces.list
+  const subscribe = store.subscribe
+  let active = 0
+  store.subscribe = listener => {
+    const stop = subscribe(listener)
+    active++
+    return () => { active--; stop() }
+  }
+  const { workspaces } = createHarnessControllers([source('dsh'), codex])
+  const changes = []
+  const stops = Array.from({ length: 100 }, (_, i) => workspaces.list.subscribe(() => changes.push(i)))
+  assert.equal(active, 1)
+  stops.pop()()
+  store.set({ ...store.getSnapshot(), pinnedSessionIds: ['same'] })
+  assert.deepEqual(changes, Array.from({ length: 99 }, (_, i) => i))
+  for (const stop of stops) stop()
+  assert.equal(active, 0)
+})
+
+test('聚合页的单行运行状态不改变其他摘要和工作区，真实活动继续重排', () => {
+  const codex = source('codex')
+  const { sessions, workspaces } = createHarnessControllers([source('dsh'), codex])
+  const before = sessions.list.getSnapshot()
+  const workspace = workspaces.list.getSnapshot()
+  const raw = codex.sessions.list.getSnapshot()
+  const update = fields => codex.sessions.list.set({ ...raw, byId: {
+    ...raw.byId, same: { ...raw.byId.same, ...fields },
+  } })
+  update({ running: true, title: '新标题' })
+  const after = sessions.list.getSnapshot()
+  assert.equal(after.byId['codex:same'].running, true)
+  assert.equal(after.byId['codex:blank'], before.byId['codex:blank'])
+  assert.equal(after.byId['codex:child'], before.byId['codex:child'])
+  assert.equal(after.ids, before.ids)
+  assert.equal(workspaces.list.getSnapshot(), workspace)
+  update({ updatedAt: 9999 })
+  assert.equal(workspaces.list.getSnapshot().items[0].updatedAt, new Date(9999).toISOString())
+})
+
 test('聚合侧栏内容搜索只查询勾选来源，并透传 Codex 归档筛选', async () => {
   const dsh = source('dsh')
   const codex = source('codex')

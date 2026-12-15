@@ -1,5 +1,6 @@
 import { codexFileScopePrefix, standaloneExternalWorkspacePrefix } from '../../shared/dual-web-entry.js'
 import { aggregateDirectoryWorkspaceId, projectAggregateWorkspaceGroups } from './aggregate-workspace-groups.js'
+import { reuseOrder, reuseWorkspace } from '../workspaces.js'
 
 const nativeSource = 'dsh'
 const noPaths = { getSnapshot: () => undefined, subscribe: () => () => {} }
@@ -21,24 +22,35 @@ export function harnessPresetId(sourceId) {
 function combineSnapshots(stores, project) {
   let previous
   let snapshot
+  const listeners = new Set()
+  let stops
   const combined = {
     getSnapshot() {
       const next = stores.map(store => store.getSnapshot())
       if (!previous || next.some((value, index) => value !== previous[index])) {
-        snapshot = project(next)
+        snapshot = project(next, snapshot)
         previous = next
       }
       return snapshot
     },
     subscribe(listener) {
-      let current = combined.getSnapshot()
-      const stops = stores.map(store => store.subscribe(() => {
-        const next = combined.getSnapshot()
-        if (next === current) return
-        current = next
-        listener()
-      }))
-      return () => { for (const stop of stops) stop() }
+      // 每个工作区的动作和行首都在观察同一快照。每个来源只需要一份变化监听。
+      const notify = () => listener()
+      listeners.add(notify)
+      if (!stops) {
+        let current = combined.getSnapshot()
+        stops = stores.map(store => store.subscribe(() => {
+          const next = combined.getSnapshot()
+          if (next === current) return
+          current = next
+          for (const update of [...listeners]) update()
+        }))
+      }
+      return () => {
+        if (!listeners.delete(notify) || listeners.size) return
+        for (const stop of stops) stop()
+        stops = undefined
+      }
     },
   }
   return combined
@@ -66,13 +78,17 @@ function projectAddress(address, sessionId) {
   return address && { ...address, parentSessionId: sessionId(address.parentSessionId), childSessionId: sessionId(address.childSessionId) }
 }
 
-function projectList(snapshot, sourceId, sessionId) {
-  const byId = Object.fromEntries(Object.entries(snapshot.byId).map(([id, row]) => [sessionId(id), {
-    ...row, id: sessionId(row.id),
-    ...(row.parentId !== undefined && { parentId: sessionId(row.parentId) }),
-    // 只有 DSH 复用或恢复草稿时需要来源预设。正式会话的预设会被原生标题栏直接展示。
-    ...(row.blank && { projectionValues: { ...row.projectionValues, agentPreset: harnessPresetId(sourceId) } }),
-  }]))
+function projectList(snapshot, { id: sourceId, sessionId, summaries }) {
+  const byId = {}
+  for (const [id, row] of Object.entries(snapshot.byId)) {
+    if (!summaries.has(row)) summaries.set(row, {
+      ...row, id: sessionId(row.id),
+      ...(row.parentId !== undefined && { parentId: sessionId(row.parentId) }),
+      // 只有 DSH 复用或恢复草稿时需要来源预设。正式会话的预设会被原生标题栏直接展示。
+      ...(row.blank && { projectionValues: { ...row.projectionValues, agentPreset: harnessPresetId(sourceId) } }),
+    })
+    byId[sessionId(id)] = summaries.get(row)
+  }
   const projectionsBySession = Object.fromEntries(Object.entries(snapshot.projectionsBySession).map(([id, projection]) => {
     const catalog = projection.values.subagentCatalog
     return [sessionId(id), catalog ? { ...projection, values: {
@@ -80,6 +96,12 @@ function projectList(snapshot, sourceId, sessionId) {
     } } : projection]
   }))
   return { ids: snapshot.ids.map(sessionId), byId, projectionsBySession }
+}
+
+/** 工作区只依赖成员归属、草稿和活动时间。行首图标、选中和标题单独跟随会话列表。 */
+function sameWorkspaceSummary(a, b) {
+  return a === b || (a && b && a.cwd === b.cwd && a.workspaceId === b.workspaceId && a.parentId === b.parentId
+    && a.origin === b.origin && a.blank === b.blank && a.updatedAt === b.updatedAt)
 }
 
 function projectWorkspace(workspace, sessionId, showWorkspaceId = sessionId) {
@@ -125,6 +147,7 @@ export function createHarnessControllers(sources, restore, baseId,
   baseId ??= nativeSource
   const rawBase = namespaceBase ? null : baseId
   const owners = new Map(sources.map(source => [source.id, { ...source,
+    summaries: new WeakMap(),
     sessionId: id => harnessSessionId(source.id, id, rawBase),
     workspaceId: id => baseId === 'codex' && source.id !== baseId
       ? standaloneExternalWorkspacePrefix + harnessSessionId(source.id, id, rawBase) : harnessSessionId(source.id, id, rawBase),
@@ -176,18 +199,19 @@ export function createHarnessControllers(sources, restore, baseId,
   // 极简入口的 Codex 连接可独立离线，已有的 ACP 会话仍可使用原生导航。
   const phaseOf = (base, others) => baseId === 'codex' && others.some(snapshot => snapshot.phase === 'ready')
     ? 'ready' : base.phase
-  const sessionList = combineSnapshots([...sessionStores, paths], ([dsh, ...other]) => {
+  const sessionList = combineSnapshots([...sessionStores, paths], ([dsh, ...other], previous) => {
     const aliases = other.pop() ?? {}
     const ready = restore ? other.pop() : true
-    const projected = other.map((snapshot, index) => projectList(snapshot, external[index].id, external[index].sessionId))
-    const snapshots = [namespaceBase ? projectList(dsh, native.id, native.sessionId) : dsh, ...projected]
+    const projected = other.map((snapshot, index) => projectList(snapshot, external[index]))
+    const snapshots = [namespaceBase ? projectList(dsh, native) : dsh, ...projected]
     const byId = Object.assign({}, ...snapshots.map(snapshot => snapshot.byId))
     for (const [id, row] of Object.entries(byId)) {
       const cwd = row.blank && (Object.hasOwn(aliases, row.cwd) ? aliases[row.cwd] : row.workspacePath)
       // 原生恢复以工作区路径核对草稿。来源的文件与工作树操作仍需要它原本的路径。
       if (cwd && cwd !== row.cwd) byId[id] = { ...row, cwd, nativeCwd: row.cwd }
     }
-    return { ...dsh, phase: ready ? phaseOf(dsh, other) : 'pending', ids: snapshots.flatMap(snapshot => snapshot.ids),
+    return { ...dsh, phase: ready ? phaseOf(dsh, other) : 'pending',
+      ids: reuseOrder(previous?.ids, snapshots.flatMap(snapshot => snapshot.ids)),
       byId,
       projectionsBySession: Object.assign({}, ...snapshots.map(snapshot => snapshot.projectionsBySession)),
     }
@@ -196,19 +220,28 @@ export function createHarnessControllers(sources, restore, baseId,
   const workspaceStores = all.map(source => source.workspaces.list)
   const sessionSummaries = all.map(({ sessions: { list } }) => {
     let summary
+    let previous
     return {
       subscribe: listener => list.subscribe(listener),
       getSnapshot() {
-        const { byId, ids } = list.getSnapshot()
-        if (summary?.byId !== byId || summary?.ids !== ids) summary = { byId, ids }
+        const current = list.getSnapshot()
+        if (current === previous) return summary
+        const { byId, ids } = current
+        if (!previous || previous.ids !== ids || (previous.byId !== byId
+          && ids.some(id => !sameWorkspaceSummary(previous.byId[id], byId[id])))) summary = { byId, ids }
+        previous = current
         return summary
       },
     }
   })
-  const workspaceProjection = combineSnapshots([...workspaceStores, ...sessionSummaries, paths], snapshots => {
+  const workspaceProjection = combineSnapshots([...workspaceStores, ...sessionSummaries, paths], (snapshots, previous) => {
     const workspaces = snapshots.slice(0, all.length)
     const summaries = snapshots.slice(all.length, -1)
     const groups = projectAggregateWorkspaceGroups(all, workspaces, summaries, snapshots.at(-1))
+    for (const group of groups) {
+      const before = previous?.index.get(group.row.workspaceId)?.group.row
+      group.row = reuseWorkspace(before, group.row)
+    }
     const index = indexWorkspaceGroups(groups)
     const [base, ...others] = workspaces
     return {

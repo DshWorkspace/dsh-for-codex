@@ -6,7 +6,8 @@ import { acpRequest } from './transport.js'
 import { createAcpAccountQuota } from './account-quota.js'
 import { attachAcpHistory } from './history.js'
 import { searchResultLimit } from '../thread-search.js'
-import { acpHistorySupport, waitForRead } from '../../shared/acp-history.js'
+import { acpHistorySupport } from '../../shared/acp-history.js'
+import { waitForRead } from '../../shared/wait-for-read.js'
 
 function directoryTitle(cwd) {
   return cwd.split(/[\\/]/u).filter(Boolean).at(-1) ?? cwd

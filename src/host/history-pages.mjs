@@ -1,5 +1,5 @@
 import { codexSqliteHome, iterateCodexPages, openCodexReader, withCodexReader } from './app-server.mjs'
-import { readHistoryItemPage, readLegacyTurnDetails, readOlderHistoryTurn, readOpeningHistory } from './history-window.mjs'
+import { readHistoryItemBatch, readLegacyTurnDetails, readOlderHistoryTurn, readOpeningHistory } from './history-window.mjs'
 import { defaultHistoryPreferences } from '../shared/history-preferences.js'
 import { readHistoryItemsById } from './live-history.mjs'
 import { readThreadModels } from './model-preferences.mjs'
@@ -26,10 +26,11 @@ export async function readOpeningFallback(socketPath, signal, threadId, readPref
 export function readTurnDetails(socketPath, signal, threadId, turnId, cursor, itemIds, sortDirection) {
   return withCodexReader(socketPath, signal, async request => {
     if (itemIds.length) return readHistoryItemsById(request, threadId, turnId, itemIds)
-    if (cursor) return readHistoryItemPage(request, threadId, turnId, cursor, 25, sortDirection)
-    const { thread } = await request('thread/read', { threadId })
-    return thread.historyMode === 'paginated' ? readHistoryItemPage(request, threadId, turnId, undefined, 25, sortDirection)
-      : readLegacyTurnDetails(request, threadId, turnId)
+    if (!cursor) {
+      const { thread } = await request('thread/read', { threadId })
+      if (thread.historyMode !== 'paginated') return readLegacyTurnDetails(request, threadId, turnId)
+    }
+    return readHistoryItemBatch(request, threadId, turnId, cursor, sortDirection)
   }, 90_000)
 }
 

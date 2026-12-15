@@ -55,9 +55,21 @@ export function preserveHistoryPrepend(scope, publish, { manual = false } = {}) 
 /** 仅桥接原生历史按钮和后台提交。原生 ChatView 继续渲染会话并处理主动跳转。 */
 export function useHistoryViewport(session) {
   const scope = useRef(null)
-  useLayoutEffect(() => session?.attachHistoryView({
-    prepend: (publish, options) => preserveHistoryPrepend(scope.current, publish, options),
-  }), [session])
+  useLayoutEffect(() => {
+    if (!session) return
+    const listeners = new AbortController()
+    let busyUntil = 0
+    const input = () => { busyUntil = performance.now() + 150 }
+    // 输入栏和侧栏不在聊天列内。只观察实际用户输入，避免自动滚动和锚点补偿反复延后补页。
+    for (const type of ['keydown', 'input', 'wheel', 'touchmove', 'pointerdown']) {
+      window.addEventListener(type, input, { capture: true, passive: true, signal: listeners.signal })
+    }
+    const detach = session.attachHistoryView({
+      prepend: (publish, options) => preserveHistoryPrepend(scope.current, publish, options),
+      interacting: () => performance.now() < busyUntil,
+    })
+    return () => { listeners.abort(); detach() }
+  }, [session])
 
   function onClickCapture(event) {
     const button = event.target.closest?.('[data-chat-history] button')

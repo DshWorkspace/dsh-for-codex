@@ -1,4 +1,4 @@
-import { groupThreads, threadTitle } from '../workspaces.js'
+import { groupThreads, reuseOrder, reuseWorkspace, threadTitle } from '../workspaces.js'
 import { pinnedSectionId } from '../../shared/thread-sections.js'
 import { subagentAddress, subagentPath } from './subagents.js'
 import { readPage } from '../api.js'
@@ -84,29 +84,30 @@ function compareWorkspaces(a, b) {
   return a.workspaceId < b.workspaceId ? -1 : 1
 }
 
-/** 把 Codex 目录和会话投影成 DSH 客户端列表的内存快照。 */
-export function projectCatalog({ projects, threads, selected, workspacePaths, busy, error, activityByThread, childThreads = {}, childCatalogs = {} }) {
-  const phase = busy || error ? 'pending' : 'ready'
-  const ids = threads.map(thread => thread.id)
-  const byId = Object.fromEntries([...threads, ...Object.values(childThreads)].map(thread => {
+function projectSummary(thread, state, previous) {
+  const { id } = thread
+  const address = subagentAddress(thread)
+  const title = (address && subagentPath(thread)) || threadTitle(thread)
+  const cwd = thread.cwd || undefined
+  const path = thread.blank && state.workspacePaths?.[cwd]
+  const workspacePath = path && path !== cwd ? path : undefined
+  const running = thread.status?.type === 'active'
+  const retainedBy = state.selected?.id === id ? mainRetention : noRetention
+  const blank = Boolean(thread.blank) && thread.status?.type === 'idle'
+  const updatedAt = threadActivityTime(thread, state.activityByThread)
+  if (previous && previous.title === title && previous.parentId === address?.parentSessionId
+    && previous.cwd === cwd && previous.workspacePath === workspacePath && previous.running === running
+    && previous.retainedBy === retainedBy && previous.blank === blank && previous.updatedAt === updatedAt) return previous
+  return {
+    id, title, displayTitle: title, cwd, running, retainedBy, blank, updatedAt,
+    ...(workspacePath && { workspacePath }),
     // DSH 面包屑沿摘要中的直接父级逐级向上查找。
-    const address = subagentAddress(thread)
-    const title = (address && subagentPath(thread)) || threadTitle(thread)
-    const workspacePath = workspacePaths?.[thread.cwd]
-    return [thread.id, {
-      id: thread.id,
-      title,
-      displayTitle: title,
-      ...(address && { origin: 'subagent', parentId: address.parentSessionId }),
-      cwd: thread.cwd || undefined,
-      ...(thread.blank && workspacePath && workspacePath !== thread.cwd && { workspacePath }),
-      running: thread.status?.type === 'active',
-      retainedBy: selected?.id === thread.id ? mainRetention : noRetention,
-      blank: Boolean(thread.blank) && thread.status?.type === 'idle',
-      updatedAt: threadActivityTime(thread, activityByThread),
-    }]
-  }))
-  const projectionsBySession = Object.fromEntries(Object.entries(childCatalogs).map(([id, value]) => {
+    ...(address && { origin: 'subagent', parentId: address.parentSessionId }),
+  }
+}
+
+function projectChildren({ childCatalogs = {}, childThreads }) {
+  return Object.fromEntries(Object.entries(childCatalogs).map(([id, value]) => {
     const subagentCatalog = value.ids.map(childId => {
       const thread = childThreads[childId]
       const label = subagentPath(thread) || thread.agentNickname || thread.agentRole || thread.name
@@ -114,44 +115,102 @@ export function projectCatalog({ projects, threads, selected, workspacePaths, bu
     })
     return [id, { state: value.state, error: value.error, values: { subagentCatalog } }]
   }))
+}
+
+function projectWorkspaces({ threads, projects, workspacePaths, busy, error }, byId, phase, previous) {
+  const existing = new Map(previous?.items.map(row => [row.workspaceId, row]))
   const items = groupThreads(threads, projects, workspacePaths).flatMap(([key, group]) => {
     const path = group.roots[0]
     if (!path) return []
-    return [{
-      workspaceId: key,
-      path,
+    return [reuseWorkspace(existing.get(key), {
+      workspaceId: key, path,
       ...(group.roots.length > 1 && { roots: group.roots }),
       title: group.name,
       sessionIds: group.threads.map(thread => thread.id),
       ...workspaceTimes(group, key.startsWith('project:'), byId),
-    }]
+    })]
   }).sort(compareWorkspaces)
-  return {
-    sessions: { ids, byId, phase, projectionsBySession },
-    workspaces: {
-      items,
-      archivedSessionIds: threads.filter(thread => thread.archived).map(thread => thread.id),
-      pinnedSessionIds: threads.filter(thread => thread.section?.id === pinnedSectionId).map(thread => thread.id),
-      phase,
-      state: error ? 'error' : busy ? 'loading' : 'idle',
-      error: error ? remoteFailure(error) : null,
-    },
+  const rows = reuseOrder(previous?.items, items)
+  const archivedSessionIds = reuseOrder(previous?.archivedSessionIds,
+    threads.filter(thread => thread.archived).map(thread => thread.id))
+  const pinnedSessionIds = reuseOrder(previous?.pinnedSessionIds,
+    threads.filter(thread => thread.section?.id === pinnedSectionId).map(thread => thread.id))
+  const state = error ? 'error' : busy ? 'loading' : 'idle'
+  if (rows === previous?.items && archivedSessionIds === previous.archivedSessionIds && pinnedSessionIds === previous.pinnedSessionIds
+    && state === previous.state && (error || null) === (previous.error?.message ?? null)) return previous
+  return { items: rows, archivedSessionIds, pinnedSessionIds, phase, state, error: error ? remoteFailure(error) : null }
+}
+
+function affectsWorkspace(before, thread) {
+  return before.projectId !== thread.projectId || before.cwd !== thread.cwd
+    || before.archived !== thread.archived || before.blank !== thread.blank || before.section?.id !== thread.section?.id
+    || (before.createdAt || before.updatedAt) !== (thread.createdAt || thread.updatedAt)
+}
+
+/** 只投影目录实际使用的字段。回执、阅读位置与审批状态各自有独立订阅。 */
+export function projectCatalog(state, previous, projected) {
+  const { projects, threads, selected, workspacePaths, busy, error, activityByThread, childThreads, childCatalogs } = state
+  const prior = projected?.sessions
+  const phase = busy || error ? 'pending' : 'ready'
+  const childrenChanged = !previous || previous.childThreads !== childThreads || previous.childCatalogs !== childCatalogs
+  let regroup = !previous || projects !== previous.projects || workspacePaths !== previous.workspacePaths
+    || busy !== previous.busy || error !== previous.error || threads.length !== previous.threads.length
+  if (!regroup && !childrenChanged && threads === previous.threads && selected?.id === previous.selected?.id
+    && activityByThread === previous.activityByThread && state.newThreadIds === previous.newThreadIds) return projected
+
+  const ids = threads === previous?.threads ? prior.ids : reuseOrder(prior?.ids, threads.map(thread => thread.id))
+  // 只在成员变动时重建索引；普通更新保留无关行和全部已发布快照。
+  const sameMembers = ids === prior?.ids && childThreads === previous.childThreads
+  regroup ||= ids !== prior?.ids
+  let byId = sameMembers ? prior.byId : {}
+  function update(thread) {
+    const old = prior?.byId[thread.id]
+    const row = projectSummary(thread, state, old)
+    if (byId === prior?.byId) {
+      if (row === old) return
+      byId = { ...byId }
+    }
+    byId[thread.id] = row
   }
+  for (const [index, thread] of threads.entries()) {
+    const before = previous?.threads[index]
+    if (sameMembers && thread === before && workspacePaths === previous.workspacePaths
+      && selected?.id !== thread.id && previous.selected?.id !== thread.id
+      && activityByThread?.[thread.id] === previous.activityByThread?.[thread.id]) continue
+    update(thread)
+    // 标题、运行状态和主视图选择都不影响工作区归属及排序。
+    regroup ||= affectsWorkspace(before, thread) || prior.byId[thread.id].updatedAt !== byId[thread.id].updatedAt
+  }
+  for (const child of Object.values(childThreads ?? {})) update(child)
+  const projectionsBySession = childrenChanged ? projectChildren(state) : prior.projectionsBySession
+  const sessions = prior?.byId === byId && prior.phase === phase && prior.projectionsBySession === projectionsBySession
+    ? prior : { ids, byId, phase, projectionsBySession }
+  const workspaces = regroup ? projectWorkspaces(state, byId, phase, projected?.workspaces) : projected.workspaces
+  return { sessions, workspaces }
 }
 
 /** 给 DSH 各层返回稳定的 snapshot 引用，以便 React 订阅使用。 */
 export function observe(source, project) {
   let previous
   let value
+  function getSnapshot() {
+    const next = source.getSnapshot()
+    if (next !== previous) {
+      value = project(next, previous, value)
+      previous = next
+    }
+    return value
+  }
   return {
-    subscribe: source.subscribe,
-    getSnapshot() {
-      const next = source.getSnapshot()
-      if (next !== previous) {
-        previous = next
-        value = project(next)
-      }
-      return value
+    getSnapshot,
+    subscribe(listener) {
+      let current = getSnapshot()
+      return source.subscribe(() => {
+        const next = getSnapshot()
+        if (next === current) return
+        current = next
+        listener()
+      })
     },
   }
 }

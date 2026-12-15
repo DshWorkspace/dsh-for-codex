@@ -1,6 +1,43 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { preserveHistoryPrepend } from '../src/client/native-dsh/history-viewport.js'
+import { afterHistoryPaint } from '../src/client/history-pages.js'
+
+test('历史预读在连续输入间隙恢复，持续滚动也不会饿死补页，离开后取消等待', async t => {
+  const original = { requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame }
+  t.after(() => Object.assign(globalThis, original))
+  const frames = new Map()
+  let now = 0
+  let sequence = 0
+  globalThis.requestAnimationFrame = callback => { frames.set(++sequence, callback); return sequence }
+  globalThis.cancelAnimationFrame = id => frames.delete(id)
+  t.mock.method(performance, 'now', () => now)
+  function tick(time) {
+    now = time
+    for (const [id, fn] of [...frames]) { frames.delete(id); fn(time) }
+  }
+  const lifetime = new AbortController()
+  let busy = true
+  const wait = () => afterHistoryPaint(lifetime.signal, () => busy)
+  const first = wait()
+  tick(16)
+  tick(32)
+  assert.equal(frames.size, 1)
+  busy = false
+  tick(48)
+  await first
+  busy = true
+  const continuing = wait()
+  tick(64)
+  tick(1000)
+  assert.equal(frames.size, 0)
+  await continuing
+  const cancelled = wait()
+  tick(1016)
+  lifetime.abort()
+  await cancelled
+  assert.equal(frames.size, 0)
+})
 
 function viewport({ following = false, nested = false } = {}) {
   const bounds = { top: 30, bottom: 430, left: 0, right: 500 }

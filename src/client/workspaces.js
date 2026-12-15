@@ -8,6 +8,20 @@ export function threadTitle(thread) {
   return thread.name || thread.preview || thread.id
 }
 
+/** 顺序相同的目录成员沿用原数组，避免 DSH 重新计算排序和折叠状态。 */
+export function reuseOrder(previous, next) {
+  return previous?.length === next.length && next.every((id, i) => previous[i] === id) ? previous : next
+}
+
+/** 原生和聚合工作区都可能携带来源扩展字段，只有所有字段都相同才能保留整行。 */
+export function reuseWorkspace(previous, row) {
+  if (!previous) return row
+  row.sessionIds = reuseOrder(previous.sessionIds, row.sessionIds)
+  if (row.roots) row.roots = reuseOrder(previous.roots, row.roots)
+  const keys = Object.keys(row)
+  return keys.length === Object.keys(previous).length && keys.every(key => row[key] === previous[key]) ? previous : row
+}
+
 /** 生成供两套工作区视图消费的同一目录投影，保留原生线程对象。 */
 export function groupThreads(threads, projects, workspacePaths = {}) {
   const groups = new Map(projects.map(project => {
