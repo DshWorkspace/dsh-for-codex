@@ -106,6 +106,7 @@ export function withWorkspaceSourceMenu(Native, picker) {
     const trigger = useRef(null)
     const boundary = useRef(null)
     const returnFocus = useCallback(() => trigger.current, [])
+    const isTrigger = useCallback(node => trigger.current?.contains(node), [])
     const source = useSyncExternalStore(picker.subscribe, picker.getSnapshot)
     const close = useCallback(() => setTarget(null), [])
     useLayoutEffect(() => {
@@ -132,13 +133,18 @@ export function withWorkspaceSourceMenu(Native, picker) {
             || button.closest('[data-row-key]') !== event.currentTarget) return
           event.stopPropagation()
           trigger.current = button
-          setTarget(current => current?.row.value.workspaceId === row.value.workspaceId ? null : { row, opener })
+          // 与同行的「…」一致，使用视口坐标，避免嵌套滚动把菜单推到屏幕外。
+          const { left, top, bottom } = button.getBoundingClientRect()
+          // 点锚没有按钮高度，向上展开时从上缘定位才能留出再次点击的位置。
+          const above = top > button.ownerDocument.documentElement.clientHeight - bottom
+          const point = { x: left, y: above ? top : bottom }
+          setTarget(current => current?.row.value.workspaceId === row.value.workspaceId
+            ? null : { row, opener, point, side: above ? 'top' : 'bottom' })
         } }
       } }
     }
 
     // DSH 按触发行的 opener 保持操作区可见，旧版按菜单目标判断。
-    // 鼠标移出工作区时「＋」必须仍在布局中，原生菜单才能继续以它定位。
     function useContextMenuOpener(select) {
       return props.useContextMenuOpener(native => select(target?.opener ?? native))
     }
@@ -150,14 +156,15 @@ export function withWorkspaceSourceMenu(Native, picker) {
     return <>
       <Native {...props} useContextMenu={useContextMenu}
         useContextMenuOpener={useContextMenuOpener} useContextMenuTarget={useContextMenuTarget} />
-      <span hidden ref={boundary}>
-        <SourceMenu picker={picker} selected={source} open={target !== null} onClose={close} anchor={null}
-          anchorRef={trigger} returnFocus={returnFocus} onPick={id => {
-            const { workspaceId } = target.row.value
-            props.actions.setGroupExpanded(workspaceId, true)
-            picker.start(props, id, workspaceId)
-          }} />
-      </span>
+      <span hidden ref={boundary} />
+      <SourceMenu picker={picker} selected={source} open={target !== null} onClose={close} anchor={null}
+        anchorPoint={target?.point ?? { x: 0, y: 0 }} side={target?.side}
+        isExternalTrigger={isTrigger} returnFocus={returnFocus}
+        onPick={id => {
+          const { workspaceId } = target.row.value
+          props.actions.setGroupExpanded(workspaceId, true)
+          picker.start(props, id, workspaceId)
+        }} />
       <DraftRowMark picker={picker} boundary={boundary} />
     </>
   }

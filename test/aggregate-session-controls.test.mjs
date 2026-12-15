@@ -56,27 +56,42 @@ const displayId = 'codex:same'
 test('工作区新建菜单保持触发行的操作区可见，关闭后仍跟随原生菜单', () => {
   const Browser = withWorkspaceSourceMenu('workspace', { getSnapshot: () => null })
   const row = { kind: 'workspace', value: { workspaceId: 'one', displayTitle: 'One' } }
-  const button = { closest: () => row, getAttribute: () => '新建 One' }
+  let bottom = 406
+  const button = {
+    closest: () => row, getAttribute: () => '新建 One',
+    ownerDocument: { documentElement: { clientHeight: 940 } },
+    getBoundingClientRect: () => ({ left: 241, top: bottom - 24, bottom }),
+  }
   let nativeOpener = null
   const render = hooks => Browser({
     ...hooks, t: (_, { name }) => '新建 ' + name,
     useContextMenu: () => ({ getTriggerProps: (_, handlers, opener) => ({
       ...handlers, onContextMenu: () => { nativeOpener = opener },
     }) }),
-  }).props.children[0].props
-  const current = () => render({ useContextMenuOpener: select => select(nativeOpener) })
+  }).props.children
+  const view = () => render({ useContextMenuOpener: select => select(nativeOpener) })
+  const current = () => view()[0].props
+  const menu = () => view().find(child => child.props?.open)?.props
   const click = { target: { closest: () => button }, currentTarget: row, stopPropagation() {} }
   const trigger = current().useContextMenu().getTriggerProps(row, undefined, 'first')
   trigger.onClickCapture(click)
   assert.equal(current().useContextMenuOpener(id => id === 'first'), true)
   assert.equal(current().useContextMenuOpener(id => id === 'second'), false)
+  assert.deepEqual(menu().anchorPoint, { x: 241, y: 406 })
+  assert.equal(menu().side, 'bottom')
   trigger.onClickCapture(click)
   assert.equal(current().useContextMenuOpener(id => id === 'first'), false)
+  // 侧栏滚动后再次点击同一行，要重新读取按钮在视口内的位置。
+  bottom = 904
+  trigger.onClickCapture(click)
+  assert.deepEqual(menu().anchorPoint, { x: 241, y: 880 })
+  assert.equal(menu().side, 'top')
+  menu().onClose()
   trigger.onContextMenu()
   assert.equal(current().useContextMenuOpener(id => id === 'first'), true)
 
   // 旧版 DSH 按菜单目标判断行是否展开，不提供 opener。
-  const legacy = () => render({ useContextMenuTarget: select => select(null) })
+  const legacy = () => render({ useContextMenuTarget: select => select(null) })[0].props
   const oldTrigger = legacy().useContextMenu().getTriggerProps(row)
   oldTrigger.onClickCapture(click)
   assert.equal(legacy().useContextMenuTarget(target => target?.value.workspaceId === 'one'), true)
