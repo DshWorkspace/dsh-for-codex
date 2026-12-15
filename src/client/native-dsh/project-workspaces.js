@@ -6,6 +6,8 @@ import { renderArchiveOrder } from './archive-order.js'
 import { codexDisplaySessionId, codexNativeWorkspaceId } from './codex-session-id.js'
 import { withAggregateWorkspaceView } from './aggregate-workspace-view.jsx'
 import { withWorkspaceSourceMenu } from './harness-picker.jsx'
+import { installWorkspacePreview } from './workspace-preview.js'
+import { openWorkspaceCache, workspaceCacheKey } from './workspace-cache.js'
 
 const sidebar = 'sidebar.workspaces'
 const locale = 'codex.workspace'
@@ -128,6 +130,9 @@ export function installProjectWorkspaces(ctx, catalog, aggregate = false, combin
   }))
 
   const codexArchive = !aggregate || globalThis.__DSH_CODEX_WEB_MODE__?.standalone
+  const cacheKey = workspaceCacheKey(globalThis.__DSH_CODEX_WEB_MODE__, 'workspaces')
+  const cache = cacheKey && openWorkspaceCache(cacheKey, sources.map(source => source.id))
+  const withPreview = cache ? installWorkspacePreview(ctx, cache, sources, combined) : browser => browser
   if (combined || codexArchive) ctx.effect(() => {
     let current
     let restore
@@ -144,7 +149,7 @@ export function installProjectWorkspaces(ctx, catalog, aggregate = false, combin
           ...props, t: (key, ...args) => key === 'delete.desc' ? translate('remove', ...args) : props.t(key, ...args),
         }, combined ? undefined : catalog.search))
       }
-      const browser = codexArchive ? CodexWorkspaceBrowser : Native
+      const browser = withPreview(codexArchive ? CodexWorkspaceBrowser : Native)
       const WorkspaceBrowser = combined
         ? withWorkspaceSourceMenu(withAggregateWorkspaceView(browser, combined, sources, translate), draftPicker)
         : browser
@@ -155,4 +160,5 @@ export function installProjectWorkspaces(ctx, catalog, aggregate = false, combin
     sync()
     return () => { stop(); restore?.() }
   })
+  return cache?.hasRows
 }

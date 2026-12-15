@@ -5,7 +5,7 @@ import { acpCommands, sessionOptions } from './extensions.mjs'
 import { acpInteraction, cancelledInteraction } from './interactions.mjs'
 import { AcpQueue, sendAcpPrompt, turnFailure } from './turns.mjs'
 import { acpManagement } from './management.mjs'
-import { acpHistoryTurns } from '../../shared/acp-history.js'
+import { acpAnswerUpdate, acpHistoryTurns } from '../../shared/acp-history.js'
 
 function contentDigest(content) {
   return createHash('sha256').update(JSON.stringify(content)).digest('hex')
@@ -15,9 +15,9 @@ function canResumeSession(capabilities) {
   return Boolean(capabilities.loadSession || capabilities.sessionCapabilities?.resume != null)
 }
 
-export function acpSessionInfo({ sessionId, cwd, title, updatedAt, archived, running, worktree, model, additionalDirectories, blank }) {
+export function acpSessionInfo({ sessionId, cwd, title, updatedAt, archived, running, worktree, model, additionalDirectories, blank, firstPromptId }) {
   const info = { sessionId, cwd }
-  for (const [key, value] of Object.entries({ title, updatedAt, archived, running, worktree, model, additionalDirectories, blank })) {
+  for (const [key, value] of Object.entries({ title, updatedAt, archived, running, worktree, model, additionalDirectories, blank, firstPromptId })) {
     if (value != null) info[key] = value
   }
   return info
@@ -270,6 +270,7 @@ export class AcpSession {
     const time = Date.now()
     if (!replay && (this.#running || ['agent_message_chunk', 'user_message_chunk', 'tool_call'].includes(type))) this.#recordActivity(time)
     entries.push({ kind: 'update', time, replay, update })
+    if (!replay && root && acpAnswerUpdate(type)) this.#confirmPrompt(this.#running)
     if (!replay && root && type === 'state_update') {
       if (update.state === 'idle' && this.#running) return this.#finish(this.#running, { stopReason: update.stopReason })
       if (['running', 'requires_action'].includes(update.state) && !this.#running) {
@@ -337,6 +338,14 @@ export class AcpSession {
     this.#publish()
   }
 
+  // Host 交接队列的回执早于 Agent 接收。首条真实投递随会话摘要返回，跨页面也能核对。
+  #confirmPrompt(running) {
+    const entry = running?.entry
+    if (!this.created || this.info.firstPromptId || !entry || entry.scheduled || entry.goal) return false
+    this.info = { ...this.info, firstPromptId: entry.requestId }
+    return true
+  }
+
   #start(entry) {
     this.info = { ...this.info, blank: false }
     this.#error = undefined
@@ -351,13 +360,17 @@ export class AcpSession {
     this.#running = running
     this.#status = 'running'
     void sendAcpPrompt(this, entry, false).then(
-      result => { if (result) this.#finish(running, result) },
+      result => {
+        if (result) this.#finish(running, result)
+        else if (this.#confirmPrompt(running)) this.#publish()
+      },
       error => this.#finish(running, turnFailure(error)),
     )
   }
 
   #finish(running, result) {
     if (this.#running !== running) return
+    if (!result.error && !result.rejected) this.#confirmPrompt(running)
     this.#appendTurnActivity({ kind: 'done', ...result })
     this.#rememberDelivery()
     this.#running = undefined

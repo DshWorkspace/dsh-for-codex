@@ -39,7 +39,7 @@ const unsupported = () => ({ ok: false, error: acpFailure('此 ACP Agent 未提�
 const ignore = async () => {}
 
 /** 将单个原生 ACP 会话暴露为 DSH 绑定。绑定释放仅关闭浏览器观察。 */
-export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open) {
+export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open, onSubmit) {
   const { sessionId, cwd, blank } = info
   const identity = { agentId, sessionId, cwd }
   const eventSource = new MutableSessionEventSource()
@@ -59,6 +59,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open)
   let watch
   let sending
   let hostRunning = false
+
   function publishInput(edit) {
     state.update(next => {
       edit?.(next)
@@ -248,6 +249,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open)
         sending = receipt
         publishInput(next => { next.promptError = null; next.promptAttempted = true })
         attempted = true
+        onSubmit(receipt.requestId)
         const submitting = action('prompt', { content: blocks, requestId: receipt.requestId, ...(mode === 'steer' && { mode }) }, signal)
         const result = await Promise.race([submitting, receipt.confirmation.promise])
         if (!receipt.observed && result?.accepted !== true) throw new TypeError('Agent 暂未确认接收消息。')

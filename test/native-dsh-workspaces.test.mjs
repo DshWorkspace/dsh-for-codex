@@ -66,6 +66,18 @@ test('目录工作区按最新未归档对话排序，独立于会话清单的�
   assert.deepEqual(refreshed.workspaces.items.map(item => item.path), expected)
 })
 
+test('项目清单尚未返回时，本地项目草稿不会提前生成同路径的临时目录', () => {
+  const draft = { id: 'blank', cwd: '/repo', projectId: 'p', localDraft: true, blank: true, status: { type: 'idle' } }
+  const pending = { busy: true, projects: [], threads: [draft] }
+  const initial = projectCatalog(pending)
+  assert.deepEqual(initial.workspaces.items, [])
+  assert.equal(initial.sessions.byId.blank.blank, true)
+  const ready = { ...pending, busy: false, projects: [{ id: 'p', roots: [{ path: '/repo' }] }] }
+  assert.deepEqual(projectCatalog(ready, pending, initial).workspaces.items.map(w => w.workspaceId), ['project:p'])
+  assert.deepEqual(projectCatalog({ ...pending, busy: false }, pending, initial).workspaces.items.map(w => w.workspaceId),
+    ['directory:/repo'])
+})
+
 test('目录排序忽略空白草稿，保存首条消息后计入原生更新时间', () => {
   const old = { id: 'old', cwd: '/alpha', updatedAt: 100 }
   const newer = { id: 'newer', cwd: '/beta', updatedAt: 200 }

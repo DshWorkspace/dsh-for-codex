@@ -117,9 +117,11 @@ function projectChildren({ childCatalogs = {}, childThreads }) {
   }))
 }
 
-function projectWorkspaces({ threads, projects, workspacePaths, busy, error }, byId, phase, previous) {
+function projectWorkspaces({ threads, projects, workspacePaths, busy, error, workspaceCatalogReady }, byId, phase, previous) {
   const existing = new Map(previous?.items.map(row => [row.workspaceId, row]))
   const items = groupThreads(threads, projects, workspacePaths).flatMap(([key, group]) => {
+    // 项目列表就绪前无法判断原归属是否已删除，过早回退到 cwd 会与已缓存的项目重复。
+    if (busy && key.startsWith('directory:') && group.threads.every(thread => thread.projectId)) return []
     const path = group.roots[0]
     if (!path) return []
     return [reuseWorkspace(existing.get(key), {
@@ -137,8 +139,9 @@ function projectWorkspaces({ threads, projects, workspacePaths, busy, error }, b
     threads.filter(thread => thread.section?.id === pinnedSectionId).map(thread => thread.id))
   const state = error ? 'error' : busy ? 'loading' : 'idle'
   if (rows === previous?.items && archivedSessionIds === previous.archivedSessionIds && pinnedSessionIds === previous.pinnedSessionIds
-    && state === previous.state && (error || null) === (previous.error?.message ?? null)) return previous
-  return { items: rows, archivedSessionIds, pinnedSessionIds, phase, state, error: error ? remoteFailure(error) : null }
+    && state === previous.state && workspaceCatalogReady === previous.workspaceCatalogReady
+    && (error || null) === (previous.error?.message ?? null)) return previous
+  return { items: rows, archivedSessionIds, pinnedSessionIds, phase, state, workspaceCatalogReady, error: error ? remoteFailure(error) : null }
 }
 
 function affectsWorkspace(before, thread) {
@@ -154,6 +157,7 @@ export function projectCatalog(state, previous, projected) {
   const phase = busy || error ? 'pending' : 'ready'
   const childrenChanged = !previous || previous.childThreads !== childThreads || previous.childCatalogs !== childCatalogs
   let regroup = !previous || projects !== previous.projects || workspacePaths !== previous.workspacePaths
+    || state.workspaceCatalogReady !== previous.workspaceCatalogReady
     || busy !== previous.busy || error !== previous.error || threads.length !== previous.threads.length
   if (!regroup && !childrenChanged && threads === previous.threads && selected?.id === previous.selected?.id
     && activityByThread === previous.activityByThread && state.newThreadIds === previous.newThreadIds) return projected

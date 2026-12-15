@@ -196,7 +196,7 @@ test('混排入口使用原生启动图，隔离官方服务并从实际 Cordis 
     batches: [{ phase: 'bootstrap', url: './bundle.js', rev: 'initial', entries: [sessionController, workspaceController, adapterId, others] }],
   }
   const scripts = []
-  installDualWebEntry({ inject(_, apply) {
+  installDualWebEntry({ get: () => ({ dir: '/private/profile' }), inject(_, apply) {
     apply({ webServer: {}, clientModules: { graphFor: () => graph }, on(name, inject) {
       assert.equal(name, 'webserver/index-inject')
       inject(scripts, { principal: { kind: 'owner' } })
@@ -219,6 +219,7 @@ test('混排入口使用原生启动图，隔离官方服务并从实际 Cordis 
   })
   for (const script of scripts.filter(entry => entry.kind === 'script')) runInContext(script.text, page)
   assert.equal(page.__DSH_CODEX_WEB_MODE__.mode, 'aggregate')
+  assert.match(page.__DSH_CODEX_WEB_MODE__.workspaceCache, /^[a-f0-9]{64}$/)
   assert.equal(page.__DSH_BOOT__, graph)
   assert.equal(localStorage.getItem('dsh.sessions.current'), null)
   localStorage.setItem('dsh.sessions.current', 'aggregate selection')
@@ -296,7 +297,7 @@ test('极简启动在下一次导航使用当前 ACP 目录并支持显式 Codex
   let add
   let agents = []
   let draining
-  installStandaloneAcpEntry({ inject(_, apply) {
+  installStandaloneAcpEntry({ get: () => ({ dir: '/private/profile' }), inject(_, apply) {
     apply({ on(name, listener) { assert.equal(name, 'webserver/index-inject'); add = listener } })
   } }, () => ({ acpAgents: agents, ...(draining && { drainingAcpAgents: draining }) }))
   function open(search) {

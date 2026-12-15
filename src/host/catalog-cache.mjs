@@ -4,10 +4,14 @@ import { readFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 
-export function catalogCachePath(directory, endpoint) {
+/** Host 与浏览器目录缓存共享来源隔离规则，不向浏览器公开本机路径。 */
+export function catalogCacheKey(endpoint) {
   const source = [process.platform, hostname(), process.env.WSL_DISTRO_NAME, endpoint]
-  const key = createHash('sha256').update(JSON.stringify(source)).digest('hex')
-  return join(directory, `catalog-${key}.json`)
+  return createHash('sha256').update(JSON.stringify(source)).digest('hex')
+}
+
+export function catalogCachePath(directory, endpoint) {
+  return join(directory, `catalog-${catalogCacheKey(endpoint)}.json`)
 }
 
 export async function readCatalogCache(path) {

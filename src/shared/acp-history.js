@@ -16,6 +16,11 @@ export function acpTurnEnded({ kind, update }) {
     || update?.sessionUpdate === 'state_update' && update.state === 'idle'))
 }
 
+/** Agent 已开始处理本轮的输出信号，Host 本地排队和用户输入占位均不算答复。 */
+export function acpAnswerUpdate(kind) {
+  return ['agent_message', 'agent_message_chunk', 'agent_thought', 'agent_thought_chunk', 'tool_call', 'tool_call_update'].includes(kind)
+}
+
 /** 展示、原生锚点和投递核对共用输入边界。分片没有身份时沿用当前输入，插话保留在原轮次。 */
 export function acpHistoryTurns(log, capabilities) {
   return createAcpTurnIndex()(log, 0, capabilities)
@@ -81,7 +86,7 @@ export function createAcpTurnIndex() {
           if (Array.isArray(update.content)) current.content.push(...update.content)
           else current.content.push(update.content)
         }
-      } else if (current && ['agent_message', 'agent_message_chunk', 'agent_thought', 'agent_thought_chunk', 'tool_call', 'tool_call_update'].includes(kind)) {
+      } else if (current && acpAnswerUpdate(kind)) {
         current.answered = true
         if ((kind === 'agent_message_chunk' || kind === 'agent_message') && id) current.messageId = id
       }

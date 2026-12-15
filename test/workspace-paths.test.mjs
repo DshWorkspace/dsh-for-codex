@@ -62,6 +62,7 @@ test('聚合接口返回已确认的真实目录，Codex 原生目录保留链�
   assert.equal(response.headers.get('cache-control'), 'no-store')
   assert.deepEqual(await response.json(), { paths: {
     [project]: project, [child]: child, [alias]: child, [linkParent]: project, [separate]: separate,
+    [missing]: null, [file]: null,
   } })
   assert.deepEqual(await paths.resolveWorkspacePaths([alias, child]), {})
 })

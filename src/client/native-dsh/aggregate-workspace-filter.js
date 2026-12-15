@@ -16,17 +16,24 @@ export function workspaceSessionFilter(list, matchesSource) {
 }
 
 /** 来源筛选启用时，仅显示含有匹配且可见会话的工作区。 */
-export function filterWorkspaceRows(rows, list, matchesSource, { archivedSessionIds, archivedFilter }) {
+export function filterWorkspaceRows(rows, list, matchesSource, { archivedSessionIds, archivedFilter }, selection) {
   const draft = currentDraftId(list)
   const archived = new Set(archivedSessionIds)
   const acceptsArchive = id => archivedFilter === 'show' || archived.has(id) === (archivedFilter === 'only')
   return rows.flatMap(row => {
     const sessionIds = row.sessionIds.filter(matchesSource)
-    if (!sessionIds.some(id => {
+    const pending = row.previewActivity ? selection.flatMap(id => {
+      const facts = row.previewActivity[id]
+      if (!facts || archivedFilter === 'only') return []
+      return facts.active || (facts.archived && archivedFilter === 'show') ? [facts.time] : []
+    }) : []
+    if (!pending.length && !sessionIds.some(id => {
       const summary = list.byId[id]
       return summary && summary.origin !== 'subagent' && (!summary.blank || id === draft)
         && acceptsArchive(id)
     })) return []
-    return sessionIds.length === row.sessionIds.length ? [row] : [{ ...row, sessionIds }]
+    // 来源筛选后不能用包含其他来源的缓存时间决定顺序。
+    return sessionIds.length === row.sessionIds.length && !row.previewActivity
+      ? [row] : [{ ...row, sessionIds, lastSessionActivityAt: Math.max(0, ...pending) || undefined }]
   })
 }

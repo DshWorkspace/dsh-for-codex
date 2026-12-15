@@ -28,6 +28,13 @@ export async function readWorkspacePathIdentities(paths, signal) {
   return identities
 }
 
+/** 单条会话的归属可晚于发送确认，切换网页入口时仍提交这次登记。 */
+export function attachDshWorkspace(sessionId) {
+  return fetchResult(new URL('api/aggregate/workspace-membership', document.baseURI), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId }), keepalive: true,
+  })
+}
+
 export function requestSessionMarkdown(threadId, signal) {
   const acp = acpScopeIdentity(threadId)
   const url = new URL(acp ? 'api/acp/session-export' : 'api/codex/session-export', document.baseURI)

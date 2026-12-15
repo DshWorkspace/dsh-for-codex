@@ -9,6 +9,7 @@ import { openAcpSettings } from './acp-settings.mjs'
 import { createAcpRuntime } from './acp/routes.mjs'
 import { installHostSubscriptions } from './web-subscriptions.mjs'
 import { createAggregateWorkspacePathsRoute } from './workspace-paths.mjs'
+import { createWorkspaceMembershipRoute } from './workspace-membership.mjs'
 import { subscriptionPaths } from '../shared/web-subscriptions.js'
 
 export const name = pkg.name
@@ -38,6 +39,8 @@ export async function apply(ctx, { sharedWeb = false, acpAgents = [] } = {}) {
     return scope.effect(() => scope.connection.fetch.register(route))
   }
   registerRoute(createAggregateWorkspacePathsRoute(), ctx)
+  if (state) ctx.inject(['workspaceRegistry', 'sessions', 'sessionPersistence'], scope =>
+    registerRoute(createWorkspaceMembershipRoute(scope), scope))
   const getAcpSources = () => {
     const acpAgents = acpAgentMetadata((settings?.agents ?? []).filter(agent => agent.enabled !== false))
     const drainingAcpAgents = acpRuntime?.drainingAgents()

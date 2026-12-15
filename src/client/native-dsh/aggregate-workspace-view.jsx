@@ -33,7 +33,7 @@ function AgentViewOptions({ Native, native, sources, selection, setSelection, t 
   })
 }
 
-function withFilteredSessionRows(element, includesSource, selectionKey) {
+function withFilteredSessionRows(element, includesSource, selection) {
   const { props } = element
   const { list, rowState, workspaces, sessionIds, ungroupedSessionIds, setSessionOrder } = props
   // 原生浏览器仍保存完整目录和顺序。把拖动后的可见成员放回完整排列中的原位置。
@@ -41,21 +41,20 @@ function withFilteredSessionRows(element, includesSource, selectionKey) {
     const previous = sessionIds ?? workspaces.find(row => row.workspaceId === account)?.sessionIds ?? ungroupedSessionIds
     setSessionOrder(account, preserveAbsentSessionOrder(previous, order, new Set(order)))
   }
-  const common = { setSessionOrder: saveOrder, animationResetKey: `${props.animationResetKey}/${selectionKey}` }
+  const common = { setSessionOrder: saveOrder, animationResetKey: `${props.animationResetKey}/${JSON.stringify(selection)}` }
   if (sessionIds) {
     return cloneElement(element, { ...common, sessionIds: sessionIds.filter(workspaceSessionFilter(list, includesSource)) })
   }
   return cloneElement(element, {
     ...common,
     list: { ...list, ids: list.ids.filter(includesSource) },
-    workspaces: filterWorkspaceRows(workspaces, list, includesSource, rowState),
+    workspaces: filterWorkspaceRows(workspaces, list, includesSource, rowState, selection),
     ungroupedSessionIds: ungroupedSessionIds.filter(includesSource),
   })
 }
 
 function renderWorkspaceAgentFilter(tree, filter, sources, t, includesSource, useSearchSessions) {
   const selection = filter.getSnapshot()
-  const selectionKey = JSON.stringify(selection)
   return adaptChildren(tree, element => {
     const { type: Native, props } = element
     if (typeof Native !== 'function') return element
@@ -65,7 +64,7 @@ function renderWorkspaceAgentFilter(tree, filter, sources, t, includesSource, us
     }
     if (selection === null) return element
     if (props.rowState && typeof props.setSessionOrder === 'function' && props.list) {
-      return withFilteredSessionRows(element, includesSource, selectionKey)
+      return withFilteredSessionRows(element, includesSource, selection)
     }
     if (props.remote && typeof props.useSessions === 'function' && typeof props.onUnarchive === 'function') {
       const { remote } = props

@@ -18,6 +18,7 @@ export function reuseWorkspace(previous, row) {
   if (!previous) return row
   row.sessionIds = reuseOrder(previous.sessionIds, row.sessionIds)
   if (row.roots) row.roots = reuseOrder(previous.roots, row.roots)
+  if (row.workspaceAliases) row.workspaceAliases = reuseOrder(previous.workspaceAliases, row.workspaceAliases)
   const keys = Object.keys(row)
   return keys.length === Object.keys(previous).length && keys.every(key => row[key] === previous[key]) ? previous : row
 }

@@ -33,6 +33,8 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
 
   const preference = (key, initial) => createSnapshotStore(initial, { persist: { name: 'dsh.acp.' + agent.id + '.' + key } })
   const chosenDirectories = preference('workspace-paths', [])
+  // 仅保留本浏览器已提交的草稿身份。切换来源导致观察流关闭后，可从目录回读 Agent 确认。
+  const submittedDrafts = preference('submitted-drafts', [])
   const titles = preference('workspace-titles', {})
   const pinned = preference('pins', [])
   const archived = preference('archived', [])
@@ -106,6 +108,13 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     list.set({ ids: rows.map(row => row.id), byId: Object.fromEntries(rows.map(row => [row.id, row])), phase, projectionsBySession: {} })
   }
 
+  function registerDirectory(path) {
+    const previous = chosenDirectories.getSnapshot()
+    if (previous.includes(path)) return false
+    chosenDirectories.set([...previous, path])
+    return true
+  }
+
   function remember(sessionId, info, observed) {
     const previous = infos.get(sessionId)
     const next = { ...previous, ...info, ...observed }
@@ -120,6 +129,14 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       receipts.set({ ...receipts.getSnapshot(), [sessionId]: previous.running ? 0 : previousTime })
     }
     infos.set(sessionId, next)
+    if (next.firstPromptId) {
+      const submitted = submittedDrafts.getSnapshot()
+      const pending = submitted.find(item => item.sessionId === sessionId)
+      if (pending) {
+        submittedDrafts.set(submitted.filter(item => item !== pending))
+        if (pending.requestId === next.firstPromptId && isAbsoluteWorkspacePath(next.cwd)) registerDirectory(next.cwd)
+      }
+    }
     return true
   }
 
@@ -172,7 +189,13 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
         if (log) updateHistory(log, turns)
         if (latest?.running) state.running = true
         if (remember(id, latest, state)) publish()
-      }, open)
+      }, open, requestId => {
+        if (infos.get(id)?.firstPromptId) return
+        const submitted = submittedDrafts.getSnapshot()
+        const pending = submitted.find(item => item.sessionId === id)
+        if ((!info.blank && !pending) || pending?.requestId === requestId) return
+        submittedDrafts.set([...submitted.filter(item => item !== pending), { sessionId: id, requestId }])
+      })
       const updateHistory = attachAcpHistory(session.binding, capabilities, (op, fields) => action(id, op, fields),
         () => setArchived(id, false))
       session.binding.session.rename = async title => {
@@ -286,6 +309,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       await action(id, 'delete')
       bindings.get(id)?.disconnect()
       infos.delete(id)
+      submittedDrafts.set(submittedDrafts.getSnapshot().filter(item => item.sessionId !== id))
       toggle(pinned, id, false)
       toggle(archived, id, false)
       receipts.update(state => { delete state[id] })
@@ -305,11 +329,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     list: workspaceList, initializeDefault: async () => undefined,
     async create({ path }) {
       if (typeof path !== 'string' || !isAbsoluteWorkspacePath(path)) throw new Error('请先选择新会话的工作目录。')
-      const previous = chosenDirectories.getSnapshot()
-      if (!previous.includes(path)) {
-        chosenDirectories.set([...previous, path])
-        publish()
-      }
+      if (registerDirectory(path)) publish()
       return workspaceList.getSnapshot().items.find(row => row.path === path)
     },
     async rename(path, title) {

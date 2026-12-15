@@ -70,6 +70,8 @@ export function createHistoryCatalog(signal, open) {
   let completeReadStarted = false
   let liveProjects
   let archivedThreads = []
+  let archivesLoaded = false
+  let archiveLoad
   let nextReadVisit = 0
   const observedThreads = new Map()
   const observedStatuses = new Map()
@@ -133,7 +135,7 @@ export function createHistoryCatalog(signal, open) {
     for (const thread of additions) state.newThreadIds.push(thread.id)
   }
 
-  function publish({ projects, threads, workspacePaths }) {
+  function publish({ projects, threads, workspacePaths, complete }) {
     for (const { id, status } of threads) {
       if (status && !catalogStatuses.has(id)) catalogStatuses.set(id, status)
     }
@@ -154,6 +156,7 @@ export function createHistoryCatalog(signal, open) {
         state.unreadIds = Object.keys(state.readStates).filter(id => state.readStates[id].firstUnread != null)
       }
       state.workspacePaths = { ...workspacePaths, ...changedPaths }
+      if (complete && archivesLoaded) state.workspaceCatalogReady = true
       state.selected = state.threads.find(thread => thread.id === state.selected?.id) ?? state.selected
       state.busy = false
       state.error = ''
@@ -185,14 +188,20 @@ export function createHistoryCatalog(signal, open) {
     }
   }
 
-  async function loadArchived() {
+  function loadArchived() {
+    return archiveLoad ??= refreshArchived().finally(() => { archiveLoad = undefined })
+  }
+
+  async function refreshArchived() {
     try {
       const { threads, workspacePaths } = await readPage('archived', {}, signal)
       signal.throwIfAborted()
       archivedThreads = threads
+      archivesLoaded = true
       Object.assign(changedPaths, workspacePaths)
       store.update(state => {
         state.threads = applyChanges(mergeArchiveCatalog(state.threads, threads), threadChanges)
+        if (verified) state.workspaceCatalogReady = true
         seedActivity(state, threads)
         recordNewThreads(state, threads)
         for (const { id, readState } of threads) {
@@ -297,6 +306,8 @@ export function createHistoryCatalog(signal, open) {
         }
         return
       }
+      // 归档首读失败时，下一次正常刷新也要完成核对，不能一直保留旧工作区预览。
+      if (verified && !archivesLoaded) void loadArchived()
       // 快速索引先填充导航，较慢的旧历史扫描完成后自动补齐。
       const index = await readPage('catalog', verified ? {} : { fresh: 1 }, signal)
       publish(index)

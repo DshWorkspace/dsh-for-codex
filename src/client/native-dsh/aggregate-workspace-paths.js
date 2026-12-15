@@ -1,17 +1,14 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { isAbsoluteWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
 import { readWorkspacePathIdentities } from '../api.js'
+import { readWorkspaceCache, writeWorkspaceCache } from './workspace-cache.js'
 
-const pathAliasesKey = 'dsh.aggregate.workspace-paths'
+const freshMs = 60_000
 const absolute = path => typeof path === 'string' && isAbsoluteWorkspacePath(path)
 
-function storedAliases() {
-  try {
-    const raw = JSON.parse(window.localStorage.getItem(pathAliasesKey)) ?? {}
-    return Object.fromEntries(Object.entries(raw).filter(([path, alias]) => absolute(path) && absolute(alias) && path !== alias))
-  } catch {
-    return {}
-  }
+function storedPaths(key) {
+  return Object.fromEntries(Object.entries(readWorkspaceCache(key) ?? {})
+    .filter(([path, row]) => absolute(path) && absolute(row?.path) && Number.isFinite(row.checkedAt)))
 }
 
 function applyAliases(previous, confirmed) {
@@ -27,48 +24,66 @@ function applyAliases(previous, confirmed) {
 }
 
 /** 目录列表应来自当前 Host。仅保留该来源已核对的真实目录别名，供页面重开恢复。 */
-export function createAggregateWorkspacePaths(signal, workspaceStores) {
-  const aliases = createSnapshotStore(storedAliases())
+export function createAggregateWorkspacePaths(signal, workspaceStores, cacheKey) {
+  const known = storedPaths(cacheKey)
+  const aliases = createSnapshotStore(applyAliases({}, Object.entries(known).map(([path, row]) => [path, row.path])))
   if (signal.aborted) return aliases
-  let requested
-  let pending
+  const pending = new Map()
+  let visible = new Set()
+  let lastCheck = 0
+  let retry = false
 
-  async function resolve(paths, active) {
+  async function resolve(paths) {
+    const controller = new AbortController()
+    for (const path of paths) pending.set(path, controller)
     try {
-      const identities = await readWorkspacePathIdentities(paths, active)
-      if (active.aborted) return
-
-      const confirmed = paths.filter(path => absolute(identities[path])).map(path => [path, identities[path]])
-      if (confirmed.length === 0) return
-      try {
-        // 只写本次核对的目录，避免覆盖其他标签已经保存的别名。
-        const stored = storedAliases()
-        const next = applyAliases(stored, confirmed)
-        if (next !== stored) window.localStorage.setItem(pathAliasesKey, JSON.stringify(next))
-      } catch {}
+      const identities = await readWorkspacePathIdentities(paths, controller.signal)
+      if (controller.signal.aborted) return
+      // null 表示已确认目标不是目录，回退到原路径；未返回的路径留待后续核对。
+      const confirmed = paths.filter(path => visible.has(path) && pending.get(path) === controller
+        && (identities[path] === null || absolute(identities[path]))).map(path => [path, identities[path] ?? path])
+      if (!confirmed.length) return
+      const stored = storedPaths(cacheKey)
+      const checkedAt = Date.now()
+      for (const [path, canonical] of confirmed) {
+        known[path] = stored[path] = { path: canonical, checkedAt }
+      }
+      // 路径集合分批到达，保留其他批次和标签页的核对结果。
+      writeWorkspaceCache(cacheKey, stored)
       const previous = aliases.getSnapshot()
       const next = applyAliases(previous, confirmed)
       if (next !== previous) aliases.set(next)
     } catch {
-      // 网络失败允许目录下次发布时重试，取消的请求不能改变当前请求或别名。
-      if (!active.aborted) requested = undefined
+      if (!controller.signal.aborted) retry = true
+    } finally {
+      for (const path of paths) if (pending.get(path) === controller) pending.delete(path)
     }
   }
 
   function refresh() {
-    const paths = [...new Set(workspaceStores.flatMap(store => store.getSnapshot().items.map(row => row.path)).filter(absolute))].sort()
-    if (requested?.length === paths.length && paths.every((path, index) => path === requested[index])) return
-    requested = paths
-    pending?.abort()
-    if (paths.length) {
-      pending = new AbortController()
-      void resolve(paths, pending.signal)
+    const paths = new Set(workspaceStores.flatMap(store => store.getSnapshot().items.map(row => row.path)).filter(absolute))
+    const now = Date.now()
+    if (!retry && now - lastCheck < freshMs && paths.size === visible.size && [...paths].every(path => visible.has(path))) return
+    retry = false
+    lastCheck = now
+    visible = paths
+    const removed = new Set()
+    for (const [path, controller] of pending) {
+      if (!paths.has(path)) {
+        removed.add(controller)
+        pending.delete(path)
+      }
     }
+    // 同一请求内仍有在用路径时继续等待，不能因另一来源上线而重复提交整个列表。
+    for (const active of pending.values()) removed.delete(active)
+    for (const controller of removed) controller.abort()
+    const missing = [...paths].filter(path => !pending.has(path) && (!known[path] || now - known[path].checkedAt >= freshMs))
+    if (missing.length) void resolve(missing.sort())
   }
 
   const stops = workspaceStores.map(store => store.subscribe(refresh))
   signal.addEventListener('abort', () => {
-    pending?.abort()
+    for (const controller of new Set(pending.values())) controller.abort()
     for (const stop of stops) stop()
   }, { once: true })
   refresh()

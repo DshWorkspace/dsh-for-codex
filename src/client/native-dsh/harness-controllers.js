@@ -64,7 +64,11 @@ function indexWorkspaceGroups(groups) {
       if (!index.has(member.displayId)) index.set(member.displayId, { group, member })
       if (group.row.workspaceId !== canonical) continue
       const alias = aggregateDirectoryWorkspaceId(member.path)
-      if (alias && !index.has(alias)) index.set(alias, { group })
+      if (alias && !index.has(alias)) {
+        index.set(alias, { group })
+        // 同一目录完成核对后，侧栏插件可以将临时路径上的置顶迁到当前行。
+        ;(group.row.workspaceAliases ??= []).push(alias)
+      }
     }
   }
   return index
@@ -238,11 +242,11 @@ export function createHarnessControllers(sources, restore, baseId,
     const workspaces = snapshots.slice(0, all.length)
     const summaries = snapshots.slice(all.length, -1)
     const groups = projectAggregateWorkspaceGroups(all, workspaces, summaries, snapshots.at(-1))
+    const index = indexWorkspaceGroups(groups)
     for (const group of groups) {
       const before = previous?.index.get(group.row.workspaceId)?.group.row
       group.row = reuseWorkspace(before, group.row)
     }
-    const index = indexWorkspaceGroups(groups)
     const [base, ...others] = workspaces
     return {
       groups, index,

@@ -80,7 +80,22 @@ test('Claude 另一写入者明确拒绝时释放连接，恢复历史不丢待�
   assert.equal(record.snapshot.queuePaused, true)
   assert.deepEqual(record.snapshot.queue[0].content, message('instruction'))
   assert.equal(record.snapshot.acceptedRequestIds.length, 0)
+  assert.equal(record.info.firstPromptId, undefined)
   assert.equal(count, 1)
+})
+
+test('ACP 首条消息区分 Host 排队、Agent 已接收和明确拒绝', async () => {
+  for (const v2 of [true, false]) {
+    const ack = Promise.withResolvers()
+    const record = openSession({ v2 }, () => ack.promise)
+    await record.prompt('first', message('hello'))
+    assert.equal(record.info.firstPromptId, undefined)
+    if (v2) ack.resolve({})
+    else record.update({ sessionUpdate: 'agent_message_chunk', content: message('reply')[0] })
+    await nextTick()
+    assert.equal(record.info.firstPromptId, 'first')
+    if (!v2) ack.resolve({ stopReason: 'end_turn' })
+  }
 })
 
 test('agy 运行中第二个 prompt 的响应不会截断当前轮次，模式写回使用原生 modeId', async () => {

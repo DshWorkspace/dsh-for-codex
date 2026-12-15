@@ -122,7 +122,7 @@ async function fixture(t, singleSource = false) {
     const stream = await ready.promise
     const content = { info, status, revision: ++revision, log, permissions: [], configOptions: [], ...extra }
     stream.enqueue(new TextEncoder().encode((event ? 'event: ' + event + '\n' : '') + `data: ${JSON.stringify(content)}\n\n`))
-    for (let attempt = 0; attempt < 40 && source.sessions.binding(rawId)?.session.getSnapshot().openState === 'loading'; attempt++) {
+    for (let attempt = 0; attempt < 40 && source.sessions.binding(content.info.sessionId)?.session.getSnapshot().openState === 'loading'; attempt++) {
       await pause(1)
     }
     await pause(1)
@@ -152,6 +152,60 @@ test('独立 ACP 页面登记工作目录并路由到唯一 Agent，展示身份
   assert.deepEqual(calls.find(([, value]) => value?.action === 'new'), [
     '/web/api/acp/action', { agentId: 'grok', action: 'new', cwd: path },
   ])
+})
+
+test('跨来源 ACP 草稿在首条消息被接收后才登记到目标 Agent，删除会话仍保留目录', async t => {
+  const { aggregate, source, nativeWorkspaces, emit } = await fixture(t)
+  const id = await aggregate.sessions.create({ workspaceId: workspace.workspaceId, agentPreset: 'harness:grok' })
+  const registered = () => source.workspaces.list.getSnapshot().items.find(row => row.path === cwd).registered
+  const reference = aggregate.sessions.retain(id, { source: 'mainView' })
+  t.after(() => reference.release())
+  await emit([], 'idle', { info: { sessionId: 'new-raw', cwd, blank: true } })
+  const { session } = await reference.ready
+  assert.equal(registered(), false)
+  const content = [{ type: 'text', text: '发给 Agent' }]
+  assert.equal((await session.prompt(content, 'queue', AbortSignal.abort())).ok, false)
+  assert.equal(registered(), false)
+  assert.equal((await session.prompt(content, 'queue', undefined, 'sent')).ok, true)
+  assert.equal(registered(), false)
+  await emit([], 'running', { info: { sessionId: 'new-raw', cwd, blank: false, firstPromptId: 'sent' } })
+  assert.equal(registered(), true)
+  assert.deepEqual(nativeWorkspaces.list.getSnapshot().items, [workspace])
+  await source.sessions.deleteSession('new-raw')
+  assert.equal(registered(), true)
+})
+
+test('ACP 的迟到回执只为本次真正发送的草稿登记目录', async t => {
+  const { aggregate, source, emit, failPrompt } = await fixture(t)
+  const id = await aggregate.sessions.create({ workspaceId: workspace.workspaceId, agentPreset: 'harness:grok' })
+  const reference = aggregate.sessions.retain(id, { source: 'mainView' })
+  t.after(() => reference.release())
+  const info = { sessionId: 'new-raw', cwd, blank: true }
+  await emit([], 'idle', { info })
+  const { session } = await reference.ready
+  const submitted = failPrompt()
+  const result = await session.prompt([{ type: 'text', text: '已发出但回执断开' }], 'queue')
+  assert.equal(result.ok, false)
+  const { requestId } = await submitted
+  assert.equal(source.workspaces.list.getSnapshot().items[0].registered, false)
+  await emit([], 'idle', { info: { ...info, blank: false, firstPromptId: requestId }, acceptedRequestIds: [requestId] })
+  assert.equal(source.workspaces.list.getSnapshot().items[0].registered, true)
+})
+
+test('同一 ACP 空会话由别处首发时不认领另一提交的工作区', async t => {
+  const { aggregate, source, emit } = await fixture(t)
+  const id = await aggregate.sessions.create({ workspaceId: workspace.workspaceId, agentPreset: 'harness:grok' })
+  const reference = aggregate.sessions.retain(id, { source: 'mainView' })
+  t.after(() => reference.release())
+  const info = { sessionId: 'new-raw', cwd, blank: true }
+  await emit([], 'idle', { info })
+  const { session } = await reference.ready
+  await session.prompt([{ type: 'text', text: '被拒绝' }], 'queue', undefined, 'declined')
+  await emit([{ kind: 'prompt', requestId: 'declined', content: [], time: 10 },
+    { kind: 'done', rejected: true, time: 20 }], 'idle', { info })
+  assert.equal(source.workspaces.list.getSnapshot().items[0].registered, false)
+  await emit([], 'idle', { info: { ...info, blank: false, firstPromptId: 'other-page' } })
+  assert.equal(source.workspaces.list.getSnapshot().items[0].registered, false)
 })
 
 test('ACP 会话经 DSH 普通输入发送，实时记录与旧 CLI 历史共用原生对话视图', async t => {

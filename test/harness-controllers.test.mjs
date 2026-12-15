@@ -219,6 +219,7 @@ test('已核对的目录别名共享工作区显示身份，创建沿用目标�
   const [workspace] = combined.workspaces.list.getSnapshot().items
   assert.equal(combined.workspaces.list.getSnapshot().items.length, 1)
   assert.equal(workspace.path, '/project')
+  assert.ok(workspace.workspaceAliases.includes(aggregateDirectoryWorkspaceId('/alias')))
   assert.deepEqual(workspace.sessionIds, ['same', 'blank', 'codex:same', 'codex:blank'])
   const request = { workspaceId: workspace.workspaceId, agentPreset: harnessPresetId('codex') }
   await combined.sessions.create(request)

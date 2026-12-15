@@ -13,9 +13,11 @@ import { installAcpSettings } from './native-acp/settings.jsx'
 import { installStartupPage, provideSessionSource } from './native-dsh/session-source.jsx'
 import { createHarnessControllers } from './native-dsh/harness-controllers.js'
 import { withNativeControllers } from './native-dsh/native-controllers.js'
+import { installWorkspaceMembership } from './native-dsh/workspace-membership.js'
 import { installHarnessPicker } from './native-dsh/harness-picker.jsx'
 import { installAccountQuota } from './native-dsh/account-quota.jsx'
 import { createAggregateWorkspacePaths } from './native-dsh/aggregate-workspace-paths.js'
+import { workspaceCacheKey } from './native-dsh/workspace-cache.js'
 import { createAggregateWorkspaceOrder } from './native-dsh/aggregate-workspace-view.jsx'
 import { clearUnavailableChildSelection, readAggregateSelection } from './native-dsh/harness-selection.js'
 import { installWebMode } from './web-mode.jsx'
@@ -49,7 +51,7 @@ function installAggregatePage(ctx, signal, mode, open, native) {
       subscribe: listener => list.subscribe(listener),
     })
   }
-  const paths = createAggregateWorkspacePaths(signal, directories)
+  const paths = createAggregateWorkspacePaths(signal, directories, workspaceCacheKey(mode, 'workspace-paths'))
   const workspaceOrder = createAggregateWorkspaceOrder()
   const combined = createHarnessControllers(sources, restore, native ? 'dsh' : 'codex', { paths, workspaceOrder })
   const { sourceId, nativeId } = combined.sessionIdentity(displayId)
@@ -57,6 +59,7 @@ function installAggregatePage(ctx, signal, mode, open, native) {
   if (!selectedSource?.loadSession) restore?.set(true)
   codex.start()
   provideSessionSource(ctx, combined)
+  if (native) installWorkspaceMembership(ctx, native, id => combined.sessionIdentity(id).sourceId === 'dsh')
   const quotas = new Map(sources.filter(source => source.accountQuota && !source.retiring)
     .map(source => [source.id, source.accountQuota]))
   installAccountQuota(ctx, id => quotas.get(combined.sessionIdentity(id).sourceId))
@@ -125,6 +128,7 @@ export async function apply(ctx) {
     || standalone && new URL(location.href).searchParams.get('mode') !== 'codex'
   installAcpSettings(ctx, controller.signal, refreshesSourceDirectory ? mode?.acpAgents ?? [] : undefined)
   if (!standalone && !aggregate && !acpChoice && pageMode !== 'codex') {
+    installWorkspaceMembership(ctx)
     installWebMode(ctx, mode)
     return
   }

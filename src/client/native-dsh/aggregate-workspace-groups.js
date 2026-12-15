@@ -34,8 +34,10 @@ function compareMembers(a, b) {
     || compareIds(a.member.nativeId, b.member.nativeId)
 }
 
-function sessionActivity(summary, archived) {
-  if (!summary || summary.blank || archived || !Number.isFinite(summary.updatedAt)) return 0
+/** 聚合投影与缓存统一跳过归档、空白和无效活动。 */
+export function sessionActivity(summary, archived) {
+  if (!summary || summary.blank || archived || summary.origin === 'side' || summary.origin === 'subagent'
+    || !Number.isFinite(summary.updatedAt)) return 0
   return Math.max(0, new Date(summary.updatedAt).getTime() || 0)
 }
 

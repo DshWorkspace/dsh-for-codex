@@ -52,12 +52,14 @@ async function inspectWorkspacePaths(paths, preserveLinkPath) {
     if (typeof cwd !== 'string' || !isAbsolute(cwd)) return null
     try {
       const [resolvedPath, identity] = await Promise.all([realpath(cwd), stat(cwd, { bigint: true })])
-      if (!identity.isDirectory()) return null
+      if (!identity.isDirectory()) return { cwd, missing: true }
       const keepLink = preserveLinkPath && normalize(resolvedPath).toLowerCase() !== normalize(cwd).toLowerCase()
       // WSL 对 Windows 挂载目录的 realpath 可能沿用查询的大小写，从实际目录项读回名称。
       const display = await actualSpelling(keepLink ? cwd : resolvedPath)
       return { cwd, display, identity, resolvedPath }
-    } catch {
+    } catch (error) {
+      // 确认已消失或断开的链接须撤销旧映射。权限和临时 I/O 故障仍保留上次结果。
+      if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) return { cwd, missing: true }
       return null
     }
   }))
@@ -69,7 +71,7 @@ export async function resolveWorkspacePaths(paths) {
   const representatives = new Map()
   const aliases = []
   for (const result of resolved) {
-    if (!result) continue
+    if (!result || result.missing) continue
     const { cwd, display, identity } = result
     const key = identity.ino === 0n
       ? cwd
@@ -92,7 +94,8 @@ export function createAggregateWorkspacePathsRoute() {
       const { paths } = await request.json().catch(() => null) ?? {}
       if (!Array.isArray(paths)) return Response.json({ error: '缺少工作目录列表。' }, { status: 400, headers })
       const resolved = await inspectWorkspacePaths(paths, false)
-      const aliases = await Promise.all(resolved.filter(Boolean).map(async ({ cwd, display, identity, resolvedPath }) => {
+      const aliases = await Promise.all(resolved.filter(Boolean).map(async ({ cwd, display, identity, resolvedPath, missing }) => {
+        if (missing) return [cwd, null]
         if (display === resolvedPath || display === cwd) return [cwd, display]
         // 大小写替换只是目录项候选，只有设备和 inode 一致才采用。
         const candidate = await stat(display, { bigint: true }).catch(() => null)

@@ -77,9 +77,10 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
       controllers.start()
       installCodexSchedule(ctx, signal, open, aggregate && !standalone)
     },
-    installControls(aggregateWorkspaces, sources, draftPicker) {
+    installControls(aggregateWorkspaces, sources = [{ id: 'codex', sessions, workspaces }], draftPicker) {
       installTrajectory(ctx, aggregate)
-      installProjectWorkspaces(ctx, catalog, aggregate, aggregateWorkspaces, sources, draftPicker)
+      const preview = installProjectWorkspaces(ctx, catalog, aggregate, aggregateWorkspaces, sources, draftPicker)
+      if (!aggregate && preview) startupReady.set(true)
       installFileReferences(ctx, catalog.store, aggregate)
       installWorkspaceLinks(ctx, ownsWorkspace)
       installHistoryDetails(ctx)
