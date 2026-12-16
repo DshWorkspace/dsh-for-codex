@@ -249,7 +249,8 @@ function turnEvents(turn, number, {
   if (from === 0) emit('turn/start', startedAt, turnIdentity)
 
   // 每条原生记录保存后续投影所需的步号、时间和事件位置。改写时从首条变化恢复。
-  let { offset = 0, step = 0, activity = false, hasUserInput = false, lastTime = startedAt } = checkpoints?.[from - 1] ?? {}
+  let { offset = 0, step = 0, activity = false, hasUserInput = false, hasCompaction = false,
+    lastTime = startedAt } = checkpoints?.[from - 1] ?? {}
   if (checkpoints) checkpoints.length = from
   const coordinates = () => ({ turn: number, step })
   function beginItem(start, end, startsMessage) {
@@ -308,6 +309,7 @@ function turnEvents(turn, number, {
       return
     }
     if (item.type === 'contextCompaction') {
+      hasCompaction = true
       // 使用 DSH 自带的压缩行，完成时间来自原生条目。旧记录也可用成功结束的轮次确认完成。
       const data = { ...coordinates(), compactionId: item.id }
       emit('compaction/start', start, data)
@@ -349,7 +351,7 @@ function turnEvents(turn, number, {
   for (let index = from; index < items.length; index++) {
     const item = items[index]
     projectItem(item)
-    checkpoints?.push({ offset: offset + events.length, step, activity, hasUserInput, lastTime })
+    checkpoints?.push({ offset: offset + events.length, step, activity, hasUserInput, hasCompaction, lastTime })
     if (item.type === 'contextCompaction' && item.completedAtMs == null) openCompactionIndex = Math.min(openCompactionIndex, index)
   }
   if (checkpoints && turn.status === 'inProgress') {
@@ -369,6 +371,7 @@ function turnEvents(turn, number, {
     emit('turn/end', milliseconds(turn.completedAt) ?? lastTime, {
       ...turnIdentity,
       reason: turnEndReason(turn),
+      ...(hasCompaction && turn.status === 'completed' && { codexCompacted: true }),
       ...(turn.durationMs != null && { codexDurationMs: turn.durationMs }),
       ...(goalCompletion && { codexGoalCompletion: goalCompletion }),
       ...(turn.error && { codexError: turn.error }),

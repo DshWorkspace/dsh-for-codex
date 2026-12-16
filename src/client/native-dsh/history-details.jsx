@@ -7,8 +7,8 @@ const locale = 'codex.history.details'
 const tail = 'conversation.chat.turnTail'
 const flow = 'conversation.chat.flow'
 const labels = {
-  zh: { loading: '正在加载本轮详情…', error: '无法加载本轮详情。', retry: '重试加载本轮详情' },
-  en: { loading: 'Loading turn details…', error: 'Could not load turn details.', retry: 'Retry loading turn details' },
+  zh: { loading: '正在加载本轮详情…', error: '无法加载本轮详情。', retry: '重试加载本轮详情', compacted: '上下文已压缩，整轮用时 ' },
+  en: { loading: 'Loading turn details…', error: 'Could not load turn details.', retry: 'Retry loading turn details', compacted: 'Context compacted · Turn time ' },
 }
 const rowStyle = { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }
 const statusStyle = { color: 'var(--dsw-alias-label-secondary)', fontSize: 'var(--dsh-content-font-size-secondary, 13px)' }
@@ -37,7 +37,12 @@ function openTurnId({ timeline }) {
 
 // DSH 的折叠状态由过程行自己持有。只在它仍有原生标题和内容容器时裁剪首次挂载的成员。
 const HistoryProcess = memo(function HistoryProcess({ render, ...props }) {
-  const group = render(props)
+  // DSH 将没有工具的过程统称为分析。独立压缩直接显示原生 compact 行，避免再折叠一层。
+  const compactOnly = props.useChatGroup(props.groupKey, group =>
+    group?.members.length === 1 && props.nodeStore.get(group.members[0].key)?.kind === 'compaction')
+  const group = render(compactOnly ? {
+    ...props, usePresentation: select => props.usePresentation(policy => select({ ...policy, stepGrouping: 'none' })),
+  } : props)
   const root = group?.props
   const [header, body] = Array.isArray(root?.children) ? root.children : []
   const open = header?.props?.children?.props?.open
@@ -77,6 +82,19 @@ export function installHistoryDetails(ctx) {
   ctx.effect(() => ctx.locale.register(locale, labels))
   ctx.inject(['sessions'], scope => {
     const t = scope.locale.bind(locale)
+    // 轮次也可能包含工具和最终回复。保留原生计时、折叠交互和失败状态，只标注确认完成的压缩。
+    adaptSlot(scope, 'conversation.chat.node', entry => entry.options.key === 'turn-process', (inject, Native) => ({
+      inject,
+      component(props) {
+        if (!props.node.location.turn?.end?.data.codexCompacted) return <Native {...props} />
+        function processText(key, values) {
+          if (key === 'message.turnProcess.took') return t('compacted')
+          if (key === 'message.turnProcess.worked') return props.t('message.compaction')
+          return props.t(key, values)
+        }
+        return <Native {...props} t={processText} />
+      },
+    }), { optionalInject: true })
     const injectSession = sessionId => ({ historySession: scope.sessions.binding(sessionId)?.session })
     scope.slots.inject(tail, () => scope.slots.register({ name: tail, id: 'codex-history-details', locale, inject: injectSession },
       ({ turn, ...props }) => <HistoryDetails {...props} turnId={turn.start?.data.codexTurnId} />))

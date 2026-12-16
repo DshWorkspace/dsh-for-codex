@@ -4,6 +4,7 @@ import { formatDuration } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/
 import { formatTokensPerSecond } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/message-chrome.ts'
 import { formatExactTokens } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/token-format.ts'
 import pill from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnUsagePanel.module.css'
+import actionStyles from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/MessageIconActions.module.css'
 import { adaptSlot } from './slot-adapter.js'
 import { Efficiency, efficiencyLabels } from './efficiency.jsx'
 
@@ -27,7 +28,8 @@ const labels = {
 function SessionActivity({ Native, label, useProjection, t, ...props }) {
   const stats = useProjection('codexStats')
   const detailed = props.usePerformanceUsage(mode => mode === 'detailed')
-  const efficiency = detailed && <Efficiency {...{ useProjection, label, t }} />
+  const hasCalls = useProjection('codexCallDetails', turns => !!turns?.size)
+  const efficiency = detailed && hasCalls && <Efficiency {...{ useProjection, label, t }} />
   if (!stats) return efficiency
   // 原生组件按模型步骤命名时间字段。只在这个组件内适配整轮读数和文案，
   // 避免其他统计消费者把工具等待算成模型解码时间。
@@ -78,25 +80,33 @@ function TurnTiming({ durationMs, ttftMs, usage, label, t }) {
 }
 
 function TurnPerformance({ Native, label, node, renderSlot, ...props }) {
-  const turnId = node.location.turn?.start?.data.codexTurnId
+  const turn = node.location.turn
+  const turnId = turn?.start?.data.codexTurnId
   const stats = props.useProjection('codexStats', value => value?.byTurn.get(turnId))
+  const hasCalls = props.useProjection('codexCallDetails', turns => turns?.has(turnId))
   const detailed = props.usePerformanceUsage(mode => mode === 'detailed')
-  // 原生历史可能比 rollout 更早返回结束时间，也可能是唯一可用的计时来源。
-  const durationMs = stats?.durationMs ?? node.location.turn?.end?.data.codexDurationMs
-  const timed = durationMs != null || stats?.ttftMs != null
   if (!detailed) return <Native {...props} node={node} renderSlot={renderSlot} />
   // 轮次用量没有可靠的逐消息归属。直接交给原生轮尾面板，不伪造助手消息或流片段。
   const usage = stats?.usage
-  const view = usage ? { ...node, data: { ...node.data, tokenUsage: usage } } : node
-  const slot = node.data.closing?.finalNode.messageId ? 'conversation.chat.assistant-actions' : 'conversation.chat.turnTail'
+  const inActions = !!node.data.closing?.finalNode.messageId
+  const view = inActions && usage ? { ...node, data: { ...node.data, tokenUsage: usage } } : node
+  const slot = inActions ? 'conversation.chat.assistant-actions' : 'conversation.chat.turnTail'
+  // 正常结束的轮次标题已有耗时。没有回复操作行时，仅在能补充首 Token 延迟或速度时重复展示。
+  const durationMs = stats?.durationMs ?? turn?.end?.data.codexDurationMs
+  const titleShowsTime = turn?.start && turn.end?.data.reason?.kind === 'completed'
+  const showDuration = durationMs != null && (inActions || !titleShowsTime || (durationMs > 0 && !!usage))
+  const timed = stats?.ttftMs != null || showDuration
+  const showUsage = !inActions && !!usage
   function renderWithTiming(name, owner, ...args) {
     const children = renderSlot(name, owner, ...args)
-    if (name !== slot) return children
-    return <>{children}
+    if (name !== slot || !(timed || showUsage || hasCalls)) return children
+    const metrics = <>
       {timed && <TurnTiming durationMs={durationMs} ttftMs={stats?.ttftMs} usage={usage} label={label} t={props.t} />}
-      {!node.data.closing && usage && <TurnUsagePanel usage={usage} t={props.t} />}
-      {turnId && <Efficiency turnId={turnId} useProjection={props.useProjection} label={label} t={props.t} />}
+      {showUsage && <TurnUsagePanel usage={usage} t={props.t} />}
+      {hasCalls && <Efficiency turnId={turnId} useProjection={props.useProjection} label={label} t={props.t} />}
     </>
+    // turnTail 纵向排列各插件。统计控件单独复用消息操作行，其他插件仍保留原有位置。
+    return <>{children}{inActions ? metrics : <div className={actionStyles.actions}>{metrics}</div>}</>
   }
   return <Native {...props} node={view} renderSlot={renderWithTiming} />
 }

@@ -222,8 +222,6 @@ function EfficiencyReport({ title, turnId, useProjection, label, t }) {
 }
 
 export function Efficiency({ turnId, useProjection, label, t }) {
-  const available = useProjection('codexCallDetails', turns => turnId ? turns?.has(turnId) : !!turns?.size)
-  if (!available) return null
   const title = label(turnId ? 'turn' : 'session')
   return <EfficiencyPill turn={!!turnId} title={title} text={label('efficiency')} icon={<IconInspectOutlineRegular />}>
     <EfficiencyReport {...{ title, turnId, useProjection, label, t }} />

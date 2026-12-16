@@ -23,7 +23,8 @@ const hook = registerHooks({
     return next(specifier, context)
   },
   load(url, context, next) {
-    if (url.endsWith('.module.css')) return { format: 'module', shortCircuit: true, source: 'export default {}' }
+    if (url.endsWith('.module.css')) return { format: 'module', shortCircuit: true, source: url.endsWith('/MessageIconActions.module.css')
+      ? 'export default { actions: "message-actions" }' : 'export default {}' }
     const loader = /\.(jsx|tsx|ts)$/.exec(url)?.[1]
     if (!loader) return next(url, context)
     const { code } = transformSync(readFileSync(new URL(url), 'utf8'), { loader, jsx: 'automatic' })
@@ -82,8 +83,8 @@ test('DSH 简洁与详细模式显示各自的读数，其他来源保留原生�
     tokenUsage, sessionStats: { turns: 1, steps: 1, decodeMs: 1000, decodeTokens: 99 },
     codexStats: updateCodexStats(undefined, { answer: { calls: 2, durationMs: 4000, ttftMs: 250, usage: tokenUsage } }),
   }
-  const render = (entry, mode, id = 'codex') => renderToStaticMarkup(createElement(entry.component, {
-    ...entry.inject(id), t: text({ ...common, ...zh }), node, renderSlot: () => null, useAccess: () => false,
+  const render = (entry, mode, id = 'codex', renderSlot = () => null) => renderToStaticMarkup(createElement(entry.component, {
+    ...entry.inject(id), t: text({ ...common, ...zh }), node, renderSlot, useAccess: () => false,
     useChat: select => select({ legacy: { nodes: [] }, locations: { getTurn: () => [] }, timeline: { turnOrder: [1] } }),
     useProjection: (key, select = value => value) => select(projections[key]), usePerformanceUsage: select => select(mode),
   }))
@@ -104,4 +105,27 @@ test('DSH 简洁与详细模式显示各自的读数，其他来源保留原生�
   const legacy = render(tail, 'detailed')
   assert.match(legacy, /本轮耗时 7.2秒/)
   assert.doesNotMatch(legacy, /首 Token|用量|tok\/s/)
+
+  // 没有最终回复的轮次由原生 turnTail 承载，其他插件的内容不能挤入统计行。
+  node.data.closing = null
+  node.location.turn = { start: { data: { codexTurnId: 'answer' } },
+    end: { data: { reason: { kind: 'completed' }, codexDurationMs: 61559 } } }
+  const withSibling = render(tail, 'detailed', 'codex', () => createElement('aside', {}, '其他内容'))
+  assert.match(withSibling, /<aside>其他内容<\/aside><div class="message-actions">.*本轮耗时.*用量 140 tok.*本轮效率诊断.*<\/div>/)
+  // 中断时 DSH 可以保留一段没有消息 ID 的回复，此时仍然没有 assistant-actions 插槽。
+  node.data.closing = { finalNode: { seq: 9, interrupted: true }, blocks: [{ kind: 'text', text: '部分回复' }] }
+  node.location.turn.end.data.reason.kind = 'aborted'
+  const partial = render(tail, 'detailed')
+  assert.match(partial, /本轮耗时.*用量 140 tok.*本轮效率诊断/)
+  assert.equal(partial.match(/用量 140 tok/g).length, 1)
+  node.data.closing = null
+  node.location.turn.end.data.reason.kind = 'completed'
+  projections.codexStats = undefined
+  const compact = render(tail, 'detailed')
+  assert.match(compact, /本轮效率诊断/)
+  assert.doesNotMatch(compact, /本轮耗时/)
+  projections.codexCallDetails.clear()
+  assert.equal(render(tail, 'detailed'), '')
+  node.location.turn.end.data.reason.kind = 'aborted'
+  assert.match(render(tail, 'detailed'), /本轮耗时 1分2秒/)
 })

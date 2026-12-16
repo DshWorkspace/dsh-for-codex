@@ -5,6 +5,7 @@ import test from 'node:test'
 import { transformSync } from 'esbuild'
 import { createElement, memo } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { projectCodexTurns } from '../src/client/native-chat/events.js'
 
 const source = new URL('../src/client/native-dsh/history-details.jsx', import.meta.url)
 
@@ -14,15 +15,25 @@ const load = async () => {
       if (specifier === '@deepseek-ai/dsh-client-ui-primitives') {
         return { shortCircuit: true, url: 'data:text/javascript,export const Button = "button"' }
       }
+      if (specifier === '@deepseek-ai/dsh-client-ui-primitives/client') {
+        return { shortCircuit: true, url: 'data:text/javascript,export const IconChevronDownOutlineRegular = "i"' }
+      }
       return next(specifier, context)
     },
     load(url, context, next) {
-      if (url !== source.href) return next(url, context)
-      const { code } = transformSync(readFileSync(source, 'utf8'), { loader: 'jsx', jsx: 'automatic' })
+      if (url.endsWith('.module.css')) return { format: 'module', shortCircuit: true, source: 'export default {}' }
+      const loader = /\.(jsx|tsx|ts)$/.exec(url)?.[1]
+      if (!loader) return next(url, context)
+      const { code } = transformSync(readFileSync(new URL(url), 'utf8'), { loader, jsx: 'automatic' })
       return { format: 'module', shortCircuit: true, source: code }
     },
   })
-  try { return await import(source) } finally { hook.deregister() }
+  try {
+    const { installHistoryDetails } = await import(source)
+    const { TurnProcessNodeView } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnProcessNodeView.tsx')
+    const { zh } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/locale.ts')
+    return { installHistoryDetails, TurnProcessNodeView, zh }
+  } finally { hook.deregister() }
 }
 
 function elementWith(node, match) {
@@ -33,10 +44,11 @@ function elementWith(node, match) {
 }
 
 async function fixture(nativeFlow = () => null) {
-  const { installHistoryDetails } = await load()
+  const { installHistoryDetails, TurnProcessNodeView, zh } = await load()
   const registrations = new Map()
   const dictionaries = new Map()
   const flow = { inject: () => ({}), component: nativeFlow }
+  const process = { options: { key: 'turn-process' }, component: TurnProcessNodeView }
   const turn = { start: { data: { codexTurnId: 'native-turn' } }, status: 'open' }
   const timeline = { turnOrder: [15], turns: new Map([[15, turn]]) }
   const details = { 'native-turn': { loading: false } }
@@ -53,7 +65,7 @@ async function fixture(nativeFlow = () => null) {
     locale: { register: (key, copy) => dictionaries.set(key, copy), bind: key => label => dictionaries.get(key).zh[label] },
     slots: {
       inject: (_slot, activate) => activate(),
-      entries: name => name === 'conversation.chat.flow' ? [flow] : [],
+      entries: name => name === 'conversation.chat.flow' ? [flow] : name === 'conversation.chat.node' ? [process] : [],
       register: (options, component) => registrations.set(options.name, { ...options, component }),
     },
   }
@@ -64,10 +76,45 @@ async function fixture(nativeFlow = () => null) {
   }
   const tail = registrations.get('conversation.chat.turnTail')
   return { turn, details, requests,
+    title: turn => renderToStaticMarkup(createElement(process.component, {
+      node: { location: { kind: 'turn', turn }, data: { turn: 1 } },
+      turnProcess: { foldable: true, hasContent: true, open: false }, t: key => zh[key],
+    })),
     tail: () => tail.component({ ...props, turn, ...tail.inject('thread'), t: ctx.locale.bind(tail.locale) }),
     flow: (extra = {}) => flow.component({ ...props, ...flow.inject('thread'), ...extra }),
   }
 }
+
+test('压缩完成后折叠标题直接说明压缩，普通和未成功的轮次沿用原生标题', async () => {
+  const { title } = await fixture()
+  const compact = { id: 'compact', type: 'contextCompaction' }
+  const reply = { id: 'reply', type: 'agentMessage', text: 'ok' }
+  function render(items, status = 'completed') {
+    const entries = projectCodexTurns([{ id: 'turn', items, status, startedAt: 10, completedAt: 72 }])
+    return title({ status: 'closed', start: entries[0].event, end: entries.at(-1).event })
+  }
+  assert.match(render([compact]), /aria-expanded="false".*上下文已压缩，整轮用时 /)
+  assert.match(render([compact, reply]), /上下文已压缩/)
+  assert.match(render([reply]), /已完成，用时 /)
+  assert.match(render([compact], 'interrupted'), /已停止/)
+  assert.match(render([compact], 'failed'), /失败/)
+})
+
+test('单独的压缩使用 DSH 平铺过程，展开轮次就能看到 compact，混合过程保持原生分组', async () => {
+  const Group = memo(({ usePresentation }) => usePresentation(policy => policy.stepGrouping))
+  const Flow = memo(props => createElement(Group, { ...props, groupKey: 'step' }))
+  const { flow, turn } = await fixture(Flow)
+  turn.status = 'closed'
+  function grouping(...keys) {
+    const nodeStore = { get: kind => ({ kind }) }
+    const useChatGroup = (_, select) => select({ members: keys.map(key => ({ key })) })
+    const usePresentation = select => select({ stepGrouping: 'collapsed' })
+    return renderToStaticMarkup(flow({ nodeStore, useChatGroup, usePresentation }))
+  }
+  assert.equal(grouping('compaction'), 'none')
+  assert.equal(grouping('tool-call', 'compaction'), 'collapsed')
+  assert.equal(grouping('assistant-step'), 'collapsed')
+})
 
 test('已折叠的历史过程延迟挂载工具，展开、平铺和运行中的过程保留全部内容', async () => {
   const members = ['command', 'question', 'reasoning'].map(key => ({ key }))
@@ -83,7 +130,7 @@ test('已折叠的历史过程延迟挂载工具，展开、平铺和运行中�
       kind: key === 'reasoning' ? 'assistant-step' : 'tool-call', location: { kind: 'step', turn: { status } },
       data: { root: { kind: 'tool-result', meta: { codexQuestionReply: key === 'question' } } },
     }) }
-    return renderToStaticMarkup(flow({ nodeStore, open, flat, ...extra }))
+    return renderToStaticMarkup(flow({ nodeStore, open, flat, useChatGroup: (_, select) => select({ members }), ...extra }))
   }
   const collapsed = render('closed', false)
   assert.doesNotMatch(collapsed, /command/)
