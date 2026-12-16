@@ -1,0 +1,17 @@
+/* 原生分组按直接子节点去掉行线并自己画底线。折叠区为了保留已载入的设置和进行中的
+ * 自动保存始终挂载隐藏区域，直接子节点判断因此不成立，这里按同样职责补齐分隔线。 */
+.folds {
+  display: contents;
+}
+
+.folds > :last-child {
+  border-bottom: 0;
+}
+
+.closed > :first-child {
+  border-bottom: 0;
+}
+
+.open > :nth-child(2) > [data-slot] > :last-child {
+  border-bottom: 0;
+}

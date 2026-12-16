@@ -6,6 +6,7 @@ import { IconChevronDownOutlineRegular } from '@deepseek-ai/dsh-client-ui-primit
 import { useEffect, useId, useState } from 'react'
 import { readPage } from '../api.js'
 import { CodexBrandMark } from './branding.jsx'
+import css from './codex-settings.module.css'
 import { adaptSlot } from './slot-adapter.js'
 
 export const codexSettingsItem = 'settings.codex.item'
@@ -76,7 +77,7 @@ export function createCodexPreference(endpoint, signal) {
 function CodexSettingsGroup({ title, children }) {
   const regionId = useId()
   const [open, setOpen] = useState(false)
-  return <div className={fontGroup.group}>
+  return <div className={`${fontGroup.group} ${open ? css.open : css.closed}`}>
     <div className={fontRow.row}>
       <div className={fontRow.rowText}>
         <div className={fontRow.title}>{title}</div>
@@ -99,9 +100,11 @@ function CodexSettings({ renderSlot, loadModelCatalog, t }) {
   const groups = [{ id: 'sessions', label: t('sessions') }]
   return <GeneralSection t={t} useGroups={select => select(groups)} renderSlot={(_, props) => <>
     {renderSlot(codexSettingsItem, props)}
-    {folds.map(([slot, label]) => <CodexSettingsGroup key={slot} title={t(label)}>
-      {renderSlot(slot, props)}
-    </CodexSettingsGroup>)}
+    <div className={css.folds}>
+      {folds.map(([slot, label]) => <CodexSettingsGroup key={slot} title={t(label)}>
+        {renderSlot(slot, props)}
+      </CodexSettingsGroup>)}
+    </div>
   </>} />
 }
 
