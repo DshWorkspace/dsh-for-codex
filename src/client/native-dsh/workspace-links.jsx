@@ -91,7 +91,10 @@ export function installWorkspaceLinks(ctx, ownsSession = () => true) {
                 const alias = await directoryAliasWithin(sessionDirectory(scope.sessions, sessionId), resolved, request.signal)
                 if (alias !== undefined) listing = await remote.workspaceFiles.list(sessionId, alias, request.signal)
               }
+              // 目录探测已区分文件和缺失路径。没有 Files 页时才为带回退的链接单独查询。
+              const checked = listing ?? (options?.onMissing && await remote.workspaceFiles.stat(sessionId, resolved, request.signal))
               if (request.signal.aborted || sidebarRight.mounted.getSnapshot() !== sessionId) return
+              if (options?.onMissing && checked?.error?.code === 'workspace-file/not-found') return options.onMissing()
               if (listing?.ok) sidebarRight.openTab('files', { params: { directoryPath: listing.value.path } })
               else await chat.openFile(path, options)
             } finally {

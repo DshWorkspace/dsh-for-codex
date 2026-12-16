@@ -37,6 +37,7 @@ const hook = registerHooks({
         export const useState = value => [value, () => {}], useCallback = fn => fn, useEffect = null, useId = null, useLayoutEffect = null,
           useMemo = read => read(), useRef = value => ({ current: value }), useSyncExternalStore = null`,
       'react/jsx-runtime': 'export const Fragment = Symbol(), jsx = (type, props) => ({ type, props }), jsxs = jsx',
+      'react-dom': 'export const flushSync = publish => publish()',
     }[specifier.replace(/\/client$/, '')]
     if (source) return { shortCircuit: true, url: `data:text/javascript,${encodeURIComponent(source)}` }
     return next(specifier, context)
@@ -56,6 +57,7 @@ const { createCodexControllers } = await import('../src/client/native-dsh/contro
 const { createHistoryCatalog } = await import('../src/client/catalog.js')
 const { projectCatalog } = await import('../src/client/native-dsh/catalog.js')
 const { installPermissions } = await import('../src/client/native-dsh/permissions.js')
+const { installWorkspaceLinks } = await import('../src/client/native-dsh/workspace-links.jsx')
 const { installComposer } = await import('../src/client/native-dsh/composer.jsx')
 const { installCodexQuestions } = await import('../src/client/native-dsh/question-ui.jsx')
 const { installCodexMcpSettings } = await import('../src/client/native-dsh/codex-mcp-settings.jsx')
@@ -1214,6 +1216,39 @@ test('取消的原始调用能补入已载入的历史轮次，并随原生回�
   assert.equal(history.events.getSnapshot().entries.some(({ event }) => event.type === 'tool/result'), true)
   await emit({ type: 'rollout-facts', cancelledToolCalls: [] })
   assert.equal(history.events.getSnapshot().entries.some(({ event }) => event.type === 'tool/result'), false)
+})
+
+test('只有指定了缺失处理的链接在文件不存在时改用预览，文件恢复后仍走侧栏', async () => {
+  const opened = []
+  const chat = { options: { id: 'chat' }, component: () => null, inject: () => ({
+    resolveFilePath: path => '/repo/' + path,
+    openFile: (path, options) => opened.push([path, options?.line]),
+  }) }
+  let filesTab = true
+  let status = 'not-found'
+  const ctx = {
+    effect: install => install(), inject: (_, install) => install(ctx), on: () => () => {},
+    slots: { entries: slot => slot === 'conversation.view' ? [chat] : [] },
+    sessions: { binding: () => undefined },
+    sidebarRight: { mounted: { getSnapshot: () => 'thread' } },
+    sidebarRightTabs: { get: () => filesTab ? {} : undefined },
+    remote: { workspaceFiles: {
+      list: async () => ({ ok: false, error: { code: 'workspace-file/' + status } }),
+      stat: async () => ({ ok: false, error: { code: 'workspace-file/not-found' } }),
+    } },
+  }
+  installWorkspaceLinks(ctx)
+  const { openFile } = chat.inject('thread')
+  const image = { onMissing: () => opened.push('preview') }
+  await openFile('panel.png', image)
+  await openFile('panel.png', { line: 5 })
+  status = 'not-directory'
+  await openFile('panel.png', image)
+  status = 'permission-denied'
+  await openFile('panel.png', image)
+  filesTab = false
+  await openFile('panel.png', image)
+  assert.deepEqual(opened, ['preview', ['panel.png', 5], ['panel.png', undefined], ['panel.png', undefined], 'preview'])
 })
 
 test('查看图片先用轮次路径，工具返回后补齐已加载行的预览引用，重连清除旧引用', async t => {

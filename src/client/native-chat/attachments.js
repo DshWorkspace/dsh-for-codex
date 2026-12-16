@@ -12,7 +12,7 @@ async function imageDimensions(url) {
   return { width: image.naturalWidth, height: image.naturalHeight }
 }
 
-/** 只在工具行展开期间持有图片。历史引用过期或图片损坏时再尝试同源文件。 */
+/** 工具行与原图预览共享同一份图片。历史引用过期或图片损坏时再尝试同源文件。 */
 export async function readImageView(base, path, imageId, signal) {
   const saved = imageId && new URL('api/codex/image-view?' + new URLSearchParams({ id: imageId }), base)
   for (const source of [saved, fileMediaUrl(base, path)]) {
@@ -30,6 +30,7 @@ export async function readImageView(base, path, imageId, signal) {
       signal.addEventListener('abort', () => URL.revokeObjectURL(url), { once: true })
       const ordered = response.headers.get('x-codex-image-match') === 'order'
       return {
+        url,
         source: source === saved ? ordered ? 'order' : 'single' : 'file',
         attachment: { attachmentId: url, name: path.split(/[/\\]/).at(-1), mediaType: blob.type, bytes: blob.size, ...dimensions },
         loadImage: async () => url,
