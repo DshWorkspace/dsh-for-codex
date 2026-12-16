@@ -1790,6 +1790,38 @@ async function loadDshAssembly(sources) {
   return import(`data:text/javascript;base64,${Buffer.from(bundle).toString('base64')}`)
 }
 
+test('DSH 工具行在折叠时显示图片路径和请求的休眠时长，完成后不回显原始条目', async () => {
+  const { toolDefinition, toolRowModel } = await loadDshAssembly({
+    'dsh-client-ui-chat/src/client/conversation-nodes/tool.ts': 'toolDefinition',
+    'dsh-client-ui-tool/src/client/tool/models/tool-call-model.ts': 'toolRowModel',
+  })
+  const current = turn('tools', 'completed', [
+    { id: 'image', type: 'imageView', path: '.runtime/zh-project.png', startedAtMs: 100_020, completedAtMs: 100_020 },
+    { id: 'sleep', type: 'sleep', durationMs: 30_000, startedAtMs: 100_030, completedAtMs: 130_033 },
+    { id: 'short', type: 'sleep', durationMs: 250 },
+  ])
+  const entries = projectCodexTurns([current], { turnWorkingDirectories: { tools: '/repo' } })
+  const rows = []
+  let state
+  for (const { event } of entries) {
+    const match = toolDefinition.match(event)
+    if (!match) continue
+    if (match.role === 'start') state = toolDefinition.start({}, { event })
+    else {
+      state = toolDefinition.update({ state }, { event })
+      const { root } = state
+      rows.push(toolRowModel(root.name, root, '/repo'))
+    }
+  }
+  assert.deepEqual(rows.map(row => [row.titleKey, row.summary, row.output]), [
+    ['tool.title.readImage', '.runtime/zh-project.png', null],
+    ['tool.title.generic', 'sleep · 30 s', null],
+    ['tool.title.generic', 'sleep · 250 ms', null],
+  ])
+  assert.equal(rows[0].filePath, '/repo/.runtime/zh-project.png')
+  assert.equal(JSON.parse(rows[1].bodyRaw).durationMs, 30_000)
+})
+
 test('DSH 基座用独立会话来源列出、打开、显示消息和发送', async t => {
   const { Context, UiWorkspaceService, deriveGroups, UiConversation, ConversationController, ComposerBlockRegistry,
     MutableSessionEventSource, registerMessageConversationNode, registerChatConversationView } = await loadDshAssembly({

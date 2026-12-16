@@ -61,21 +61,41 @@ export function projectQuestionReply(replies, clientUserMessageId) {
   }
 }
 
-function agentWait(item) {
-  const { receiverThreadIds = [], agentsStates, status } = item
-  // Codex 正常结束等待却没有返回任何子智能体状态时，表示已到达等待时限。
-  const timedOut = status === 'completed' && agentsStates != null && Object.keys(agentsStates).length === 0
+function collaboration(item) {
+  const { tool, prompt, model, reasoningEffort, receiverThreadIds = [], agentsStates, status } = item
+  const output = { status, agentsStates }
+  if (tool === 'wait') {
+    // Codex 正常结束等待却没有返回任何子智能体状态时，表示已到达等待时限。
+    output.timedOut = status === 'completed' && agentsStates != null && Object.keys(agentsStates).length === 0
+    return { name: 'wait_agent', args: { targets: receiverThreadIds }, output }
+  }
+  const args = { prompt: prompt ?? undefined, model: model ?? undefined, reasoningEffort: reasoningEffort ?? undefined }
+  // 创建时目标线程尚不存在，其他协作操作则由调用方指定目标。
+  if (tool === 'spawnAgent') output.receiverThreadIds = receiverThreadIds
+  else if (receiverThreadIds.length) args.receiverThreadIds = receiverThreadIds
+  return { name: tool, args, output }
+}
+
+function webSearch({ query, action, results }) {
+  // 顶层 query 可能只是合并后的摘要，优先保留原生多条查询或页面操作。
+  const { queries, url, pattern } = action ?? {}
+  if (pattern != null) return { name: 'web_search', args: { url, pattern }, output: results }
+  if (url) return { name: 'web_fetch', args: { url }, output: results }
+  const args = queries?.length ? { queries } : { query: action?.query ?? query }
+  return { name: 'web_search', args, output: results }
+}
+
+function imageGeneration(item) {
+  const { revisedPrompt, inputImages, transparentBackground, failure, fileId, savedPath, generationId, imageMetadata } = item
   return {
-    name: 'wait_agent',
-    args: { targets: receiverThreadIds },
-    output: JSON.stringify({ ...item, timedOut }, null, 2),
-    isError: status === 'failed',
+    name: item.type,
+    args: { revisedPrompt: revisedPrompt ?? undefined, inputImages, transparentBackground },
+    output: failure ?? item.result ?? { fileId, savedPath, generationId: generationId ?? undefined, imageMetadata },
   }
 }
 
-/** 将原生命令、文件变更和工具输出交给 DSH 已注册的工具行。 */
-export function projectTool(item, cwd) {
-  if (item.type === 'collabAgentToolCall' && item.tool === 'wait') return agentWait(item)
+/** 按原生类型分开读取参数和返回值，避免把整条记录当作工具输出。 */
+function toolFields(item, cwd) {
   switch (item.type) {
     case 'cancelledToolCall':
       return { name: item.name, args: { input: item.input }, output: item.output, isError: true }
@@ -83,16 +103,37 @@ export function projectTool(item, cwd) {
       return command(item)
     case 'fileChange':
       return fileChange(item, cwd)
+    case 'imageView':
+      return { name: 'read_image', args: { file_path: item.path }, meta: { path: scopeTurnFile(item.path, cwd) } }
+    case 'sleep': {
+      // DSH 折叠行读取 description，详情保留请求的毫秒数，不能用可被中断的实际耗时替代。
+      const { durationMs } = item
+      const description = durationMs == null ? undefined : durationMs >= 1000 ? `${durationMs / 1000} s` : `${durationMs} ms`
+      return { name: item.type, args: { durationMs, description } }
+    }
     case 'webSearch':
-      return { name: 'web_search', args: { query: item.query }, output: item.query, isError: false }
-    default: {
-      const result = item.result ?? item.contentItems ?? item.output ?? item.error ?? item
+      return webSearch(item)
+    case 'imageGeneration':
+      return imageGeneration(item)
+    case 'collabAgentToolCall':
+      return collaboration(item)
+    case 'hookPrompt':
+      return { name: item.type, args: { fragments: item.fragments } }
+    default:
       return {
         name: item.tool ?? item.name ?? item.type,
         args: item.arguments ?? {},
-        output: typeof result === 'string' ? result : JSON.stringify(result, null, 2),
-        isError: item.status === 'failed' || item.status === 'declined' || item.success === false,
+        output: item.result ?? item.contentItems ?? item.output ?? item.error,
       }
-    }
+  }
+}
+
+/** 将原生命令、文件变更和工具输出交给 DSH 已注册的工具行。 */
+export function projectTool(item, cwd) {
+  const { name, args, output, meta, isError } = toolFields(item, cwd)
+  return {
+    name, args, meta,
+    output: output == null ? '' : typeof output === 'string' ? output : JSON.stringify(output, null, 2),
+    isError: isError ?? (item.status === 'failed' || item.status === 'declined' || item.success === false),
   }
 }

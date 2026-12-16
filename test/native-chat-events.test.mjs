@@ -219,6 +219,68 @@ test('一次多文件补丁保留一个编辑工具行及各文件自己的差�
   ])
 })
 
+test('网页操作把查询、地址和查找词交给工具行，输出只包含原生结果', () => {
+  const queries = ['first', 'second']
+  const url = 'https://example.org/'
+  const results = [{ url, title: '命中' }]
+  const entries = projectCodexTurns([turn('web', [
+    { id: 'search', type: 'webSearch', query: 'first, second', action: { type: 'search', queries }, results },
+    { id: 'open', type: 'webSearch', query: url, action: { type: 'openPage', url }, results: null },
+    { id: 'find', type: 'webSearch', query: 'find', action: { type: 'findInPage', url, pattern: 'word' }, results: [] },
+    { id: 'legacy', type: 'webSearch', query: 'single' },
+  ])])
+  assert.deepEqual(types(entries, 'tool/call').map(({ data }) => [data.name, JSON.parse(data.arguments)]), [
+    ['web_search', { queries }], ['web_fetch', { url }], ['web_search', { url, pattern: 'word' }], ['web_search', { query: 'single' }],
+  ])
+  const output = types(entries, 'tool/result').map(({ data }) => data.message.content[0].text)
+  assert.deepEqual(JSON.parse(output[0]), results)
+  assert.deepEqual(output.slice(1), ['', '[]', ''])
+})
+
+test('子智能体调用区分创建后返回的线程和调用时指定的目标，提示词只出现在输入', () => {
+  const agentsStates = { child: { status: 'running' } }
+  const base = { type: 'collabAgentToolCall', receiverThreadIds: ['child'], agentsStates, status: 'completed' }
+  const entries = projectCodexTurns([turn('delegate', [
+    { ...base, id: 'spawn', tool: 'spawnAgent', prompt: '检查', model: 'test', reasoningEffort: 'high' },
+    { ...base, id: 'send', tool: 'sendMessage', prompt: '补充', model: null, reasoningEffort: null },
+  ])])
+  assert.deepEqual(types(entries, 'tool/call').map(({ data }) => JSON.parse(data.arguments)), [
+    { prompt: '检查', model: 'test', reasoningEffort: 'high' },
+    { prompt: '补充', receiverThreadIds: ['child'] },
+  ])
+  assert.deepEqual(types(entries, 'tool/result').map(({ data }) => JSON.parse(data.message.content[0].text)), [
+    { status: 'completed', receiverThreadIds: ['child'], agentsStates }, { status: 'completed', agentsStates },
+  ])
+})
+
+test('图片生成保留修订提示词和参考图，真实返回与失败原因不混入输入', () => {
+  const inputImages = [{ path: 'original.png', sha256: 'hash' }]
+  const failure = { type: 'usageLimitExceeded', limitId: 'images', resetsAt: null }
+  const entries = projectCodexTurns([turn('generate', [
+    { id: 'image', type: 'imageGeneration', revisedPrompt: '画一棵树', inputImages, transparentBackground: false,
+      fileId: 'tree', savedPath: '/repo/tree.png', status: 'completed' },
+    { id: 'fail', type: 'imageGeneration', revisedPrompt: null, status: 'failed', failure },
+  ])])
+  assert.deepEqual(JSON.parse(types(entries, 'tool/call')[0].data.arguments),
+    { revisedPrompt: '画一棵树', inputImages, transparentBackground: false })
+  const [image, failed] = types(entries, 'tool/result').map(({ data }) => data.message)
+  assert.deepEqual(JSON.parse(image.content[0].text), { fileId: 'tree', savedPath: '/repo/tree.png' })
+  assert.equal(failed.isError, true)
+  assert.deepEqual(JSON.parse(failed.content[0].text), failure)
+})
+
+test('MCP 和动态工具保留自带参数，空结果不会变成完整事件', () => {
+  const entries = projectCodexTurns([turn('tools', [
+    { id: 'mcp', type: 'mcpToolCall', tool: 'sleep', arguments: { seconds: 2 }, durationMs: 2100,
+      status: 'failed', error: { message: 'timeout' } },
+    { id: 'dynamic', type: 'dynamicToolCall', tool: 'imageView', arguments: { url: 'test' }, status: 'completed', contentItems: null },
+  ])])
+  assert.deepEqual(types(entries, 'tool/call').map(({ data }) => JSON.parse(data.arguments)), [{ seconds: 2 }, { url: 'test' }])
+  const [mcp, dynamic] = types(entries, 'tool/result').map(({ data }) => data.message)
+  assert.deepEqual(JSON.parse(mcp.content[0].text), { message: 'timeout' })
+  assert.equal(dynamic.content[0].text, '')
+})
+
 test('Codex 协作等待进入 DSH 原生等待工具行，保留目标、结果和超时状态', () => {
   const wait = {
     type: 'collabAgentToolCall', tool: 'wait', receiverThreadIds: ['child'],
