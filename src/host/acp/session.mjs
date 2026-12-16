@@ -156,11 +156,12 @@ export class AcpSession {
     this.#publish()
   }
 
-  applyHistory(transport, log, info) {
+  /** 外部轮次只更新展示状态，不占用本连接的提交队列、审批或取消句柄。 */
+  applyHistory(transport, log, info, status = 'idle') {
     if (this.running || transport.signal.aborted || (this.transport && this.transport !== transport)) return
     this.#log = log
     this.#setInfo(info ?? {})
-    this.#status = 'idle'
+    this.#status = status
     this.#canReopen = true
     this.#error = undefined
     this.#publish()
@@ -483,6 +484,7 @@ export class AcpSession {
 
   async cancel() {
     const running = this.#running
+    if (!this.transport && this.#status === 'running') throw new AcpHostError('此轮正在终端运行，请在终端停止。', 409)
     if ((!running && !this.#permissions.size) || running?.cancelling) return
     this.#queue.paused = true
     const transport = this.transport

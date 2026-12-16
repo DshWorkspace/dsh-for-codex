@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { open, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock'
 import { acpAgentBrand } from '../../shared/acp-presets.js'
 import { watchNativeFiles } from '../history-watch.mjs'
@@ -45,6 +46,17 @@ function transcripts(home, sessionId) {
   return [join(logs, 'transcript_full.jsonl'), join(logs, 'transcript.jsonl')]
 }
 
+// 终端等待下次推理时，摘要可能为空，甚至回到上次空闲的步数。只接受与正文同步的空闲信号。
+function idleStepCount(home, sessionId) {
+  try {
+    using db = new DatabaseSync(join(home, 'conversation_summaries.db'), { readOnly: true })
+    const row = db.prepare('SELECT step_count, status FROM conversation_summaries WHERE conversation_id = ?').get(sessionId)
+    if (row?.status === 'CASCADE_RUN_STATUS_IDLE') return row.step_count
+  } catch {
+    // 旧版没有摘要库或正在替换文件时，仍可按 transcript 的模型回复判断。
+  }
+}
+
 /** 先监听后读取。文件可能在首条输入之后才出现，父目录创建或替换时重新绑定。 */
 export function watchAntigravity(home, sessionId, refresh, signal) {
   const paths = transcripts(home, sessionId)
@@ -62,22 +74,29 @@ export function watchAntigravity(home, sessionId, refresh, signal) {
       targets = [parent]
     }
   }
-  function schedule() {
+  let transcriptChanged = false
+  function schedule(changed = true) {
     if (signal.aborted) return
+    transcriptChanged ||= changed
     dirty = true
     if (timer || reading) return
     timer = setTimeout(async () => {
       timer = undefined
       reading = true
       dirty = false
-      bind()
+      const changed = transcriptChanged
+      transcriptChanged = false
+      if (changed) bind()
       // 在途读取可能已取到旧文件的末尾。收到后续通知时再补读一次。
-      try { await refresh() } catch { /* 保留上次完整快照，下一次通知继续。 */ }
+      try { await refresh(changed) } catch { /* 保留上次完整快照，下一次通知继续。 */ }
       reading = false
       if (dirty) schedule()
     }, 50)
   }
   bind()
+  // 停止或中断时可能只有摘要落盘。共享库的写入不触发正文重读。
+  const index = join(home, 'conversation_summaries.db')
+  watchNativeFiles([index, index + '-wal'], () => schedule(false), signal)
   signal.addEventListener('abort', () => {
     clearTimeout(timer)
     watcher.abort()
@@ -119,9 +138,18 @@ function projectStep(row, calls, entries) {
   }
 }
 
+/** 只在正文变化时重读文件，摘要单独更新时复用已经发布的步骤。 */
+export async function readAntigravityHistory(home, sessionId, previous, signal, changed = true) {
+  const next = changed ? await readSteps(home, sessionId, previous, signal) : previous
+  if (next?.status === 'running' && next.stepCount === idleStepCount(home, sessionId)) {
+    return { ...next, status: 'idle' }
+  }
+  return next
+}
+
 /** agy 会原地重写已落盘步骤，即使 inode 不变且文件变长也不能只看尾行。
  * 校验已提交字节的摘要后只解析新增完整行，沿用旧条目对象以便订阅只发送增量。 */
-export async function readAntigravityHistory(home, sessionId, previous, signal) {
+async function readSteps(home, sessionId, previous, signal) {
   let data
   for (const path of transcripts(home, sessionId)) {
     data = await readFile(path, { signal }).catch(error => {
@@ -141,10 +169,21 @@ export async function readAntigravityHistory(home, sessionId, previous, signal) 
   const extra = data.subarray(append ? offset : 0, end)
   const calls = append ? previous.calls.slice() : []
   const entries = []
+  let status = append ? previous.status : 'idle'
+  let stepCount
   for (const line of extra.toString('utf8').split('\n')) {
-    if (line) projectStep(JSON.parse(line), calls, entries)
+    if (!line) continue
+    const row = JSON.parse(line)
+    stepCount = row.step_index + 1
+    projectStep(row, calls, entries)
+    // DONE 和 ERROR 都只描述单个步骤。工具结束后模型还会继续，不能提前生成 turn/end。
+    if (row.type === 'USER_INPUT' || row.type === 'GENERIC') status = 'running'
+    if (row.type === 'PLANNER_RESPONSE') {
+      status = row.tool_calls?.length || row.status === 'RUNNING' || (row.status === 'DONE' && !row.content)
+        ? 'running' : 'idle'
+    }
   }
   const log = append ? entries.length ? previous.log.concat(entries) : previous.log : entries
-  return { offset: end, digest: hash.update(extra).digest(), log, calls,
+  return { offset: end, digest: hash.update(extra).digest(), log, calls, status, stepCount,
     info: log.length ? { updatedAt: new Date(log.at(-1).time).toISOString() } : undefined }
 }

@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, open, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock'
 import { AcpSession } from '../src/host/acp/session.mjs'
 import { createAcpHistory } from '../src/host/acp/history.mjs'
 import { antigravityHome } from '../src/host/acp/antigravity-history.mjs'
 import { attachAcpHistory, searchAcpMessages } from '../src/client/native-acp/history.js'
-import { projectAcpEvents } from '../src/client/native-acp/events.js'
+import { createAcpEventProjector, projectAcpEvents } from '../src/client/native-acp/events.js'
 import { acpHistoryTurns } from '../src/shared/acp-history.js'
 
 const cwd = '/workspace'
@@ -131,6 +132,62 @@ test('agy 优先完整日志，跨批次配对多个工具，错误和正文进�
   assert.deepEqual(results.map(r => [r.isError, r.content[0].text]), [[false, 'contents'], [true, 'failure']])
   assert.deepEqual(events.filter(e => e.type === 'assistant/message').map(e => e.data.message.content[0]),
     [{ type: 'reasoning', text: 'think' }, { type: 'text', text: 'done' }])
+})
+
+test('agy 终端工具返回后保留未结束轮次，直到模型给出最终回复', { timeout: 5000 }, async t => {
+  const f = await terminal(t)
+  const project = createAcpEventProjector('agy', cwd)
+  let offset = 0
+  const check = (status, ended) => {
+    const view = f.record.snapshot
+    assert.equal(view.status, status)
+    const events = project(view.log, offset, status, new Map(), acpHistoryTurns(view.log))
+    assert.deepEqual(events.filter(e => e.event.type === 'turn/end').map(e => e.event.data.turn), ended)
+    offset = view.log.length
+  }
+  const write = async data => {
+    await appendFile(f.full, data)
+    await f.history.read(f.record, t.signal)
+  }
+  await write(input(0, 'previous') + step(1, 'PLANNER_RESPONSE', 'ok') + input(2, 'current'))
+  check('running', [1])
+  assert.equal(f.record.busy, false)
+  await assert.rejects(f.record.cancel(), { status: 409 })
+  await write(step(3, 'PLANNER_RESPONSE', 'checking', { tool_calls: [{ name: 'run_command' }, { name: 'read_file' }] }))
+  check('running', [1])
+  await write(step(4, 'GENERIC', 'started', { status: 'RUNNING' }) + step(5, 'GENERIC', 'failed', { status: 'ERROR' }))
+  check('running', [1])
+  const revision = f.record.revision
+  await f.history.read(f.record, t.signal)
+  assert.equal(f.record.revision, revision)
+  await write(step(6, 'PLANNER_RESPONSE', undefined, { thinking: 'thinking', tool_calls: [{ name: 'run_command' }] })
+    + step(7, 'GENERIC', 'ok'))
+  check('running', [1])
+  await write(step(8, 'PLANNER_RESPONSE', 'answer'))
+  check('idle', [1, 2])
+  assert.deepEqual(f.calls, [])
+})
+
+test('agy 过期的空闲摘要不能结束新轮次，同步到当前步骤的空闲信号可独立结束观察', { timeout: 5000 }, async t => {
+  const f = await terminal(t)
+  using db = new DatabaseSync(join(f.transport.antigravityHome, 'conversation_summaries.db'))
+  db.exec('PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, step_count INTEGER, status TEXT)')
+  const save = db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?)')
+  save.run(sessionId, 2, 'CASCADE_RUN_STATUS_IDLE')
+  await writeFile(f.file, input(0, 'first') + step(1, 'PLANNER_RESPONSE', 'answer') + input(2, 'second')
+    + step(3, 'PLANNER_RESPONSE', undefined, { tool_calls: [{ name: 'run_command' }] }) + step(4, 'GENERIC', 'ok'))
+  await f.history.watch(f.record, t.signal)
+  assert.equal(f.record.snapshot.status, 'running')
+  const log = f.record.snapshot.log
+  save.run(sessionId, 5, 'CASCADE_RUN_STATUS_IDLE')
+  await untilLog(f.record, () => f.record.snapshot.status === 'idle')
+  assert.equal(f.record.snapshot.log, log)
+  await appendFile(f.file, input(5, 'third'))
+  await untilLog(f.record, next => next.length > log.length)
+  assert.equal(f.record.snapshot.status, 'running')
+  await appendFile(f.file, step(6, 'PLANNER_RESPONSE', 'finished'))
+  await untilLog(f.record, () => f.record.snapshot.status === 'idle')
+  assert.equal(f.record.snapshot.log.at(-1).update.content.text, 'finished')
 })
 
 test('agy 终端持锁时阻止写入，释放后再接入 ACP，延迟落盘不能覆盖在线消息', {

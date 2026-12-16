@@ -192,7 +192,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
   }
 
   /** 引用和导出只能读取已有记录，不能因此启动写会话。 */
-  async function read(record, signal = ownerSignal, readOnly = false) {
+  async function read(record, signal = ownerSignal, readOnly = false, transcriptChanged = true) {
     recent.delete(record)
     const transport = connect()
     const capabilities = await waitForRead(transport.ready, signal)
@@ -226,7 +226,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
       try {
         let next
         if (home) {
-          next = await readAntigravityHistory(home, sessionId, previous, combined)
+          next = await readAntigravityHistory(home, sessionId, previous, combined, transcriptChanged)
           if (!next) {
             // 刚启动的终端可能还没有写出第一行。此时 load 会在另一个进程缓存空会话。
             if (await terminalOwnsSession(home, sessionId)) next = { log: [] }
@@ -242,8 +242,9 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         }
         combined.throwIfAborted()
         if (record.transport || record.running || records.get(sessionId) !== record) return
-        if (next.log !== previous?.log || record.snapshot.status !== 'idle') record.applyHistory(transport, next.log, next.info)
-        else if (next.info) record.updateInfo(next.info)
+        if (next.log !== previous?.log || record.snapshot.status !== (next.status ?? 'idle')) {
+          record.applyHistory(transport, next.log, next.info, next.status)
+        } else if (next.info) record.updateInfo(next.info)
         snapshots.set(record, next)
       } catch (error) {
         if (readOnly) throw error
@@ -321,11 +322,12 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     lifecycle.throwIfAborted()
     if (capabilities.air?.includes('sessionListSubscribe')) followDirectory(transport, record.info.cwd, lifecycle)
     const home = localHistory(transport, record, capabilities)
-    if (home) watchAntigravity(home, record.info.sessionId, async () => {
+    if (home) watchAntigravity(home, record.info.sessionId, async changed => {
       const loading = pending.get(record.info.sessionId)
       if (loading) await loading.promise.catch(() => {})
+      if (!changed && snapshots.get(record)?.status !== 'running') return
       if (!lifecycle.aborted && records.get(record.info.sessionId) === record) {
-        await read(record, lifecycle)
+        await read(record, lifecycle, false, changed)
       }
     }, lifecycle)
     if (capabilities.sessionRead || capabilities.grok) {
