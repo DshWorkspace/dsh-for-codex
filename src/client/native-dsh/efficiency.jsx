@@ -1,7 +1,12 @@
-import { useMemo, useState } from 'react'
-import { Button, DisclosureRow, IconInspectOutlineRegular, IconSparkleRegular, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Fragment, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import {
+  Button, DisclosureRow, IconChevronLeftOutlineMedium, IconChevronRightOutlineRegular,
+  IconInfoOutlineRegular, IconInspectOutlineRegular, IconSparkleRegular, Tooltip,
+} from '@deepseek-ai/dsh-client-ui-primitives'
+import { useStatDialog } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/stat-dialog.ts'
 import { formatCacheHitPercent, formatExactTokens } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/token-format.ts'
-import group from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/ChatGroupSeat.module.css'
+import link from '@deepseek-ai/dsh-client-ui-tool/src/client/tool/components/ToolDetails.module.css'
 import dialog from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/stat-dialog.module.css'
 import dock from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/StatsPills.module.css'
 import pill from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnUsagePanel.module.css'
@@ -9,22 +14,22 @@ import { equivalentTokens, minimumRun, reasoningLimit, summarizeEfficiency } fro
 
 export const efficiencyLabels = {
   zh: {
-    efficiency: '效率诊断', session: '会话效率诊断', turn: '本轮效率诊断', all: '全部模型调用', close: '关闭',
+    efficiency: '效率诊断', session: '会话效率诊断', turn: '本轮效率诊断', all: '全部模型调用', callCount: '{count} 次调用', back: '返回摘要', help: '统计说明',
     cached: '缓存输入', fresh: '未缓存输入', write: '缓存写入', output: '输出', thought: '其中推理',
-    equivalent: '等价消耗（估算）', share: '缓存消耗占比', delta: '上下文变化', requests: '工具请求', executed: '已识别的执行',
+    equivalent: '等价消耗（估算）', share: '缓存消耗占比', delta: '上下文变化', requests: '工具请求', executed: '已识别的工具执行',
     polls: '空轮询', pollInput: '空轮询缓存输入', truncated: '工具输出截断', reads: '重复读取', single: '连续低推理单工具',
     series: '{runs} 段 · {calls} 次', measured: '有用量记录的调用', callId: '模型调用 #{number}', turnId: '第 {number} 轮',
-    moreCalls: '显示更多调用', previousRead: '上次 #{number}', unknown: '未知',
+    previousPage: '上一页', nextPage: '下一页', backToList: '返回调用列表', previousRead: '上次 #{number}', unknown: '未知',
     weights: '按缓存读取 × 0.05、其余输入 × 1、输出 × 5 折算，仅供估算。',
-    note: '仅统计可识别的调用。连续 {length} 次及以上单工具且每次推理 ≤ {limit} Token，只作为调查线索。',
+    note: '连续至少 {length} 次只执行一个工具且每次推理 ≤ {limit} Token，仅作为调查线索，不代表浪费。',
   },
   en: {
-    efficiency: 'Efficiency', session: 'Session efficiency', turn: 'Turn efficiency', all: 'All model calls', close: 'Close',
+    efficiency: 'Efficiency', session: 'Session efficiency', turn: 'Turn efficiency', all: 'All model calls', callCount: '{count} calls', back: 'Back to summary', help: 'About these figures',
     cached: 'Cached input', fresh: 'Uncached input', write: 'Cache writes', output: 'Output', thought: 'Of which reasoning',
     equivalent: 'Est. equivalent tokens', share: 'Cache cost share', delta: 'Context change', requests: 'Tool requests', executed: 'Observed executions',
     polls: 'Empty polls', pollInput: 'Cached input for polls', truncated: 'Truncated tool output', reads: 'Repeated reads', single: 'Low reasoning, one tool',
     series: '{runs} runs · {calls} calls', measured: 'Calls with usage', callId: 'Model call #{number}', turnId: 'Turn {number}',
-    moreCalls: 'Show more calls', previousRead: 'Previous #{number}', unknown: 'Unknown',
+    previousPage: 'Previous page', nextPage: 'Next page', backToList: 'Back to calls', previousRead: 'Previous #{number}', unknown: 'Unknown',
     weights: 'Estimate only. Cache reads × 0.05, other input × 1, output × 5.',
     note: 'Detected calls only. Runs of {length}+ single-tool calls with ≤ {limit} reasoning tokens each are clues, not proof of waste.',
   },
@@ -44,22 +49,17 @@ function Usage({ usage, reasoningTokens, label, t }) {
   </>
 }
 
-/** 过程标题和诊断结果共用明细。折叠时不建立统计行或格式化 Token。 */
-export function CallDetails({ call, title, label, t }) {
-  const [open, setOpen] = useState(false)
-  return <DisclosureRow icon={<IconSparkleRegular />} title={title} open={open} expandable={!!call}
-    expandOnRowClick onToggle={() => setOpen(!open)}>
-    {open && call && <dl className={dialog.details}>
-      {call.usage && <Usage usage={call.usage} reasoningTokens={call.reasoningTokens} label={label} t={t} />}
-      {call.inputDelta != null && <><dt>{label('delta')}</dt>
-        <dd>{call.inputDelta < 0 ? '−' : '+'}{formatExactTokens(Math.abs(call.inputDelta), t)}</dd></>}
-      <dt>{label('requests')}</dt><dd>{call.tools?.length ?? 0}</dd>
-      {call.tools && <><dt>{label('executed')}</dt><dd>{call.executions ?? label('unknown')}</dd></>}
-      {call.emptyPoll && <><dt>{label('polls')}</dt><dd>1</dd></>}
-      {call.truncated && <><dt>{label('truncated')}</dt><dd>1</dd></>}
-      {call.repeatedReads?.map((read, i) => <Read key={i} {...read} label={label} />)}
-    </dl>}
-  </DisclosureRow>
+function CallUsage({ call, label, t }) {
+  return <dl className={dialog.details}>
+    {call.usage && <Usage usage={call.usage} reasoningTokens={call.reasoningTokens} label={label} t={t} />}
+    {call.inputDelta != null && <><dt>{label('delta')}</dt>
+      <dd>{call.inputDelta < 0 ? '−' : '+'}{formatExactTokens(Math.abs(call.inputDelta), t)}</dd></>}
+    <dt>{label('requests')}</dt><dd>{call.tools?.length ?? 0}</dd>
+    {call.tools && <><dt>{label('executed')}</dt><dd>{call.executions ?? label('unknown')}</dd></>}
+    {call.emptyPoll && <><dt>{label('polls')}</dt><dd>1</dd></>}
+    {call.truncated && <><dt>{label('truncated')}</dt><dd>1</dd></>}
+    {call.repeatedReads?.map((read, i) => <Read key={i} {...read} label={label} />)}
+  </dl>
 }
 
 function Read({ path, range, previous, previousRange, label }) {
@@ -70,58 +70,162 @@ function Read({ path, range, previous, previousRange, label }) {
   </>
 }
 
-const batchSize = 10
-
-function CallGroup({ title, rows, session, label, t }) {
-  const [limit, setLimit] = useState(0)
-  return <DisclosureRow icon={<IconInspectOutlineRegular />} title={title} expandable={!!rows.length}
-    open={limit > 0} expandOnRowClick onToggle={() => setLimit(limit ? 0 : batchSize)}>
-    {limit > 0 && rows.slice(0, limit).map(({ turn, call }) => {
-      const prefix = session ? label('turnId', { number: turn }) + ' · ' : ''
-      return <CallDetails key={turn + '/' + call.index} call={call} t={t} label={label}
-        title={prefix + label('callId', { number: call.index + 1 })} />
-    })}
-    {limit > 0 && limit < rows.length && <Button size="sm" variant="ghost" onClick={() => setLimit(limit + batchSize)}>
-      {label('moreCalls')}
-    </Button>}
-  </DisclosureRow>
+// 滚动容器中的 CSS 锚点会在浏览器选择翻转方向之后才扣除滚动量。
+// 沿用 DSH Menu 的视口锚点，位置取自触发器，翻转、限高和边距仍由 stat-dialog 决定。
+function StatAnchor({ rootRef, anchorName }) {
+  const point = useRef(null)
+  useLayoutEffect(() => {
+    const root = rootRef.current
+    const place = () => {
+      const { left, top, height } = root.getBoundingClientRect()
+      Object.assign(point.current.style, { left: left + 'px', top: top + 'px', height: height + 'px' })
+    }
+    const onScroll = event => { if (event.target.contains(root)) place() }
+    place()
+    const observer = new ResizeObserver(place)
+    observer.observe(root)
+    window.addEventListener('resize', place)
+    document.addEventListener('scroll', onScroll, true)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', place)
+      document.removeEventListener('scroll', onScroll, true)
+    }
+  }, [rootRef])
+  return <span aria-hidden ref={point} style={{ position: 'fixed', width: 0, anchorName }} />
 }
 
-function EfficiencyReport({ turnId, useProjection, label, t }) {
-  const calls = useProjection('codexCallDetails', turns => turnId ? turns.get(turnId) : turns)
-  const report = useMemo(() => summarizeEfficiency(turnId ? [calls ?? []] : calls.values()), [calls, turnId])
-  const { totals, measured, pollInput, runs, all } = report
+// 和会话统计、Token 用量共用原生定位、关闭行为及卡片布局。只在打开后挂载内容。
+function EfficiencyPill({ turn, title, text, icon, children }) {
+  const { open, setOpen, rootRef, panelRef, anchorName } = useStatDialog()
+  return <span ref={rootRef} className={turn ? pill.root : dock.anchor}>
+    <Tooltip label={title} side="top" portal delayMs={200} onlyWhenClipped disabled={open}>
+      <button type="button" className={turn ? pill.trigger : dock.pill} aria-label={title}
+        aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen(!open)}>
+        {icon}
+        <span className={turn ? pill.label : dock.label}>{text}</span>
+      </button>
+    </Tooltip>
+    {open && createPortal(<>
+      <StatAnchor rootRef={rootRef} anchorName={anchorName} />
+      <div ref={panelRef} className={dialog.panel} role="dialog" aria-label={title} style={{ positionAnchor: anchorName }}>
+        {children}
+      </div>
+    </>, document.body)}
+  </span>
+}
+
+const textButton = link.path + ' ' + dialog.titleLabel
+
+function Heading({ icon, title, help, label, children }) {
   return <>
-    <dl className={dialog.details}>
-      <dt>{label('all')}</dt><dd>{all.length}</dd>
-      {measured !== all.length && <><dt>{label('measured')}</dt><dd>{measured}/{all.length}</dd></>}
-      {!!measured && <Usage usage={totals} label={label} t={t} />}
-      <dt>{label('pollInput')}</dt><dd>{pollInput == null ? label('unknown') : formatExactTokens(pollInput, t)}</dd>
-    </dl>
-    <p>{label('weights')}</p>
-    {['polls', 'truncated', 'reads', 'single', 'all'].map(key => {
-      const rows = report[key]
-      const count = key === 'single' ? label('series', { runs, calls: rows.length }) : rows.length
-      return <CallGroup key={key} title={label(key) + ' · ' + count} rows={rows} session={!turnId} label={label} t={t} />
-    })}
-    <p>{label('note', { length: minimumRun, limit: reasoningLimit })}</p>
+    <div className={dialog.title}>
+      <span className={dialog.titleLabel}>
+        {icon}{title}
+        {help && <Tooltip label={help} side="top" portal openOnClick>
+          <button type="button" className={textButton} aria-label={label('help')}><IconInfoOutlineRegular /></button>
+        </Tooltip>}
+      </span>
+      {children && <span className={dialog.titleValue}>{children}</span>}
+    </div>
+    <div className={dialog.titleRule} aria-hidden />
   </>
 }
 
-/** 轮尾可能位于视口顶部，长列表用原生对话框和可滚动的过程区。关闭时只订阅有无记录。 */
+/** 过程区保留调用标题，查看明细不改变消息高度。 */
+export function CallDetails({ call, title, label, t }) {
+  const icon = <IconSparkleRegular />
+  if (!call) return <DisclosureRow icon={icon} title={title} open={false} expandable={false} />
+  return <EfficiencyPill title={title} text={title} icon={icon}>
+    <Heading icon={icon} title={label('callId', { number: call.index + 1 })} help={label('weights')} label={label} />
+    <CallUsage {...{ call, label, t }} />
+  </EfficiencyPill>
+}
+
+const batchSize = 10
+
+/** 摘要、分类和单次调用共用一张卡。按页取当前记录，补发或回退后不显示旧调用的值。 */
+function CallGroup({ group, rows, back, session, label, t }) {
+  const [page, setPage] = useState(0)
+  const [selected, setSelected] = useState()
+  const start = Math.min(page, Math.floor((rows.length - 1) / batchSize)) * batchSize
+  const visible = rows.slice(start, start + batchSize)
+  const item = visible.find(row => row.turn === selected?.turn && row.call.index === selected.index)
+  const name = ({ turn, call }) => (session ? label('turnId', { number: turn }) + ' · ' : '')
+    + label('callId', { number: call.index + 1 })
+  const metric = group === 'single' ? 'thought' : group === 'polls' ? 'cached' : 'equivalent'
+  function value(call) {
+    if (metric === 'thought') return call.reasoningTokens
+    if (!call.usage) return undefined
+    return metric === 'cached' ? call.usage.cacheReadTokens : Math.round(equivalentTokens(call.usage))
+  }
+  return <>
+    <Heading title={<button type="button" className={textButton} aria-label={label(item ? 'backToList' : 'back')}
+      onClick={item ? () => setSelected(undefined) : back}>
+      <IconChevronLeftOutlineMedium />{item ? name(item) : label(group)}
+    </button>}>
+      {!item && label(metric)}
+    </Heading>
+    {item ? <CallUsage call={item.call} label={label} t={t} /> : <dl className={dialog.details}>
+      {visible.map(row => {
+        const tokens = value(row.call)
+        return <Fragment key={row.turn + '/' + row.call.index}>
+          <dt><button type="button" className={textButton}
+            onClick={() => setSelected({ turn: row.turn, index: row.call.index })}>
+            {name(row)}<IconChevronRightOutlineRegular />
+          </button></dt>
+          <dd>{tokens == null ? label('unknown') : formatExactTokens(tokens, t)}</dd>
+        </Fragment>
+      })}
+      {rows.length > batchSize && <>
+        <dt>
+          <Button size="sm" disabled={!start} aria-label={label('previousPage')}
+            onClick={() => setPage(start / batchSize - 1)} icon={<IconChevronLeftOutlineMedium />} />
+          <Button size="sm" disabled={start + batchSize >= rows.length} aria-label={label('nextPage')}
+            onClick={() => setPage(start / batchSize + 1)} icon={<IconChevronRightOutlineRegular />} />
+        </dt>
+        <dd>{start + 1}–{start + visible.length} / {rows.length}</dd>
+      </>}
+    </dl>}
+  </>
+}
+
+function EfficiencyReport({ title, turnId, useProjection, label, t }) {
+  const calls = useProjection('codexCallDetails', turns => turnId ? turns.get(turnId) : turns)
+  const report = useMemo(() => summarizeEfficiency(turnId ? [calls ?? []] : calls.values()), [calls, turnId])
+  const { totals, measured, pollInput, runs, all } = report
+  const [group, setGroup] = useState()
+  if (group && report[group].length) return <CallGroup group={group} rows={report[group]}
+    back={() => setGroup(undefined)} session={!turnId} label={label} t={t} />
+
+  function drillDown(key, text) {
+    if (!report[key].length) return text
+    return <button type="button" className={textButton} aria-label={label(key)} onClick={() => setGroup(key)}>
+      {text}<IconChevronRightOutlineRegular />
+    </button>
+  }
+  const help = label('weights') + '\n' + label('note', { length: minimumRun, limit: reasoningLimit })
+  return <>
+    <Heading icon={<IconInspectOutlineRegular />} title={title} help={help} label={label}>
+      {drillDown('all', label('callCount', { count: formatExactTokens(all.length, t) }))}
+    </Heading>
+    <dl className={dialog.details}>
+      {measured !== all.length && <><dt>{label('measured')}</dt><dd>{measured}/{all.length}</dd></>}
+      {!!measured && <Usage usage={totals} label={label} t={t} />}
+      <dt>{drillDown('polls', label('polls'))}</dt><dd>{report.polls.length}</dd>
+      <dt>{label('pollInput')}</dt><dd>{pollInput == null ? label('unknown') : formatExactTokens(pollInput, t)}</dd>
+      <dt>{drillDown('truncated', label('truncated'))}</dt><dd>{report.truncated.length}</dd>
+      <dt>{drillDown('reads', label('reads'))}</dt><dd>{report.reads.length}</dd>
+      <dt>{drillDown('single', label('single'))}</dt><dd>{label('series', { runs, calls: report.single.length })}</dd>
+    </dl>
+  </>
+}
+
 export function Efficiency({ turnId, useProjection, label, t }) {
   const available = useProjection('codexCallDetails', turns => turnId ? turns?.has(turnId) : !!turns?.size)
-  const [open, setOpen] = useState(false)
   if (!available) return null
   const title = label(turnId ? 'turn' : 'session')
-  return <span className={turnId ? pill.root : dock.anchor}>
-    <button type="button" className={turnId ? pill.trigger : dock.pill} aria-label={title}
-      aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen(!open)}>
-      <IconInspectOutlineRegular />
-      <span className={turnId ? pill.label : dock.label}>{label('efficiency')}</span>
-    </button>
-    {open && <Modal open onClose={() => setOpen(false)} title={title} closeLabel={label('close')}>
-      <div className={group.body}><EfficiencyReport {...{ turnId, useProjection, label, t }} /></div>
-    </Modal>}
-  </span>
+  return <EfficiencyPill turn={!!turnId} title={title} text={label('efficiency')} icon={<IconInspectOutlineRegular />}>
+    <EfficiencyReport {...{ title, turnId, useProjection, label, t }} />
+  </EfficiencyPill>
 }

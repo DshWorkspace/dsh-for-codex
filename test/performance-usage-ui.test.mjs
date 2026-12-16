@@ -9,7 +9,8 @@ import { updateCodexStats } from '../src/client/native-dsh/rollout-projection.js
 
 // 用实际 DSH 底栏与轮尾组件验证数据契约。仅替换依赖浏览器的基础控件。
 const primitives = `
-  export const Button = 'button', DisclosureRow = 'div', IconInspectOutlineRegular = 'i', IconSparkleRegular = 'i', Modal = 'div'
+  export const Button = 'button', DisclosureRow = ({ title }) => title, IconInspectOutlineRegular = 'i', IconSparkleRegular = 'i'
+  export const IconChevronLeftOutlineMedium = 'i', IconChevronRightOutlineRegular = 'i', IconInfoOutlineRegular = 'i'
   export const IconGaugeOutlineRegular = 'i', IconDatabaseOutlineRegular = 'i',
     IconBranchOutlineRegular = 'i', IconCheckOutlineRegular = 'i', IconCopyOutlineRegular = 'i'
   export const Tooltip = props => props.children, useDismissOnOutsidePointer = () => {}, useClipboardCopy = () => ({})
@@ -30,11 +31,37 @@ const hook = registerHooks({
   },
 })
 const { installPerformanceUsage } = await import('../src/client/native-dsh/performance-usage.jsx')
+const { installModelCalls } = await import('../src/client/native-dsh/model-calls.jsx')
+const { zh: conversation } = await import('@deepseek-ai/dsh-client-ui-conversation/src/client/locales.ts')
 const { ActivityPill, UsagePill } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/StatsPills.tsx')
 const { TurnTailNodeView } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnTailNodeView.tsx')
 const { zh } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/locale.ts')
 const { zh: common } = await import('@deepseek-ai/dsh-client-locale/src/locales/zh.ts')
 hook.deregister()
+
+test('工具节点使用 conversation 词典时，模型调用仍按 chat 词典分隔千位', () => {
+  const tool = { options: { key: 'tool-call' }, inject: () => ({}), component: ({ t }) => t('quote.remove') }
+  const dictionaries = { chat: zh, conversation }
+  const locale = {
+    register: (ns, labels) => { dictionaries[ns] = labels.zh },
+    bind: ns => (key, values) => (dictionaries[ns][key] ?? common[key] ?? key)
+      .replace(/\{(\w+)\}/g, (_, name) => values[name]),
+  }
+  installModelCalls({
+    effect: install => install(), on: () => () => {}, locale,
+    slots: { entries: slot => slot === 'conversation.chat.node' ? [tool] : [] },
+  }, () => true)
+  const call = { number: 22, reasoningTokens: 2187, detail: { index: 21, reasoningTokens: 2187 } }
+  const turns = new Map([['turn', new Map([['tool', call]])]])
+  const html = renderToStaticMarkup(createElement(tool.component, {
+    t: locale.bind('conversation'), useProjection: (_, select) => select(turns),
+    node: { location: { turn: { start: { data: { codexTurnId: 'turn' } } } }, data: { root: { callId: 'tool' } } },
+  }))
+  assert.match(html, /aria-label="模型调用 #22 · 推理 2,187 tokens"/)
+  assert.match(html, /aria-haspopup="dialog"/)
+  assert.match(html, /移除引用/)
+  assert.doesNotMatch(html, /number\.groupSeparator/)
+})
 
 test('DSH 简洁与详细模式显示各自的读数，其他来源保留原生速度和轮尾', () => {
   const activity = { options: { id: 'activity' }, inject: () => ({}), component: ActivityPill }
