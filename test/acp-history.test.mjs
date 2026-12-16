@@ -190,6 +190,22 @@ test('agy 过期的空闲摘要不能结束新轮次，同步到当前步骤的�
   assert.equal(f.record.snapshot.log.at(-1).update.content.text, 'finished')
 })
 
+test('agy 已结束轮次的用时不随下一条输入到达而增长，重连重放与增量一致', async t => {
+  const f = await terminal(t)
+  const project = createAcpEventProjector('agy', cwd)
+  const end = events => events.find(({ event }) => event.type === 'turn/end').event.time
+  await writeFile(f.full, input(0, 'question') + step(1, 'PLANNER_RESPONSE', 'answer'))
+  await f.history.read(f.record, t.signal)
+  const first = f.record.snapshot
+  const finished = end(project(first.log, 0, first.status, new Map(), acpHistoryTurns(first.log)))
+  assert.equal(finished, first.log.at(-1).time)
+  await appendFile(f.full, step(2, 'USER_INPUT', 'follow-up', { created_at: new Date(finished + 3600000).toISOString() }))
+  await f.history.read(f.record, t.signal)
+  const next = f.record.snapshot
+  assert.equal(end(project(next.log, first.log.length, next.status, new Map(), acpHistoryTurns(next.log))), finished)
+  assert.equal(end(projectAcpEvents(next.log, next.status, 'agy')), finished)
+})
+
 test('agy 终端持锁时阻止写入，释放后再接入 ACP，延迟落盘不能覆盖在线消息', {
   skip: process.platform === 'win32', timeout: 5000,
 }, async t => {

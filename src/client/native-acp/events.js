@@ -69,7 +69,9 @@ export function createAcpEventProjector(provider, cwd) {
       const blocks = () => contentBlocks(entry, 'acp:' + position, attachments)
       if (history[nextInput]?.start === position) {
         nextInput++
-        finish(time, { kind: 'completed' })
+        // 没有显式结束事件的历史沿用该轮最后一条记录的时间，不能把等待用户输入的时间算进去。
+        const previous = log[position - 1]
+        finish(previous?.replay ? previous.time : time, { kind: 'completed' })
         messages.clear()
       }
       if (entry.kind === 'prompt' || entry.kind === 'steer') {
