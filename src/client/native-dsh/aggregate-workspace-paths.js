@@ -1,7 +1,8 @@
+import { projectAggregateWorkspaceGroups, workspacePreferenceKeys } from './aggregate-workspace-groups.js'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { isAbsoluteWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
 import { readWorkspacePathIdentities } from '../api.js'
-import { readWorkspaceCache, writeWorkspaceCache } from './workspace-cache.js'
+import { readWorkspaceCache, writeWorkspaceCache, workspaceCacheKey } from './workspace-cache.js'
 
 const freshMs = 60_000
 const absolute = path => typeof path === 'string' && isAbsoluteWorkspacePath(path)
@@ -88,4 +89,36 @@ export function createAggregateWorkspacePaths(signal, workspaceStores, cacheKey)
   }, { once: true })
   refresh()
   return aliases
+}
+
+/** 只有排序插件订阅时才核对独立页的目录。聚合页直接使用已选定的分组和成员。 */
+export function provideWorkspacePreferenceKeys(ctx, mode, combined) {
+  ctx.inject(['workspaces'], scope => {
+    const { list } = scope.workspaces
+    scope.provide('workspacePreferenceKeys', {
+      observe(publish) {
+        const life = new AbortController()
+        const paths = mode.mode === 'aggregate' ? undefined
+          : createAggregateWorkspacePaths(life.signal, [list], workspaceCacheKey(mode, 'workspace-paths'))
+        const source = { id: mode.mode, workspaceId: id => id, sessionId: id => id }
+        function refresh() {
+          const { items } = list.getSnapshot()
+          let groups
+          if (combined) {
+            const index = combined.workspaceAliases()
+            groups = items.map(row => index.get(row.workspaceId).group)
+          } else {
+            // 独立页只需要重用归组规则，跳过会话投影和活动统计。
+            const rows = items.map(row => ({ ...row, sessionIds: [] }))
+            groups = projectAggregateWorkspaceGroups([source], [{ items: rows, archivedSessionIds: [] }], [{ byId: {} }], paths.getSnapshot())
+          }
+          publish(workspacePreferenceKeys(groups, mode.mode, paths?.getSnapshot()))
+        }
+        const stop = list.subscribe(refresh)
+        const stopPaths = paths?.subscribe(refresh)
+        refresh()
+        return () => { stop(); stopPaths?.(); life.abort() }
+      },
+    })
+  })
 }

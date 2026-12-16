@@ -11,9 +11,7 @@ export function acpDefaults(id) {
   return agents.get(id)
 }
 
-export function optionChoices(option) {
-  return option.type === 'select' ? option.options.flatMap(item => item.options ?? [item]) : []
-}
+export { optionChoices } from './model-options.js'
 
 export function rememberAcpOptions(agentId, options) {
   const supported = options.filter(option => ['model', 'thought_level', 'mode'].includes(option.category)

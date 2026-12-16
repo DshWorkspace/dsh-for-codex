@@ -45,6 +45,18 @@ export function createAggregateDraftPicker(sources, { sessionIdentity, sessions,
       return () => { for (const dispose of disposers) dispose() }
     },
     start,
+    /** 跨来源选模型须取得本次导航实际打开的空白会话，不能把稍后选中的会话当成目标。 */
+    async openDraft(navigation, sourceId, workspaceId) {
+      if (!available(sourceId) || !workspaces.list.getSnapshot().items.some(row => row.workspaceId === workspaceId)) return
+      let target
+      await navigation.openWorkspace(workspaceId, id => { target = id }, { agentPreset: harnessPresetId(sourceId) })
+      const current = () => target && navigation.selection.getSnapshot().sessionId === target
+      if (!current() || sessionSource(target)?.id !== sourceId) return
+      return sessions.using(target, { source: 'draft' }, ({ binding }) => {
+        const state = binding.session.getSnapshot()
+        if (current() && state.blank && state.openState !== 'error') return target
+      })
+    },
     choose(navigation, sourceId, sessionId) {
       if (!available(sourceId)) return
       const current = currentSession()

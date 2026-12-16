@@ -116,6 +116,8 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
       installModelCalls(ctx, ownsSession)
       installBackgroundTerminals(ctx, catalog.backgroundTerminals, nativeThreadId)
       installReadReceipts(ctx, catalog, nativeThreadId)
+      return () => modelCatalog.getSnapshot().value
+        ? { ok: true, value: modelCatalog.getSnapshot().value } : loadModelCatalog()
     },
   }
 }

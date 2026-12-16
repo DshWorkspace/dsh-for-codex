@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { aggregateDirectoryWorkspaceId, preserveAbsentSessionOrder, projectAggregateWorkspaceGroups } from '../src/client/native-dsh/aggregate-workspace-groups.js'
+import { aggregateDirectoryWorkspaceId, workspacePreferenceKeys, preserveAbsentSessionOrder, projectAggregateWorkspaceGroups } from '../src/client/native-dsh/aggregate-workspace-groups.js'
 
 const old = '2025-01-01T00:00:00.000Z'
 
@@ -181,4 +181,30 @@ test('有绝对工作目录的未归属顶层会话参加归组，并与原生�
     displayId: 'aggregate-implicit:"/shared"', path: '/shared', registered: false, implicit: true })
   assert.equal(groups[1].primary.sourceId, 'grok')
   assert.equal(groups[1].row.updatedAt, new Date(200).toISOString())
+})
+
+test('工作区置顶在独立页与合并行共享，保留已确认的别名并区分多根项目', () => {
+  const dsh = ['dsh', [workspace('native', '/link')]]
+  const codex = ['codex', [workspace('project:one', '/repo'), workspace('project:multi', '/repo', [], { roots: ['/repo', '/two'] })]]
+  const aliases = { '/link': '/repo' }
+  const all = project([dsh, codex], aliases)
+  const directory = aggregateDirectoryWorkspaceId('/repo')
+  const keys = workspacePreferenceKeys(all, 'aggregate')
+  const pin = keys.get(directory)
+  assert.equal(pin.workspaceId, workspacePreferenceKeys(project([dsh], aliases), 'dsh').get('native').workspaceId)
+  assert.equal(pin.workspaceId, workspacePreferenceKeys(project([codex]), 'codex').get('project:one').workspaceId)
+  assert.ok(pin.workspaceAliases.includes(JSON.stringify(['dsh', 'native'])))
+  assert.ok(pin.workspaceAliases.includes(JSON.stringify(['aggregate', aggregateDirectoryWorkspaceId('/link')])))
+  assert.notEqual(keys.get('codex:project:multi').workspaceId, pin.workspaceId)
+  assert.equal(keys.get('codex:project:multi').workspaceId, workspacePreferenceKeys(project([codex]), 'codex').get('project:multi').workspaceId)
+})
+
+test('ACP 独立页按原行显示，同时与聚合页已确认的目录共享置顶', () => {
+  const rows = [['mock', [workspace('/link', '/link')]]]
+  const paths = { '/link': '/real' }
+  const direct = workspacePreferenceKeys(project(rows), 'acp:mock', paths)
+  const shared = workspacePreferenceKeys(project(rows, paths), 'aggregate')
+  const key = direct.get(aggregateDirectoryWorkspaceId('/link'))
+  assert.equal(key.workspaceId, shared.get(aggregateDirectoryWorkspaceId('/real')).workspaceId)
+  assert.ok(key.workspaceAliases.includes(JSON.stringify(['acp:mock', aggregateDirectoryWorkspaceId('/link')])))
 })

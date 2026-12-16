@@ -1,3 +1,4 @@
+import { installAggregateSearch } from './native-dsh/aggregate-search.js'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { FileUploadRuntime } from '@deepseek-ai/dsh-client-file-upload/src/client/runtime.ts'
 import { createCodexAdapter } from './codex-adapter.js'
@@ -16,7 +17,7 @@ import { withNativeControllers } from './native-dsh/native-controllers.js'
 import { installWorkspaceMembership } from './native-dsh/workspace-membership.js'
 import { installHarnessPicker } from './native-dsh/harness-picker.jsx'
 import { installAccountQuota } from './native-dsh/account-quota.jsx'
-import { createAggregateWorkspacePaths } from './native-dsh/aggregate-workspace-paths.js'
+import { createAggregateWorkspacePaths, provideWorkspacePreferenceKeys } from './native-dsh/aggregate-workspace-paths.js'
 import { workspaceCacheKey } from './native-dsh/workspace-cache.js'
 import { createAggregateWorkspaceOrder } from './native-dsh/aggregate-workspace-view.jsx'
 import { clearUnavailableChildSelection, readAggregateSelection } from './native-dsh/harness-selection.js'
@@ -59,6 +60,7 @@ function installAggregatePage(ctx, signal, mode, open, native) {
   if (!selectedSource?.loadSession) restore?.set(true)
   codex.start()
   provideSessionSource(ctx, combined)
+  provideWorkspacePreferenceKeys(ctx, mode, combined)
   if (native) installWorkspaceMembership(ctx, native, id => combined.sessionIdentity(id).sourceId === 'dsh')
   const quotas = new Map(sources.filter(source => source.accountQuota && !source.retiring)
     .map(source => [source.id, source.accountQuota]))
@@ -75,7 +77,8 @@ function installAggregatePage(ctx, signal, mode, open, native) {
     })
   }
   const draftPicker = installHarnessPicker(ctx, sources, combined)
-  codex.installControls(combined, sources, draftPicker)
+  const codexModels = codex.installControls(combined, sources, draftPicker)
+  installAggregateSearch(ctx, combined, draftPicker, codexModels)
   if (agents.length) {
     const ids = new Set(agents.map(agent => agent.id))
     const owns = id => ids.has(combined.sessionIdentity(id).sourceId)
@@ -95,6 +98,7 @@ function installAcpPage(ctx, signal, agent, open) {
   const single = createHarnessControllers([source], undefined, source.id, { namespaceBase: true, workspaceOrder })
   const ready = createSnapshotStore(false)
   provideSessionSource(ctx, single)
+  provideWorkspacePreferenceKeys(ctx, globalThis.__DSH_CODEX_WEB_MODE__, single)
   if (source.accountQuota) installAccountQuota(ctx, () => source.accountQuota)
   const owns = id => typeof id === 'string' && id.startsWith(source.id + ':')
   installStartupPage(ctx, ready)
@@ -129,6 +133,7 @@ export async function apply(ctx) {
   installAcpSettings(ctx, controller.signal, refreshesSourceDirectory ? mode?.acpAgents ?? [] : undefined)
   if (!standalone && !aggregate && !acpChoice && pageMode !== 'codex') {
     installWorkspaceMembership(ctx)
+    provideWorkspacePreferenceKeys(ctx, { ...mode, mode: 'dsh' })
     installWebMode(ctx, mode)
     return
   }
@@ -143,6 +148,7 @@ export async function apply(ctx) {
   } else {
     const source = createCodexAdapter(ctx, controller.signal, standalone, false, open)
     provideSessionSource(ctx, source)
+    provideWorkspacePreferenceKeys(ctx, { ...mode, mode: 'codex' })
     installAccountQuota(ctx, () => source.accountQuota)
     source.start()
     installStartupPage(ctx, source.startupReady)

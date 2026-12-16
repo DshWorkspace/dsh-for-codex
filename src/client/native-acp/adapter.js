@@ -356,6 +356,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   if (nativeWorkspaces) ctx.effect(() => nativeWorkspaces.list.subscribe(publish))
   return {
     id: agent.id, name: agent.name, brand: agent.brand, kind: 'acp', sessions, workspaces, capabilities,
+    modelOptions: acpDefaults(agent.id).options,
     accountQuota: agent.brand ? createAcpAccountQuota(agent, signal) : undefined,
     start: () => refresh().catch(() => {}),
     async loadSession(id, requestSignal) {

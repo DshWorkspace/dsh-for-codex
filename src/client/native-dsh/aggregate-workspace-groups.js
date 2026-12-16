@@ -157,3 +157,34 @@ export function projectAggregateWorkspaceGroups(sources, workspaceSnapshots, ses
       || compareIds(a.group.row.workspaceId, b.group.row.workspaceId))
     .map(({ group }) => group)
 }
+
+/** 将各页行 ID 对应到同一个偏好。多根和冲突项目只能共享所属项目的身份。 */
+export function workspacePreferenceKeys(groups, mode, confirmedPaths = {}) {
+  const keys = new Map()
+  const key = (page, id) => JSON.stringify([page, id])
+  for (const { row, members, primary } of groups) {
+    const directory = aggregateDirectoryWorkspaceId(row.path)
+    const grouped = row.workspaceId === directory
+    const sourceKey = member => key(member.sourceId, member.nativeId)
+    // ACP 独立页保留原行 ID，只用已核对的真实路径确定共享身份。
+    const canonical = aggregateDirectoryWorkspaceId(confirmedPaths[row.path]) ?? directory
+    const workspaceId = grouped ? key('aggregate', canonical) : sourceKey(primary)
+    const aliases = new Set([key(mode, row.workspaceId)])
+    for (const member of members) {
+      const pathId = aggregateDirectoryWorkspaceId(member.path)
+      if (member.sourceId === 'dsh' || member.sourceId === 'codex') {
+        if (!member.implicit) aliases.add(sourceKey(member))
+      } else {
+        // 独立 ACP 页也用聚合控制器，保存的是目录 ID。
+        aliases.add(key('acp:' + member.sourceId, pathId ?? member.displayId))
+      }
+      if (grouped && pathId) aliases.add(key('aggregate', pathId))
+    }
+    aliases.delete(workspaceId)
+    const identity = { workspaceId, workspaceAliases: [...aliases] }
+    if (mode === 'dsh' || mode === 'codex') {
+      for (const member of members) keys.set(member.nativeId, identity)
+    } else keys.set(row.workspaceId, identity)
+  }
+  return keys
+}

@@ -110,3 +110,19 @@ test('历史会话保持所属来源，显式 preset 继续原样交给原生导
   navigation.openWorkspace('explicit', undefined, { agentPreset: 'native-preset' })
   assert.deepEqual(calls, [['open', 'from-history', undefined], ['open', 'explicit', { agentPreset: 'native-preset' }]])
 })
+
+test('跨来源选模型等待同一工作区的目标草稿，导航被替代时不再返回原目标', async () => {
+  const { picker, calls, navigation, sessions } = fixture({ current: 'dsh:live', blank: false,
+    workspaces: [{ workspaceId: 'repo', sessionIds: ['dsh:live'] }] })
+  navigation.selection = observable({ sessionId: 'codex:blank' })
+  navigation.openWorkspace = (id, before, options) => {
+    calls.push([id, options.agentPreset])
+    before('codex:blank')
+  }
+  sessions.using = async (id, options, apply) => apply({ binding: { session: { getSnapshot: () => ({ blank: true }) } } })
+  assert.equal(await picker.openDraft(navigation, 'codex', 'repo'), 'codex:blank')
+  navigation.selection.set({ sessionId: 'dsh:live' })
+  assert.equal(await picker.openDraft(navigation, 'codex', 'repo'), undefined)
+  assert.equal(await picker.openDraft(navigation, 'retiring', 'repo'), undefined)
+  assert.deepEqual(calls, [['repo', 'harness:codex'], ['repo', 'harness:codex']])
+})

@@ -1,3 +1,4 @@
+import { acpModelGroup } from './model-options.js'
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { openGrokFeedback } from './feedback.js'
 import { FileChangesRow, changeLabels } from '../native-dsh/turn-changes.jsx'
@@ -100,11 +101,9 @@ export function installAcpCommands(ctx, ownsSession) {
       const session = scope.sessions.binding(id)?.session
       if (!session) throw new Error(t('unavailable'))
       const store = observe(session.acpConfigOptions, options => {
-        const option = options.find(item => item.category === 'model' || item.id === 'model')
-        const models = option?.options?.flatMap(group => group.options ?? [group])
-          .map(item => ({ id: item.value, name: item.name })) ?? []
-        return { current: option ? { model: option.currentValue, provider: id } : null, failures: [],
-          groups: option ? [{ id, name: option.name, models }] : [], configId: option?.id }
+        const group = acpModelGroup(options, id)
+        return { current: group ? { model: group.current, provider: id } : null, failures: [],
+          groups: group ? [group] : [], configId: group?.configId }
       })
       return { store, load: async () => store.getSnapshot(),
         select: ({ model }) => session.setConfigOption(store.getSnapshot().configId, model) }
