@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { AcpHostError } from './transport.mjs'
 import { grokRequest } from './extensions.mjs'
 
-function replayEntry(update, timestamp) {
+export function replayEntry(update, timestamp) {
   const time = typeof timestamp === 'number' ? timestamp < 1e11 ? timestamp * 1000 : timestamp : Date.parse(timestamp)
   return { kind: 'update', update, time: Number.isFinite(time) ? time : Date.now(), replay: true }
 }

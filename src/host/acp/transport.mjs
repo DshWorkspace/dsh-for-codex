@@ -2,6 +2,7 @@ import { Readable, Writable } from 'node:stream'
 import { client, methods, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
 import { acpCapabilities, clientCapabilities } from './extensions.mjs'
 import { sessionMcpServers } from './mcp-servers.mjs'
+import { antigravityHome } from './antigravity-history.mjs'
 import pkg from '../../../package.json' with { type: 'json' }
 
 export class AcpHostError extends Error {
@@ -84,5 +85,6 @@ export function openAcpTransport(subprocess, config, ownerSignal, update, permis
     throw failure
   }).finally(() => clearTimeout(timeout))
   return { agent: connection.agent, signal: connection.signal, ready, close: reason => connection.close(reason),
+    antigravityHome: antigravityHome(config),
     mcpServers: capabilities => sessionMcpServers(config, capabilities) }
 }

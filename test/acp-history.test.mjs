@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
+import { appendFile, mkdir, mkdtemp, open, rename, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { test } from 'node:test'
+import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock'
 import { AcpSession } from '../src/host/acp/session.mjs'
 import { createAcpHistory } from '../src/host/acp/history.mjs'
+import { antigravityHome } from '../src/host/acp/antigravity-history.mjs'
 import { attachAcpHistory, searchAcpMessages } from '../src/client/native-acp/history.js'
 import { projectAcpEvents } from '../src/client/native-acp/events.js'
 import { acpHistoryTurns } from '../src/shared/acp-history.js'
@@ -32,6 +36,196 @@ function fixture(capabilities, respond) {
   return { history, record, transport, calls, records, discovered, controller,
     act: (action, fields) => history.action({ ...info, action, ...fields }, signal) }
 }
+
+async function terminal(t, respond = () => ({})) {
+  const f = fixture({ antigravity: true, loadSession: true, sessionCapabilities: { list: {}, close: {} } }, respond)
+  await mkdir('.runtime', { recursive: true })
+  const home = await mkdtemp(join(process.cwd(), '.runtime/agy-history-'))
+  f.transport.antigravityHome = home
+  const logs = join(home, 'brain', sessionId, '.system_generated', 'logs')
+  await mkdir(logs, { recursive: true })
+  await mkdir(join(home, 'presence'))
+  t.after(async () => {
+    f.controller.abort()
+    await rm(home, { recursive: true, force: true })
+  })
+  return { ...f, file: join(logs, 'transcript.jsonl'), full: join(logs, 'transcript_full.jsonl'),
+    lock: join(home, 'presence', sessionId + '.lock') }
+}
+
+function step(index, type, content, extra) {
+  return JSON.stringify({ step_index: index, type, status: 'DONE', created_at: new Date(1700000000000 + index * 1000).toISOString(),
+    content, ...extra }) + '\n'
+}
+
+function input(index, text) {
+  return step(index, 'USER_INPUT', '<USER_REQUEST>\n' + text + '\n</USER_REQUEST>\n<ADDITIONAL_METADATA>private</ADDITIONAL_METADATA>')
+}
+
+function untilLog(record, matches) {
+  return new Promise(resolve => {
+    function check() {
+      if (!matches(record.snapshot.log)) return
+      unsubscribe()
+      resolve()
+    }
+    const unsubscribe = record.subscribe(check)
+    check()
+  })
+}
+
+test('agy 外部历史按文件事件跟进三轮输入、半行和替换，重连补读，保留已发布前缀', { timeout: 5000 }, async t => {
+  const f = await terminal(t)
+  const first = input(0, 'first') + step(1, 'PLANNER_RESPONSE', 'one', { model: 'test' })
+  await writeFile(f.file, first)
+  const left = new AbortController()
+  const right = new AbortController()
+  await Promise.all([f.history.watch(f.record, left.signal), f.history.watch(f.record, right.signal)])
+  const original = f.record.snapshot.log
+  assert.equal(original.length, 2)
+  assert.equal(original[0].update.content.text, 'first')
+  assert.equal(original[1].time, 1700000001000)
+  assert.equal(f.record.transport, undefined)
+  left.abort()
+  const next = input(2, 'second') + step(3, 'PLANNER_RESPONSE', 'two')
+  await appendFile(f.file, next.slice(0, -12))
+  await untilLog(f.record, log => log.length === 3)
+  assert.equal(f.record.snapshot.log[1], original[1])
+  await appendFile(f.file, next.slice(-12))
+  await untilLog(f.record, log => log.length === 4)
+  const last = input(4, 'third') + step(5, 'SYSTEM_MESSAGE', 'private') + step(6, 'PLANNER_RESPONSE', 'three')
+  await writeFile(f.full + '.tmp', first + next + last)
+  await rename(f.full + '.tmp', f.full)
+  await untilLog(f.record, log => log.at(-1)?.update.content?.text === 'three')
+  const { log } = f.record.snapshot
+  assert.deepEqual(acpHistoryTurns(log).map(turn => turn.content[0].text), ['first', 'second', 'third'])
+  assert.doesNotMatch(JSON.stringify(log), /private/)
+  assert.equal(log[0], original[0])
+  await writeFile(f.full, input(0, 'replaced'))
+  await untilLog(f.record, entries => entries.length === 1)
+  assert.notEqual(f.record.snapshot.log[0], log[0])
+  right.abort()
+  await appendFile(f.full, step(1, 'PLANNER_RESPONSE', 'new'))
+  await f.history.watch(f.record, t.signal)
+  assert.equal(f.record.snapshot.log.at(-1).update.content.text, 'new')
+  assert.deepEqual(f.calls, [])
+})
+
+test('agy 优先完整日志，跨批次配对多个工具，错误和正文进入既有 DSH 投影', { timeout: 5000 }, async t => {
+  const f = await terminal(t)
+  await writeFile(f.file, input(0, 'short'))
+  await writeFile(f.full, input(0, 'full') + step(1, 'PLANNER_RESPONSE', undefined, {
+    thinking: 'think', tool_calls: [{ name: 'read_file', args: { Path: '/a' } }, { name: 'run_command', args: { CommandLine: 'cmd' } }],
+  }))
+  await f.history.watch(f.record, t.signal)
+  assert.equal(f.record.snapshot.log.length, 4)
+  await appendFile(f.full, step(2, 'GENERIC', 'contents') + step(3, 'GENERIC', 'failure', { status: 'ERROR' })
+    + step(4, 'PLANNER_RESPONSE', 'done'))
+  await untilLog(f.record, log => log.length === 7)
+  const events = projectAcpEvents(f.record.snapshot.log, 'idle', 'agy').map(row => row.event)
+  assert.equal(events.find(e => e.type === 'user/message').data.content[0].text, 'full')
+  const calls = events.filter(e => e.type === 'tool/call').map(e => e.data)
+  const results = events.filter(e => e.type === 'tool/result').map(e => e.data.message)
+  assert.deepEqual(calls.map(c => c.name), ['read_file', 'run_command'])
+  assert.deepEqual(results.map(r => r.toolCallId), calls.map(c => c.callId))
+  assert.deepEqual(results.map(r => [r.isError, r.content[0].text]), [[false, 'contents'], [true, 'failure']])
+  assert.deepEqual(events.filter(e => e.type === 'assistant/message').map(e => e.data.message.content[0]),
+    [{ type: 'reasoning', text: 'think' }, { type: 'text', text: 'done' }])
+})
+
+test('agy 终端持锁时阻止写入，释放后再接入 ACP，延迟落盘不能覆盖在线消息', {
+  skip: process.platform === 'win32', timeout: 5000,
+}, async t => {
+  const sent = Promise.withResolvers()
+  const f = await terminal(t, method => {
+    if (method === 'session/load') { f.record.update(chunk('user', 'first')); return {} }
+    if (method === 'session/prompt') return sent.promise
+    throw new Error(method)
+  })
+  const lock = await open(f.lock, 'w')
+  try {
+    await tryLockExclusive(lock.fd)
+    await writeFile(f.file, input(0, 'first'))
+    await f.history.watch(f.record, t.signal)
+    const submit = () => f.history.use(f.record, t.signal, () => f.record.prompt('web', prompt))
+    await assert.rejects(submit(), error => error.status === 409)
+    assert.deepEqual(f.calls, [])
+  } finally { await lock.close() }
+  await f.history.use(f.record, t.signal, () => f.record.prompt('web', prompt))
+  await appendFile(f.file, input(1, 'question'))
+  f.record.update(chunk('agent', 'response'))
+  sent.resolve({ stopReason: 'end_turn' })
+  await untilLog(f.record, log => log.at(-1)?.kind === 'done')
+  await f.history.read(f.record, t.signal)
+  const state = f.record.snapshot
+  assert.deepEqual(acpHistoryTurns(state.log).map(turn => turn.content[0].text), ['first', 'question'])
+  assert.deepEqual(state.acceptedRequestIds, ['web'])
+  assert.deepEqual(f.calls.map(([method]) => method), ['session/load', 'session/prompt'])
+})
+
+test('agy 终端早于日志打开，首行出现后补齐，终端重新接手时继续观察', {
+  skip: process.platform === 'win32', timeout: 4000,
+}, async t => {
+  const f = await terminal(t, method => {
+    if (method === 'session/load') f.record.update(chunk('user', 'first'))
+    return {}
+  })
+  const lock = await open(f.lock, 'w')
+  t.after(() => lock.close())
+  await tryLockExclusive(lock.fd)
+  await f.history.watch(f.record, t.signal)
+  assert.deepEqual(f.calls, [])
+  await writeFile(f.full, input(0, 'first'))
+  await untilLog(f.record, log => log.length === 1)
+  assert.equal(f.record.snapshot.log[0].update.content.text, 'first')
+  const last = await open(f.lock, 'r')
+  await lock.close()
+  try {
+    await f.history.use(f.record, t.signal, async () => {})
+    await tryLockExclusive(last.fd)
+    await appendFile(f.full, step(1, 'PLANNER_RESPONSE', 'answer') + input(2, 'second'))
+    await untilLog(f.record, log => log.length === 3)
+    assert.equal(f.record.snapshot.log.at(-1).update.content.text, 'second')
+    await assert.rejects(f.history.use(f.record, t.signal, () => f.record.prompt('fail', prompt)), { status: 409 })
+  } finally { await last.close() }
+})
+
+test('agy 同一文件变长也能识别旧步骤重写，目录以外的 ID 不能读取本机日志', async t => {
+  const f = await terminal(t)
+  await writeFile(f.full, input(0, 'A') + step(1, 'PLANNER_RESPONSE', 'x'.repeat(400)))
+  await f.history.read(f.record, t.signal)
+  assert.equal(f.record.snapshot.log[0].update.content.text, 'A')
+  await writeFile(f.full, input(0, 'B') + step(1, 'PLANNER_RESPONSE', 'x'.repeat(400)) + input(2, 'C'))
+  await f.history.read(f.record, t.signal)
+  assert.deepEqual(acpHistoryTurns(f.record.snapshot.log).map(turn => turn.content[0].text), ['B', 'C'])
+  f.discovered.clear()
+  const unknown = new AcpSession(info, () => {})
+  f.records.set(sessionId, unknown)
+  await f.history.read(unknown, t.signal, true)
+  assert.deepEqual(unknown.snapshot.log, [])
+})
+
+test('agy 读取来源配置的本地目录，兼容别名与独立数据目录', () => {
+  const base = join(process.cwd(), 'home')
+  const config = { command: '/some/agy', args: ['acp'], env: { HOME: base, USERPROFILE: base } }
+  assert.equal(antigravityHome(config), join(base, '.gemini', 'antigravity-cli'))
+  assert.equal(antigravityHome({ ...config, args: ['acp', '--gemini-dir=' + base, '--app_data_dir', 'custom'] }),
+    join(base, 'custom'))
+  assert.equal(antigravityHome({ ...config, command: 'another' }), undefined)
+})
+
+test('agy 写入前发现同进程只重放了旧会话，保留已读历史并拒绝投递', async t => {
+  const f = await terminal(t, method => {
+    if (method === 'session/load') f.record.update(chunk('user', 'first'))
+    return {}
+  })
+  await writeFile(f.file, input(0, 'first') + step(1, 'PLANNER_RESPONSE', 'ok') + input(2, 'second'))
+  await f.history.watch(f.record, t.signal)
+  const previous = f.record.snapshot.log
+  await assert.rejects(f.history.use(f.record, t.signal, () => f.record.prompt('new', prompt)), { status: 409 })
+  assert.equal(f.record.snapshot.log, previous)
+  assert.deepEqual(f.calls.map(([method]) => method), ['session/load'])
+})
 
 test('只读游标在成功后提交，失败丢弃增量，失效后原子替换，v2 同游标也可清空标题', async () => {
   let step = 0

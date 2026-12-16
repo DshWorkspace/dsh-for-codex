@@ -214,6 +214,11 @@ export class AcpSession {
           ? await transport.agent.request(methods.agent.session.resume, { ...input, replayFrom: { type: 'start' } })
           : await transport.agent.request(methods.agent.session.load, input)
         transport.signal.throwIfAborted()
+        // agy 可能从进程缓存重放终端接手前的历史。不能用落后的会话替换只读快照或继续投递。
+        if (capabilities.antigravity && this.#log.length && this.#log.every(entry => entry.replay)
+          && acpHistoryTurns(opening.replay).length < acpHistoryTurns(this.#log).length) {
+          throw new AcpHostError('Antigravity 重放的会话缺少最近的输入，请重新连接 Agent 后再发送。', 409)
+        }
         this.#log = opening.replay
         opening.replay = undefined
       } else if (capabilities.sessionCapabilities?.resume != null) {
