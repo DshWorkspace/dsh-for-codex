@@ -1,7 +1,7 @@
 const count = value => Number.isSafeInteger(value) && value >= 0
 
 // Codex 的输入包含缓存，输出包含推理。DSH 将输入拆成三个互斥的计数。
-function tokenUsage(value) {
+export function tokenUsage(value) {
   if (!value) return
   const { input_tokens: input, cached_input_tokens: cacheReadTokens, cache_write_input_tokens: cacheWriteTokens = 0,
     output_tokens: outputTokens, reasoning_output_tokens: reasoningTokens } = value

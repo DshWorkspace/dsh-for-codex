@@ -76,6 +76,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   const tokenUsage = createSnapshotStore(undefined)
   const codexStats = createSnapshotStore(undefined)
   const modelCallHeaders = createSnapshotStore(new Map())
+  const modelCalls = createSnapshotStore(new Map())
   const { queueStore, inbox, publishQueue, captureQueueView, queuedImageUrl } =
     createSessionQueue(thread.id, signal, enqueue, publishQuestions)
   const codexQuestions = createSnapshotStore([])
@@ -100,12 +101,13 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     ['contextBreakdown', contextBreakdown], ['tokenUsage', tokenUsage], ['codexStats', codexStats],
     ['modelSelection', modelSelection], ['inbox', inbox], ['codexQuestions', codexQuestions], ['userQuestions', userQuestions],
     ['codexApprovals', codexApprovals], ['codexMcpRequests', codexMcpRequests], ['permissions', permissions],
-    ['historyDetails', historyDetails], ['titleHistory', titleHistory], ['codexModelCalls', modelCallHeaders]])
+    ['historyDetails', historyDetails], ['titleHistory', titleHistory], ['codexModelCalls', modelCallHeaders],
+    ['codexCallDetails', modelCalls]])
   const partialTurns = new Map()
   const rows = []
   const rowsById = new Map()
   const liveTurns = new Map()
-  const rollout = createRolloutProjection(rowsById, transcript, renderTurn, publish, modelCallHeaders)
+  const rollout = createRolloutProjection(rowsById, transcript, renderTurn, publish, modelCallHeaders, modelCalls)
   const pendingQuestionReplies = new Map()
   let windowEntries = []
   let appendedEntries = []

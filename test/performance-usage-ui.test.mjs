@@ -9,6 +9,7 @@ import { updateCodexStats } from '../src/client/native-dsh/rollout-projection.js
 
 // 用实际 DSH 底栏与轮尾组件验证数据契约。仅替换依赖浏览器的基础控件。
 const primitives = `
+  export const Button = 'button', DisclosureRow = 'div', IconInspectOutlineRegular = 'i', IconSparkleRegular = 'i', Modal = 'div'
   export const IconGaugeOutlineRegular = 'i', IconDatabaseOutlineRegular = 'i',
     IconBranchOutlineRegular = 'i', IconCheckOutlineRegular = 'i', IconCopyOutlineRegular = 'i'
   export const Tooltip = props => props.children, useDismissOnOutsidePointer = () => {}, useClipboardCopy = () => ({})
@@ -60,6 +61,12 @@ test('DSH 简洁与详细模式显示各自的读数，其他来源保留原生�
     useProjection: (key, select = value => value) => select(projections[key]), usePerformanceUsage: select => select(mode),
   }))
   assert.match(render(activity, 'detailed'), /1 轮 · 2 次调用.*整轮 10 tok\/s/)
+  assert.doesNotMatch(render(activity, 'detailed'), /效率诊断/)
+  projections.codexCallDetails = new Map([['answer', [{ index: 0, usage: tokenUsage }]]])
+  assert.match(render(activity, 'detailed'), /会话效率诊断/)
+  assert.match(render(tail, 'detailed'), /本轮效率诊断/)
+  assert.doesNotMatch(render(activity, 'compact') + render(tail, 'compact'), /效率诊断/)
+  assert.doesNotMatch(render(activity, 'detailed', 'native') + render(tail, 'detailed', 'native'), /效率诊断/)
   assert.match(render(usage, 'compact'), /缓存命中 70%/)
   assert.match(render(usage, 'detailed'), /140 tok/)
   assert.match(render(tail, 'detailed'), /首 Token 250毫秒.*整轮均速 10 tok\/s.*用量 140 tok/)

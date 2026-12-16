@@ -30,12 +30,11 @@ export function updateCodexStats(previous, updates) {
 }
 
 /** 每个会话只为受补充记录影响的已加载轮次重新投影。历史替换和重连共用失效逻辑。 */
-export function createRolloutProjection(rowsById, transcript, renderTurn, publish, headers) {
+export function createRolloutProjection(rowsById, transcript, renderTurn, publish, headers, modelCalls) {
   const pendingRolloutTurns = new Set()
   let cancelledToolCalls = new Map()
   const turnWorkingDirectories = Object.create(null)
   const turnImageViews = Object.create(null)
-  const modelCalls = new Map()
   let goalInputs = {}
   let savedGoalCompletions = {}
   let goalCompletions = {}
@@ -46,7 +45,7 @@ export function createRolloutProjection(rowsById, transcript, renderTurn, publis
     const previous = headers.getSnapshot()
     let next
     for (const id of ids) {
-      const calls = modelCalls.get(id)
+      const calls = modelCalls.getSnapshot().get(id)
       const turn = calls && transcript.getTurn(id)
       const old = previous.get(id)
       const updated = turn && modelCallHeaders(calls, turn, old, cancelledToolCalls.get(id))
@@ -59,14 +58,17 @@ export function createRolloutProjection(rowsById, transcript, renderTurn, publis
   }
 
   function updateModelCalls(changes) {
+    // 统计面板与聊天标题共用同一份调用序列。翻页只更新标题，不触发会话诊断。
+    const next = new Map(modelCalls.getSnapshot())
     for (const [id, suffix] of Object.entries(changes)) {
-      if (!suffix?.length) modelCalls.delete(id)
+      if (!suffix?.length) next.delete(id)
       else {
         const from = suffix[0].index
-        const prefix = modelCalls.get(id)?.slice(0, from) ?? []
-        modelCalls.set(id, prefix.concat(suffix))
+        const prefix = next.get(id)?.slice(0, from) ?? []
+        next.set(id, prefix.concat(suffix))
       }
     }
+    if (Object.keys(changes).length) modelCalls.set(next)
     refreshModelCalls(new Set([...Object.keys(changes), ...pendingRolloutTurns]))
   }
 
@@ -149,7 +151,7 @@ export function createRolloutProjection(rowsById, transcript, renderTurn, publis
       publishRolloutTurns()
     },
     reset() {
-      modelCalls.clear()
+      modelCalls.set(new Map())
       headers.set(new Map())
       updateCancelledToolCalls([])
       updateTurnValues(turnWorkingDirectories)

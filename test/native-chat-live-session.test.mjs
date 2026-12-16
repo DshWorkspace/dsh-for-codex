@@ -483,6 +483,7 @@ test('模型调用标题独立于聊天事件，按响应划分串行与并行�
   const { session, events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
   const send = frame => source().onmessage({ data: JSON.stringify(frame) })
   const headers = () => session.projections.faceOf('codexModelCalls').getSnapshot().get('active')
+  const details = () => session.projections.faceOf('codexCallDetails').getSnapshot()
   const command = (id, startedAtMs, completedAtMs) => ({ id, type: 'commandExecution', command: 'pwd',
     startedAtMs, completedAtMs, status: completedAtMs == null ? 'inProgress' : 'completed' })
   const first = { index: 0, messageId: 'note', reasoningTokens: 23, tools: [{ id: 'one', start: 10, end: 40 }] }
@@ -500,7 +501,14 @@ test('模型调用标题独立于聊天事件，按响应划分串行与并行�
   assert.equal(headers().get('a').mode, 'parallel')
   assert.equal(headers().get('c'), serial)
   const snapshot = events.getSnapshot()
-  await facts([{ index: 2, messageId: answer.id }])
+  const previous = details()
+  const usage = { uncachedInputTokens: 20, cacheReadTokens: 100, outputTokens: 6 }
+  await facts([{ index: 2, messageId: answer.id, usage }])
+  assert.equal(previous.get('active').length, 2)
+  assert.equal(details().get('active').length, 3)
+  assert.equal(details().get('active')[0], previous.get('active')[0])
+  assert.equal(headers().get(answer.id).detail, details().get('active')[2])
+  assert.deepEqual(headers().get(answer.id).detail.usage, usage)
   assert.equal(headers().get(answer.id).number, 3)
   assert.equal(headers().get(answer.id).reasoningTokens, undefined)
   assert.equal(headers().get('c'), serial)
@@ -512,10 +520,12 @@ test('模型调用标题独立于聊天事件，按响应划分串行与并行�
   assert.equal(headers().get('codex:cancelled:cancel').number, 4)
   await facts(null)
   assert.equal(headers(), undefined)
+  assert.equal(details().size, 0)
   await facts([first, second])
   assert.equal(headers().get('a').mode, 'parallel')
   await source().onopen()
   assert.equal(headers(), undefined)
+  assert.equal(details().size, 0)
 })
 
 test('整轮速度按已计时的输出加权，增量替换、回退和重连与已加载的消息窗口无关', async t => {

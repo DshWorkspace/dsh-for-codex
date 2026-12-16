@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict'
+import { appendFile, mkdtemp, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import test from 'node:test'
+import { createRolloutFacts } from '../src/host/rollout-facts.mjs'
+import { equivalentTokens, summarizeEfficiency } from '../src/client/native-chat/efficiency.js'
+
+const line = (type, payload, ms = 0) => JSON.stringify({ type, payload, timestamp: new Date(ms).toISOString() }) + '\n'
+const start = line('event_msg', { type: 'task_started', turn_id: 't' })
+const usage = (response_id, input_tokens = 1000) => line('token_usage_record', {
+  turn_id: 't', response_id, usage: { input_tokens, cached_input_tokens: 700, cache_write_input_tokens: 50,
+    output_tokens: 100, reasoning_output_tokens: 64 },
+})
+const exec = (call_id, input, time) => line('response_item', { type: 'custom_tool_call', name: 'exec', call_id, input }, time)
+const result = (call_id, output, time) => line('response_item', { type: 'custom_tool_call_output', call_id, output }, time)
+
+async function openRollout(t) {
+  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'efficiency-'))
+  t.after(() => rm(dir, { recursive: true }))
+  const path = join(dir, 'session.jsonl')
+  const reader = createRolloutFacts(path, t.signal)
+  return async text => {
+    await appendFile(path, text)
+    return (await reader.read({ changesOnly: true }))?.turnModelCalls?.t
+  }
+}
+
+test('逐次用量拆分后折算，响应去重，压缩或缺记录时不跨窗口求差', async t => {
+  const append = await openRollout(t)
+  const calls = await append(start + usage('one') + usage('one') + usage('two', 1250)
+    + line('compacted', {}) + usage('three', 950)
+    + line('token_usage_record', { turn_id: 't', response_id: 'legacy' }) + usage('four'))
+  assert.deepEqual(calls[0].usage, { uncachedInputTokens: 250, cacheReadTokens: 700, cacheWriteTokens: 50, outputTokens: 100 })
+  assert.equal(equivalentTokens(calls[0].usage), 835)
+  assert.deepEqual(calls.map(call => call.inputDelta), [undefined, 250, undefined, undefined, undefined])
+  const stats = summarizeEfficiency([calls])
+  assert.equal(stats.measured, 4)
+  assert.equal(stats.totals.cacheReadTokens, 2800)
+  assert.equal(equivalentTokens(stats.totals), 3540)
+  assert.equal(await append(line('event_msg', { type: 'thread_rolled_back', num_turns: 1 })), null)
+})
+
+test('空轮询要求同一进程仍运行且仅做轮询，截断按响应去重，回执可以迟到', async t => {
+  const append = await openRollout(t)
+  const poll = "text(await tools.write_stdin({session_id:12,chars:'',yield_time_ms:1000}))"
+  const output = value => ['Script completed\nWall time 5.0 seconds\nOutput:\n', JSON.stringify(value)]
+    .map(text => ({ type: 'input_text', text }))
+  const empty = output({ session_id: 12, output: '' })
+  const first = await append(start + exec('p', poll, 1) + usage('a'))
+  assert.equal(first[0].emptyPoll, undefined)
+  const calls = await append(result('p', empty, 10)
+    + exec('finished', poll, 20) + result('finished', output({ exit_code: 0, output: '' }), 21) + usage('b')
+    + exec('mismatch', poll, 30) + result('mismatch', output({ session_id: 13, output: '' }), 31) + usage('c')
+    + exec('mixed', poll + ';text(await tools.exec_command({cmd:"pwd"}))', 40) + result('mixed', empty, 42) + usage('d')
+    + exec('input', poll.replace("''", "'q'"), 50) + result('input', empty, 51) + usage('e')
+    + exec('text', poll, 60) + result('text', output({ session_id: 12, output: 'progress' }), 61) + usage('f')
+    + exec('cut', 'script', 70) + result('cut', ['Warning: truncated output (original token count: 2000)',
+      '…500 tokens truncated…'].map(text => ({ text })), 71) + usage('g')
+    + line('response_item', { type: 'function_call', call_id: 'direct', name: 'write_stdin', arguments: '{"session_id":12}' })
+    + usage('h') + line('response_item', { type: 'function_call_output', call_id: 'direct',
+      output: 'Process running with session ID 12\nOriginal token count: 0\nOutput:\n' }))
+  const report = summarizeEfficiency([calls])
+  assert.deepEqual(report.polls.map(row => row.call.index), [0, 7])
+  assert.equal(report.pollInput, 1400)
+  assert.deepEqual(report.truncated.map(row => row.call.index), [6])
+  assert.equal(first[0].emptyPoll, undefined)
+  const chunks = ['a', 'b'].map(chunk_id => ({ text: JSON.stringify({ chunk_id, session_id: 12, output: '' }) }))
+  const batch = await append(exec('batch', poll + ';' + poll, 80) + usage('i') + result('batch', chunks, 85))
+  assert.equal(batch[0].executions, 2)
+  assert.equal(batch[0].emptyPoll, undefined)
+  const mixed = await append(exec('early', poll, 90) + result('early', empty, 95)
+    + line('response_item', { type: 'message', role: 'assistant', id: 'status' }) + usage('j'))
+  assert.equal(mixed[0].emptyPoll, undefined)
+})
+
+test('按启动时间归属已执行工具，重复读取保留范围，工作目录不同或失败时不合并', async t => {
+  const append = await openRollout(t)
+  const command = (id, started_at_ms, cmd, cwd = 'file:///work/', exit_code = 0) => line('event_msg', {
+    type: 'item_completed', turn_id: 't', started_at_ms,
+    item: { type: 'CommandExecution', id, command: ['zsh', '-lc', cmd], exit_code, cwd },
+  })
+  const first = await append(start + exec('outer', 'script', 10) + usage('a') + result('outer', 'done', 20)
+    + exec('other', 'script', 30) + usage('b') + result('other', 'done', 40)
+    + command('read', 31, "sed -n '6,14p' './a b.txt'"))
+  assert.equal(first[1].executions, 1)
+  assert.equal(first[1].repeatedReads, undefined)
+  const update = await append(command('late', 12, 'head -n 10 "a b.txt"')
+    + command('copy', 13, 'cat "a b.txt"', '/other') + command('failed', 14, 'cat "a b.txt"', '/work', 1))
+  assert.deepEqual(update.map(call => call.executions), [3, 1])
+  assert.deepEqual(update[1].repeatedReads, [{ path: '/work/a b.txt', range: '6-14', previous: 0, previousRange: '1-10' }])
+  assert.equal(await append(command('late', 12, 'head -n 10 "a b.txt"')), undefined)
+})
+
+test('仅连续至少三次已确认的单工具且每次推理不超过 128 才列作线索，不跨用户轮次', () => {
+  const call = (reasoningTokens, executions = 1) => ({ tools: [{}], executions, reasoningTokens })
+  const a = [call(128), call(0), call(1), call(10), call(129), call(7), call(1), call(0, 2), call(1), call(2)]
+  const b = [call(1), call(0), call(undefined), call(0), call(0, null), call(0)]
+  const report = summarizeEfficiency([a, b])
+  assert.equal(report.runs, 1)
+  assert.deepEqual(report.single.map(row => row.call), a.slice(0, 4))
+  assert.equal(report.measured, 0)
+})

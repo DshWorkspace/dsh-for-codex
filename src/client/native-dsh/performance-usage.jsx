@@ -5,16 +5,19 @@ import { formatTokensPerSecond } from '@deepseek-ai/dsh-client-ui-chat/src/clien
 import { formatExactTokens } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/token-format.ts'
 import pill from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnUsagePanel.module.css'
 import { adaptSlot } from './slot-adapter.js'
+import { Efficiency, efficiencyLabels } from './efficiency.jsx'
 
 const locale = 'codex.performance'
 const dock = 'conversation.composer.dock'
 const labels = {
   zh: {
+    ...efficiencyLabels.zh,
     counts: '{turns} 轮 · {steps} 次调用', turns: '{turns} 轮', duration: '累计轮次耗时',
     ttft: '平均首 Token 延迟', speed: '整轮均速（含工具和等待）', rate: '整轮 {rate}',
     turnDuration: '本轮耗时 {duration}', turnTtft: '首 Token {duration}', turnRate: '整轮均速 {rate}（含工具和等待）',
   },
   en: {
+    ...efficiencyLabels.en,
     counts: '{turns} turns · {steps} calls', turns: '{turns} turns', duration: 'Total turn time',
     ttft: 'Average turn TTFT', speed: 'Turn rate including tools and waits', rate: 'Overall {rate}',
     turnDuration: 'Turn time {duration}', turnTtft: 'TTFT {duration}', turnRate: '{rate} including tools and waits',
@@ -23,7 +26,9 @@ const labels = {
 
 function SessionActivity({ Native, label, useProjection, t, ...props }) {
   const stats = useProjection('codexStats')
-  if (!stats) return null
+  const detailed = props.usePerformanceUsage(mode => mode === 'detailed')
+  const efficiency = detailed && <Efficiency {...{ useProjection, label, t }} />
+  if (!stats) return efficiency
   // 原生组件按模型步骤命名时间字段。只在这个组件内适配整轮读数和文案，
   // 避免其他统计消费者把工具等待算成模型解码时间。
   const display = {
@@ -39,7 +44,10 @@ function SessionActivity({ Native, label, useProjection, t, ...props }) {
     if (key === 'message.tokensPerSecond') return label('rate', { rate: t(key, values) })
     return t(key, values)
   }
-  return <Native {...props} t={activityText} useProjection={key => key === 'sessionStats' ? display : useProjection(key)} />
+  return <>
+    <Native {...props} t={activityText} useProjection={key => key === 'sessionStats' ? display : useProjection(key)} />
+    {efficiency}
+  </>
 }
 
 function SessionUsage({ Native, t, ...props }) {
@@ -76,7 +84,7 @@ function TurnPerformance({ Native, label, node, renderSlot, ...props }) {
   // 原生历史可能比 rollout 更早返回结束时间，也可能是唯一可用的计时来源。
   const durationMs = stats?.durationMs ?? node.location.turn?.end?.data.codexDurationMs
   const timed = durationMs != null || stats?.ttftMs != null
-  if (!detailed || (!timed && !stats?.usage)) return <Native {...props} node={node} renderSlot={renderSlot} />
+  if (!detailed) return <Native {...props} node={node} renderSlot={renderSlot} />
   // 轮次用量没有可靠的逐消息归属。直接交给原生轮尾面板，不伪造助手消息或流片段。
   const usage = stats?.usage
   const view = usage ? { ...node, data: { ...node.data, tokenUsage: usage } } : node
@@ -87,6 +95,7 @@ function TurnPerformance({ Native, label, node, renderSlot, ...props }) {
     return <>{children}
       {timed && <TurnTiming durationMs={durationMs} ttftMs={stats?.ttftMs} usage={usage} label={label} t={props.t} />}
       {!node.data.closing && usage && <TurnUsagePanel usage={usage} t={props.t} />}
+      {turnId && <Efficiency turnId={turnId} useProjection={props.useProjection} label={label} t={props.t} />}
     </>
   }
   return <Native {...props} node={view} renderSlot={renderWithTiming} />

@@ -1,22 +1,21 @@
-import { DisclosureRow, IconSparkleRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { CallDetails, efficiencyLabels } from './efficiency.jsx'
 import { formatDuration } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/StatsPills.tsx'
 import { formatExactTokens } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/token-format.ts'
 import { adaptSlot } from './slot-adapter.js'
 
 const locale = 'codex.modelCalls'
 const labels = {
-  zh: { call: '模型调用 #{number}', reasoning: '推理 {count} tokens', serial: '串行', parallel: '并行', mixed: '部分并行' },
-  en: { call: 'Model call #{number}', reasoning: '{count} reasoning tokens', serial: 'Serial', parallel: 'Parallel', mixed: 'Partly parallel' },
+  zh: { ...efficiencyLabels.zh, reasoning: '推理 {count} tokens', serial: '串行', parallel: '并行', mixed: '部分并行' },
+  en: { ...efficiencyLabels.en, reasoning: '{count} reasoning tokens', serial: 'Serial', parallel: 'Parallel', mixed: 'Partly parallel' },
 }
 
 function ModelCallHeader({ turnId, itemId, useProjection, label, t }) {
   const call = useProjection('codexModelCalls', turns => turns?.get(turnId)?.get(itemId))
   if (!call) return null
-  const title = [label('call', { number: call.number })]
+  const title = [label('callId', { number: call.number })]
   if (call.reasoningTokens != null) title.push(label('reasoning', { count: formatExactTokens(call.reasoningTokens, t) }))
   if (call.mode) title.push(label(call.mode))
-  return <DisclosureRow icon={<IconSparkleRegular />} title={title.join(' · ')}
-    open={false} expandable={false} onToggle={() => {}} />
+  return <CallDetails call={call.detail} title={title.join(' · ')} label={label} t={t} />
 }
 
 /** 复用原生节点本身的折叠和定位。标题晚到时保持工具与正文的组件身份。 */
