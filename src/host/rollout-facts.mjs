@@ -10,7 +10,7 @@ import { recordTokenUsage, recordTurnTiming } from './rollout-usage.mjs'
 import { completeModelExecution, recordModelOutput, recordModelUsage } from './rollout-model-calls.mjs'
 import { recordCompletedTool, updateExecutions } from './rollout-efficiency.mjs'
 import { recordContextItem } from './rollout-context.mjs'
-import { indexImageViews, recordImageView } from './rollout-images.mjs'
+import { indexGeneratedImage, indexImageViews, recordImageView } from './rollout-images.mjs'
 
 const statuses = new Set(['pending', 'in_progress', 'completed'])
 const userCancelled = /^(?:aborted by user(?: after \d[\d.msµnh ]*)?\.?|Wall time: \d+(?:\.\d+)? seconds\r?\naborted by user)\s*$/i
@@ -92,7 +92,7 @@ export function createRolloutFacts(path, signal, threadId, images) {
     if (permission) return { sequence: ++permissionSequence, permission, cwd: settings.cwd, profile: settings.permission_profile }
   }
 
-  function consume(text, filePath) {
+  function consume(text, location) {
     if (!/"(?:task_started|turn_started|task_complete|turn_complete|turn_aborted|thread_rolled_back|thread_goal_(?:updated|cleared)|item_completed|plan_update|token_count|token_usage_record|thread_settings_applied|turn_context|response_item|compacted)"/.test(text)) return
     let record
     try { record = JSON.parse(text) } catch { return }
@@ -140,6 +140,9 @@ export function createRolloutFacts(path, signal, threadId, images) {
       if (value?.type === 'item_completed') {
         const owner = value.turn_id ? turns.findLast(turn => turn.id === value.turn_id) : turns.at(-1)
         if (recordCompletedTool(owner, value)) pendingTurns.set(owner.id, owner)
+        if (images && indexGeneratedImage(images, owner, value, location)) {
+          pendingTurns.set(owner.id, owner)
+        }
       }
       if (value?.type === 'task_started' || value?.type === 'turn_started') {
         if (!value.turn_id || turns.at(-1)?.id !== value.turn_id) {
@@ -249,7 +252,6 @@ export function createRolloutFacts(path, signal, threadId, images) {
       }
       if (call?.views?.length) {
         const turn = currentTurn()
-        const location = { path: filePath, start: lineStart, end: lineStart + Buffer.byteLength(text) - 1 }
         if (indexImageViews(images, turn, call, value, location)) pendingTurns.set(turn.id, turn)
       }
       if (call?.goalCall) {
@@ -405,8 +407,9 @@ export function createRolloutFacts(path, signal, threadId, images) {
           line = lines.pop()
           // UTF-8 中文路径的字符数与字节数不同。半行保留到下一批才推进起点。
           for (const text of lines) {
-            consume(text, filePath)
-            if (images) lineStart += Buffer.byteLength(text) + 1
+            const end = lineStart + (images ? Buffer.byteLength(text) : 0)
+            consume(text, images && { path: filePath, start: lineStart, end: end - 1 })
+            if (images) lineStart = end + 1
           }
         }
       }

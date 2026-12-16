@@ -289,6 +289,34 @@ test('图片生成保留修订提示词和参考图，真实返回与失败原�
   assert.deepEqual(JSON.parse(failed.content[0].text), failure)
 })
 
+test('仅原生生成成功的图片带预览引用，工具事件不携带生成图字节', () => {
+  const result = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ'
+  const item = { type: 'imageGeneration', id: 'image', status: 'completed', result, generationId: 'generated',
+    savedPath: 'tree.png', imageMetadata: { width: 1 } }
+  const entries = projectCodexTurns([turn('generate', [
+    item,
+    { ...item, id: 'inline', savedPath: undefined },
+    { ...item, id: 'file', result: '' },
+    { ...item, id: 'failed', status: 'failed', failure: { type: 'usageLimitExceeded' } },
+    { type: 'imageGeneration', id: 'ref', status: 'completed', fileId: 'opaque' },
+    { type: 'mcpToolCall', id: 'other', tool: 'imageGeneration', status: 'completed', result: 'text' },
+  ])], { turnWorkingDirectories: { generate: '/repo' } })
+  assert.ok(!JSON.stringify(entries).includes(result))
+  assert.equal(types(entries, 'tool/call')[0].data.name, 'imageGeneration')
+  const [image, inline, file, failed, ref, other] = types(entries, 'tool/result').map(event => event.data)
+  assert.deepEqual(image.meta, { codexImageGeneration: 'generate', codexImageView: null, path: '/repo/tree.png' })
+  assert.deepEqual(JSON.parse(image.message.content[0].text), {
+    generationId: 'generated', savedPath: 'tree.png', imageMetadata: { width: 1 },
+  })
+  assert.equal(inline.meta.codexImageGeneration, 'generate')
+  assert.equal(inline.meta.path, undefined)
+  assert.deepEqual(file.meta, image.meta)
+  assert.equal(failed.meta, undefined)
+  assert.equal(ref.meta, undefined)
+  assert.equal(other.meta, undefined)
+  assert.equal(other.message.content[0].text, 'text')
+})
+
 test('MCP 和动态工具保留自带参数，空结果不会变成完整事件', () => {
   const entries = projectCodexTurns([turn('tools', [
     { id: 'mcp', type: 'mcpToolCall', tool: 'sleep', arguments: { seconds: 2 }, durationMs: 2100,

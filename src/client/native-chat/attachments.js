@@ -1,4 +1,5 @@
 import { fileMediaUrl } from '@deepseek-ai/dsh-util-workspace-path'
+import { generatedImageUrl } from '../../shared/composer-images.js'
 
 /** 由原生消息及其内容位置得到当前会话内稳定的附件 ID。 */
 export function inlineAttachmentId(itemId, index) {
@@ -13,9 +14,10 @@ async function imageDimensions(url) {
 }
 
 /** 工具行与原图预览共享同一份图片。历史引用过期或图片损坏时再尝试同源文件。 */
-export async function readImageView(base, path, imageId, signal) {
+export async function readImageView(base, path, imageId, signal, generated) {
   const saved = imageId && new URL('api/codex/image-view?' + new URLSearchParams({ id: imageId }), base)
-  for (const source of [saved, fileMediaUrl(base, path)]) {
+  const file = path && fileMediaUrl(base, path)
+  for (const source of [generatedImageUrl(generated), saved, file]) {
     if (signal.aborted) break
     if (!source) continue
     let url
@@ -31,8 +33,9 @@ export async function readImageView(base, path, imageId, signal) {
       const ordered = response.headers.get('x-codex-image-match') === 'order'
       return {
         url,
-        source: source === saved ? ordered ? 'order' : 'single' : 'file',
-        attachment: { attachmentId: url, name: path.split(/[/\\]/).at(-1), mediaType: blob.type, bytes: blob.size, ...dimensions },
+        source: source === file ? 'file' : ordered ? 'order' : 'single',
+        attachment: { attachmentId: url, name: path?.split(/[/\\]/).at(-1) ?? `image.${blob.type.split('/')[1]}`,
+          mediaType: blob.type, bytes: blob.size, ...dimensions },
         loadImage: async () => url,
       }
     } catch {

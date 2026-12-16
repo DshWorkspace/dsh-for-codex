@@ -559,6 +559,8 @@ test('Markdown 导出用原生分页读取归档会话的全部已保存内容',
       data: [{ id: 'older', status: 'completed', items: [
         { type: 'userMessage', id: 'question', startedAtMs: 1, content: [{ type: 'text', text: '最早的问题' }, { type: 'image', url: 'data:image/png;base64,AA==' }] },
         { type: 'commandExecution', id: 'command', command: 'git status', startedAtMs: 2, status: 'completed', aggregatedOutput: 'working tree clean' },
+        { type: 'imageGeneration', id: 'image', status: 'completed', revisedPrompt: '画一棵树',
+          result: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ', savedPath: '/repo/tree.png' },
       ] }], nextCursor: null,
     } : {
       data: [{ id: 'newer', status: 'inProgress', items: [{ type: 'agentMessage', id: 'answer', text: '最近的回复\n\n```js\nconst x = 1\n```' }] }],
@@ -585,7 +587,8 @@ test('Markdown 导出用原生分页读取归档会话的全部已保存内容',
   assert.match(markdown, /^# 仓库整理\n/)
   assert.match(markdown, /最早的问题[\s\S]+图片附件[\s\S]+git status[\s\S]+working tree clean[\s\S]+aborted by user[\s\S]+最近的回复/)
   assert.match(markdown, /```js\nconst x = 1\n```/)
-  assert.doesNotMatch(markdown, /base64/)
+  assert.match(markdown, /imageGeneration[\s\S]+画一棵树[\s\S]+tree\.png/)
+  assert.doesNotMatch(markdown, /base64|iVBORw0KGgo/)
   assert.deepEqual(messages.filter(({ method }) => method.startsWith('thread/')).map(({ method }) => method),
     ['thread/read', 'thread/turns/list', 'thread/turns/list'])
   assert.deepEqual(messages.filter(({ method }) => method === 'thread/turns/list').map(({ params }) => params.cursor),
@@ -4274,13 +4277,25 @@ test('查看图片按同一调用中的顺序点读，追加、回退和断开�
   assert.equal(b.headers.get('x-codex-image-match'), 'order')
   assert.deepEqual(Buffer.from(await b.arrayBuffer()), second)
   assert.deepEqual(Buffer.from(await (await read(refs.a)).arrayBuffer()), first)
-  await appendFile(path, end('single', png))
+  const generated = { type: 'Extension', kind: 'image_gen.generation', status: 'completed', id: 'generated',
+    result: first.toString('base64'), savedPath: '/图.png' }
+  await appendFile(path, end('single', png)
+    + event('item_completed', { item: { ...generated, id: 'failed', status: 'failed' } })
+    + event('item_completed', { item: { ...generated, id: 'unrelated', kind: 'web.search' } })
+    + event('item_completed', { turn_id: 'other', item: { ...generated, id: 'wrong' } })
+    + event('item_completed', { item: generated }))
   const next = (await frame()).turnImageViews.round
+  assert.deepEqual(Object.keys(next), ['a', 'b', 'c', 'generated'])
+  const image = await read(next.generated)
+  assert.equal(image.headers.get('content-type'), 'image/png')
+  assert.equal(image.headers.get('x-codex-image-match'), 'single')
+  assert.deepEqual(Buffer.from(await image.arrayBuffer()), first)
   assert.equal(next.b, refs.b)
   assert.equal((await read(next.c)).headers.get('x-codex-image-match'), 'single')
   await appendFile(path, event('thread_rolled_back', { num_turns: 1 }))
   assert.deepEqual((await frame()).turnImageViews, { round: null })
   assert.equal((await read(next.c)).status, 404)
+  assert.equal((await read(next.generated)).status, 404)
   await appendFile(path, event('task_started') + start('again') + view('a') + end('again', gif))
   const again = (await frame()).turnImageViews.round.a
   assert.equal((await read(again)).status, 200)

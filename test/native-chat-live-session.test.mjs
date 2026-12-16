@@ -1317,6 +1317,25 @@ test('查看图片先用轮次路径，工具返回后补齐已加载行的预�
   assert.equal(result().meta.codexImageView, null)
 })
 
+test('图片生成按原生轮次和条目找图，完成通知缺图时接收迟到的会话引用', async t => {
+  const source = mockTransport(t)
+  const history = createCodexHistory({ effect() {} }, { id: 'thread' })
+  const emit = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const item = { type: 'imageGeneration', status: 'completed', id: 'a', result: 'iVBORw0KGgo=' }
+  const current = turn('current', 'inProgress', [item, { ...item, id: 'b', result: '', status: 'inProgress' }])
+  const results = () => history.events.getSnapshot().entries.filter(({ event }) => event.type === 'tool/result')
+  await emit({ type: 'snapshot', page: { data: [current] }, mode: 'live' })
+  assert.equal(results().length, 1)
+  assert.equal(history.session.generatedImage('current', 'a'), item.result)
+  assert.equal(history.session.generatedImage('other', 'a'), undefined)
+  await emit({ type: 'change', turn: { id: 'current' }, items: [{ ...item, id: 'b', result: '' }] })
+  assert.equal(results()[1].event.data.meta, undefined)
+  await emit({ type: 'rollout-facts', turnImageViews: { current: { b: 'saved' } } })
+  assert.equal(results()[1].event.data.meta.codexImageView, 'saved')
+  assert.equal(results()[0].event.data.meta.codexImageView, null)
+  assert.ok(!JSON.stringify(results()).includes(item.result))
+})
+
 test('目录增量保留其他轮次的文件引用，删除与重连清除旧目录', async t => {
   const source = mockTransport(t)
   const history = createCodexHistory({ effect() {} }, { id: 'thread' })

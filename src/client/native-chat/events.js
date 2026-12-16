@@ -326,7 +326,7 @@ function turnEvents(turn, number, {
     }
 
     const { name, args, output, meta, isError } = replies ? projectQuestionReply(replies, item.clientId)
-      : projectTool(item, cwd, turnImageViews?.[turn.id]?.[item.id])
+      : projectTool(item, cwd, turnImageViews?.[turn.id]?.[item.id], turn.id)
     emit('tool/call', start, { ...coordinates(), callId: item.id, name, arguments: JSON.stringify(args) })
     if (item.status === 'inProgress') return
     emit('tool/result', end, {

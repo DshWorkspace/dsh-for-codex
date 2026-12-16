@@ -1142,6 +1142,10 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       },
       projections: { faceOf: key => projections.get(key) ?? emptyProjection },
       queuedImageUrl,
+      // 从现有原生记录取图，回退或替换历史时无需维护第二份图片缓存。
+      generatedImage(turnId, itemId) {
+        return transcript.getTurn(turnId)?.items.find(item => item.id === itemId && item.type === 'imageGeneration')?.result
+      },
       async readAttachment({ attachmentId }) {
         const value = attachments.get(attachmentId)
         return value

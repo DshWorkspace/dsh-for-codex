@@ -87,6 +87,39 @@ test('预览优先读取会话，解码失败回到当前文件，收起时释�
   for (const url of decoded) assert.equal(resolveObjectURL(url), undefined)
 })
 
+test('生成图可独立于路径预览，损坏时回到同源文件，不请求外部结果地址', async t => {
+  const originalImage = globalThis.Image
+  globalThis.Image = class {
+    naturalWidth = 1
+    naturalHeight = 1
+    async decode() {
+      if (resolveObjectURL(this.src).size < 10) throw new Error('无法解码')
+    }
+  }
+  t.after(() => { globalThis.Image = originalImage })
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='
+  const fetch = globalThis.fetch
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (String(url).startsWith('data:')) return fetch(url)
+    requests.push(String(url))
+    return new Response(Buffer.from(png, 'base64'), { headers: { 'content-type': 'image/png' } })
+  })
+  const controller = new AbortController()
+  const preview = (result, file) => readImageView('http://localhost/', file, null, controller.signal, result)
+  const image = await preview(png)
+  assert.equal(image.source, 'single')
+  assert.equal(image.attachment.name, 'image.png')
+  assert.deepEqual(Buffer.from(await resolveObjectURL(image.url).arrayBuffer()), Buffer.from(png, 'base64'))
+  assert.equal((await preview('data:image/png;base64,' + png, '/tree.png')).source, 'single')
+  assert.equal(await preview('https://example.invalid/external.png'), null)
+  assert.deepEqual(requests, [])
+  assert.equal((await preview('iVBORw0KGgo=', '/tree.png')).source, 'file')
+  assert.deepEqual(requests, ['http://localhost/api/file?path=%2Ftree.png'])
+  controller.abort()
+  assert.equal(resolveObjectURL(image.url), undefined)
+})
+
 test('inline images back DSH attachments with the native bytes and leave other attachment types alone', async t => {
   const source = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=='
   const originalImage = globalThis.Image

@@ -93,17 +93,20 @@ function webSearch({ query, action, results }) {
   return { name: 'web_search', args, output: results }
 }
 
-function imageGeneration(item) {
+function imageGeneration(item, cwd, imageId, turnId) {
   const { revisedPrompt, inputImages, transparentBackground, failure, fileId, savedPath, generationId, imageMetadata } = item
+  // result 是图片本身。工具事件只携带定位信息，展开时再从当前会话取原图。
+  const preview = item.status === 'completed' && !failure && (item.result || imageId || savedPath)
   return {
     name: item.type,
     args: { revisedPrompt: revisedPrompt ?? undefined, inputImages, transparentBackground },
-    output: failure ?? item.result ?? { fileId, savedPath, generationId: generationId ?? undefined, imageMetadata },
+    output: failure ?? { fileId, savedPath, generationId: generationId ?? undefined, imageMetadata },
+    meta: preview ? { codexImageGeneration: turnId, codexImageView: imageId ?? null, path: scopeTurnFile(savedPath, cwd) } : undefined,
   }
 }
 
 /** 按原生类型分开读取参数和返回值，避免把整条记录当作工具输出。 */
-function toolFields(item, cwd, imageId) {
+function toolFields(item, cwd, imageId, turnId) {
   switch (item.type) {
     case 'cancelledToolCall':
       return { name: item.name, args: { input: item.input }, output: item.output, isError: true }
@@ -123,7 +126,7 @@ function toolFields(item, cwd, imageId) {
     case 'webSearch':
       return webSearch(item)
     case 'imageGeneration':
-      return imageGeneration(item)
+      return imageGeneration(item, cwd, imageId, turnId)
     case 'collabAgentToolCall':
       return collaboration(item)
     case 'hookPrompt':
@@ -138,8 +141,8 @@ function toolFields(item, cwd, imageId) {
 }
 
 /** 将原生命令、文件变更和工具输出交给 DSH 已注册的工具行。 */
-export function projectTool(item, cwd, imageId) {
-  const { name, args, output, meta, isError } = toolFields(item, cwd, imageId)
+export function projectTool(item, cwd, imageId, turnId) {
+  const { name, args, output, meta, isError } = toolFields(item, cwd, imageId, turnId)
   return {
     name, args, meta,
     output: output == null ? '' : typeof output === 'string' ? output : JSON.stringify(output, null, 2),

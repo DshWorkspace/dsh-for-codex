@@ -13,3 +13,14 @@ export function isComposerImageUrl(url) {
   const data = url.slice(header[0].length)
   return data.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(data)
 }
+
+/** Codex 生成结果通常是没有媒体类型的 Base64。只接受可在 DSH 预览的内嵌图片。 */
+export function generatedImageUrl(result) {
+  if (typeof result !== 'string' || !result) return
+  if (isComposerImageUrl(result)) return result
+  const type = result.startsWith('iVBORw0KGgo') ? 'png' : result.startsWith('/9j/') ? 'jpeg'
+    : result.startsWith('UklGR') ? 'webp' : result.startsWith('R0lGOD') ? 'gif' : undefined
+  if (!type) return
+  const url = `data:image/${type};base64,${result}`
+  if (isComposerImageUrl(url)) return url
+}
