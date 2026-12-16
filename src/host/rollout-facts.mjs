@@ -8,6 +8,7 @@ import { goalCommandObjective } from '../shared/user-input.js'
 import { goalCompletion } from '../shared/goal-completion.js'
 import { recordTokenUsage, recordTurnTiming } from './rollout-usage.mjs'
 import { recordContextItem } from './rollout-context.mjs'
+import { indexImageViews, recordImageView } from './rollout-images.mjs'
 
 const statuses = new Set(['pending', 'in_progress', 'completed'])
 const userCancelled = /^(?:aborted by user(?: after \d[\d.msµnh ]*)?\.?|Wall time: \d+(?:\.\d+)? seconds\r?\naborted by user)\s*$/i
@@ -42,16 +43,18 @@ function displayPermission(recorded, turn) {
 }
 
 /** 仅消费 Codex 原生 rollout 中已落盘的结构化事实。后续读取从上次字节位置继续。 */
-export function createRolloutFacts(path, signal, threadId) {
+export function createRolloutFacts(path, signal, threadId, images) {
   if (!path || !isAbsolute(path)) return undefined
   const pendingPlans = new Map()
   const pendingToolCalls = new Map()
   const pendingTurns = new Map()
   const turnDirectories = new Map()
   const turnStats = new Map()
+  const turnImageViews = new Map()
   let rebuildTurns = false
   let turns = []
   let offset = 0
+  let lineStart = 0
   let line = ''
   let decoder = new StringDecoder('utf8')
   let identity
@@ -68,6 +71,14 @@ export function createRolloutFacts(path, signal, threadId) {
   const pending = new Set()
   let queue = Promise.resolve()
 
+  function forgetImages(removed) {
+    if (!images) return
+    for (const turn of removed) {
+      if (turn.imageViews) for (const key of Object.values(turn.imageViews)) images.delete(key)
+    }
+  }
+  if (images) signal.addEventListener('abort', () => forgetImages(turns), { once: true })
+
   function currentTurn() {
     if (!turns.length) turns.push({ context: {} })
     return turns.at(-1)
@@ -78,8 +89,8 @@ export function createRolloutFacts(path, signal, threadId) {
     if (permission) return { sequence: ++permissionSequence, permission, cwd: settings.cwd, profile: settings.permission_profile }
   }
 
-  function consume(text) {
-    if (!/"(?:task_started|turn_started|task_complete|turn_complete|turn_aborted|thread_rolled_back|thread_goal_(?:updated|cleared)|UserMessage|plan_update|token_count|thread_settings_applied|turn_context|response_item|compacted)"/.test(text)) return
+  function consume(text, filePath) {
+    if (!/"(?:task_started|turn_started|task_complete|turn_complete|turn_aborted|thread_rolled_back|thread_goal_(?:updated|cleared)|UserMessage|ImageView|plan_update|token_count|thread_settings_applied|turn_context|response_item|compacted)"/.test(text)) return
     let record
     try { record = JSON.parse(text) } catch { return }
     const value = record.payload
@@ -136,7 +147,7 @@ export function createRolloutFacts(path, signal, threadId) {
           pendingTurns.set(turn.id, turn)
         }
       } else if (value?.type === 'thread_rolled_back' && Number.isSafeInteger(value.num_turns) && value.num_turns > 0) {
-        turns.splice(Math.max(0, turns.length - value.num_turns))
+        forgetImages(turns.splice(Math.max(0, turns.length - value.num_turns)))
         pendingPlans.clear()
         pendingToolCalls.clear()
         pendingGoalInput = undefined
@@ -152,6 +163,8 @@ export function createRolloutFacts(path, signal, threadId) {
         recordedGoal = objective && { objective, createdAt: goal.createdAt }
       } else if (value?.type === 'thread_goal_cleared' && value.threadId === threadId) {
         recordedGoal = pendingGoalInput = undefined
+      } else if (images && value?.type === 'item_completed' && value.item?.type === 'ImageView') {
+        if (value.turn_id === currentTurn().id) recordImageView(pendingToolCalls, value.item.id)
       } else if (value?.type === 'item_completed' && value.item?.type === 'UserMessage') {
         const objective = goalCommandObjective(value.item.content)
         const turn = turns.findLast(turn => turn.id === value.turn_id)
@@ -205,13 +218,18 @@ export function createRolloutFacts(path, signal, threadId) {
       : value.type === 'custom_tool_call' && value.name === 'exec'
         ? value.input?.match(/\btools\.(create_goal|update_goal)\s*\(/u)?.[1] : undefined
     const input = value.type === 'custom_tool_call' && value.name === 'exec' ? value.input
-      : value.type === 'function_call' && (goalCall || ['exec_command', 'shell_command'].includes(value.name)) ? value.arguments : undefined
+      : value.type === 'function_call' && (goalCall || ['exec_command', 'shell_command', 'view_image'].includes(value.name)) ? value.arguments : undefined
     if (typeof input === 'string' && currentTurn().id) {
       pendingToolCalls.set(value.call_id, { id: value.call_id, name: value.name, input, startedAtMs: Date.parse(record.timestamp),
         ...(goalCall && { goalCall }) })
     } else if (value.type === 'custom_tool_call_output' || value.type === 'function_call_output') {
       const call = pendingToolCalls.get(value.call_id)
       pendingToolCalls.delete(value.call_id)
+      if (call?.views?.length) {
+        const turn = currentTurn()
+        const location = { path: filePath, start: lineStart, end: lineStart + Buffer.byteLength(text) - 1 }
+        if (indexImageViews(images, turn, call, value, location)) pendingTurns.set(turn.id, turn)
+      }
       if (call?.goalCall) {
         // 桌面端可能在收到达成通知后清除目标。工具回执仍保存在原生轮次中。
         const turn = currentTurn()
@@ -232,7 +250,7 @@ export function createRolloutFacts(path, signal, threadId) {
         // 有些请求在执行前取消，Codex 只保留这对原始调用和返回，常规轮次没有工具项。
         const turn = currentTurn()
         turn.cancelledToolCalls ??= []
-        const { goalCall, ...execution } = call
+        const { goalCall, views, ...execution } = call
         turn.cancelledToolCalls.push({ ...execution, output: value.output, completedAtMs: Date.parse(record.timestamp) })
         pending.add('cancelledToolCalls')
       }
@@ -296,11 +314,13 @@ export function createRolloutFacts(path, signal, threadId) {
       pendingTurns.clear()
       for (const id of turnDirectories.keys()) pendingTurns.set(id, null)
       for (const id of turnStats.keys()) pendingTurns.set(id, null)
+      for (const id of turnImageViews.keys()) pendingTurns.set(id, null)
       for (const turn of turns) if (turn.id) pendingTurns.set(turn.id, turn)
       rebuildTurns = false
     }
     // 常规追加只核对涉及的轮次。回退和换文件时才重建，向客户端显式发送已删除的键。
-    for (const [key, field, saved] of [['turnWorkingDirectories', 'cwd', turnDirectories], ['turnStats', 'stats', turnStats]]) {
+    for (const [key, field, saved] of [['turnWorkingDirectories', 'cwd', turnDirectories], ['turnStats', 'stats', turnStats],
+      ['turnImageViews', 'imageViews', turnImageViews]]) {
       const updates = []
       for (const [id, turn] of pendingTurns) {
         const value = turn?.[field]
@@ -332,10 +352,11 @@ export function createRolloutFacts(path, signal, threadId) {
         recordedGoal = pendingGoalInput = undefined
         followsOwner = false
         permissionSequence = 0
+        forgetImages(turns)
         turns = []
         pendingPlans.clear()
         pendingToolCalls.clear()
-        offset = 0
+        offset = lineStart = 0
         line = ''
         decoder = new StringDecoder('utf8')
       }
@@ -344,7 +365,11 @@ export function createRolloutFacts(path, signal, threadId) {
           offset += chunk.length
           const lines = (line + decoder.write(chunk)).split('\n')
           line = lines.pop()
-          for (const text of lines) consume(text)
+          // UTF-8 中文路径的字符数与字节数不同。半行保留到下一批才推进起点。
+          for (const text of lines) {
+            consume(text, filePath)
+            if (images) lineStart += Buffer.byteLength(text) + 1
+          }
         }
       }
       // 每种记录只标记自己影响的字段。上下文用量变动时无需遍历旧轮次或序列化其元数据。
@@ -362,6 +387,7 @@ export function createRolloutFacts(path, signal, threadId) {
       return changesOnly ? changes : {
         ...previous, ...(turnDirectories.size && { turnWorkingDirectories: Object.fromEntries(turnDirectories) }),
         ...(turnStats.size && { turnStats: Object.fromEntries(turnStats) }),
+        ...(turnImageViews.size && { turnImageViews: Object.fromEntries(turnImageViews) }),
       }
     } finally {
       await file.close()

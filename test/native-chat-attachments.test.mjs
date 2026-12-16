@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
+import { resolveObjectURL } from 'node:buffer'
 import test from 'node:test'
-import { readInlineCodexAttachments } from '../src/client/native-chat/attachments.js'
+import { readImageView, readInlineCodexAttachments } from '../src/client/native-chat/attachments.js'
 import { projectCodexTurns } from '../src/client/native-chat/events.js'
 import { fileAttachmentInput } from '../src/shared/file-attachments.js'
 import { replaceUserInputText, userInputText } from '../src/shared/user-input.js'
@@ -43,6 +44,47 @@ test('legacy history may join text and attachment spans into one UTF-8 buffer', 
     { type: 'text', text: before }, { type: 'file', attachment: file },
     { type: 'text', text: between }, { type: 'file', attachment: { ...file, name: 'alias.txt' } },
   ])
+})
+
+test('预览优先读取会话，解码失败回到当前文件，收起时释放图片', async t => {
+  const originalImage = globalThis.Image
+  const decoded = []
+  globalThis.Image = class {
+    naturalWidth = 2
+    naturalHeight = 3
+    async decode() {
+      decoded.push(this.src)
+      if (await resolveObjectURL(this.src).text() === 'broken') throw new Error('无法解码')
+    }
+  }
+  t.after(() => { globalThis.Image = originalImage })
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async url => {
+    const { pathname, searchParams } = new URL(url)
+    requests.push([pathname, searchParams.get('id') ?? searchParams.get('path')])
+    if (searchParams.get('path') === '/removed.png') return new Response(null, { status: 404 })
+    return new Response(searchParams.get('id') ?? 'disk', { headers: {
+      'content-type': 'image/png', ...(searchParams.has('id') && { 'x-codex-image-match': 'order' }),
+    } })
+  })
+  const path = '/project/图 #1.png'
+  const controller = new AbortController()
+  const preview = (id, file = path) => readImageView('http://localhost/prefix/', file, id, controller.signal)
+  const saved = await preview('saved')
+  assert.equal(saved.source, 'order')
+  assert.equal(await resolveObjectURL(await saved.loadImage()).text(), 'saved')
+  assert.equal(saved.attachment.name, '图 #1.png')
+  assert.deepEqual(requests, [['/prefix/api/codex/image-view', 'saved']])
+  const current = await preview('broken')
+  assert.equal(current.source, 'file')
+  assert.equal(current.attachment.bytes, 4)
+  assert.equal(await resolveObjectURL(await current.loadImage()).text(), 'disk')
+  assert.equal(resolveObjectURL(decoded[1]), undefined)
+  assert.equal(await preview(null, '/removed.png'), null)
+  assert.deepEqual(requests.slice(1), [['/prefix/api/codex/image-view', 'broken'],
+    ['/prefix/api/file', path], ['/prefix/api/file', '/removed.png']])
+  controller.abort()
+  for (const url of decoded) assert.equal(resolveObjectURL(url), undefined)
 })
 
 test('inline images back DSH attachments with the native bytes and leave other attachment types alone', async t => {

@@ -181,7 +181,7 @@ function mergeCancelledToolCalls(items, cancelled, firstChanged, previous) {
 }
 
 function turnEvents(turn, number, {
-  provider = 'codex', model = '', createdAt, attachments, cancelledToolCalls, turnWorkingDirectories,
+  provider = 'codex', model = '', createdAt, attachments, cancelledToolCalls, turnWorkingDirectories, turnImageViews,
   goalInputs, goalCompletions, renderMarkdown = renderChatMarkdown, liveTurns, fileThreadId, previews,
 }, firstChanged = 0) {
   const source = { kind: 'model', provider, model }
@@ -325,7 +325,8 @@ function turnEvents(turn, number, {
       return
     }
 
-    const { name, args, output, meta, isError } = replies ? projectQuestionReply(replies, item.clientId) : projectTool(item, cwd)
+    const { name, args, output, meta, isError } = replies ? projectQuestionReply(replies, item.clientId)
+      : projectTool(item, cwd, turnImageViews?.[turn.id]?.[item.id])
     emit('tool/call', start, { ...coordinates(), callId: item.id, name, arguments: JSON.stringify(args) })
     if (item.status === 'inProgress') return
     emit('tool/result', end, {

@@ -1216,6 +1216,22 @@ test('取消的原始调用能补入已载入的历史轮次，并随原生回�
   assert.equal(history.events.getSnapshot().entries.some(({ event }) => event.type === 'tool/result'), false)
 })
 
+test('查看图片先用轮次路径，工具返回后补齐已加载行的预览引用，重连清除旧引用', async t => {
+  const source = mockTransport(t)
+  const history = createCodexHistory({ effect() {} }, { id: 'thread' })
+  const emit = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const current = turn('current', 'inProgress', [{ type: 'imageView', path: '图 1.png', id: 'a' }])
+  const result = () => history.events.getSnapshot().entries.find(({ event }) => event.type === 'tool/result').event.data
+  await emit({ type: 'snapshot', page: { data: [current] }, mode: 'live' })
+  await emit({ type: 'rollout-facts', turnWorkingDirectories: { current: '/repo' } })
+  assert.deepEqual(result().meta, { path: '/repo/图 1.png', codexImageView: null })
+  await emit({ type: 'rollout-facts', turnImageViews: { current: { a: 'preview' } } })
+  assert.deepEqual(result().meta, { path: '/repo/图 1.png', codexImageView: 'preview' })
+  assert.deepEqual(result().message.content, [{ type: 'text', text: '' }])
+  await source().onopen()
+  assert.equal(result().meta.codexImageView, null)
+})
+
 test('目录增量保留其他轮次的文件引用，删除与重连清除旧目录', async t => {
   const source = mockTransport(t)
   const history = createCodexHistory({ effect() {} }, { id: 'thread' })

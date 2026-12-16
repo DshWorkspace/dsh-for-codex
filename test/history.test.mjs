@@ -4231,6 +4231,63 @@ test('只读 SSE 在原生历史变更后推送增量和状态，且不恢复线
   await fixture.clientClosed
 })
 
+test('查看图片按同一调用中的顺序点读，追加、回退和断开时更新可用引用', { timeout: 6000 }, async t => {
+  const turn = { id: 'round', status: 'inProgress', items: [] }
+  const fixture = await fakeCodex(t, {
+    'thread/read': () => ({ result: { thread: { id: 'thread', name: '图片测试', historyMode: 'paginated',
+      status: { type: 'active' }, path } } }),
+    'thread/turns/list': () => ({ result: { data: [turn] } }),
+    'thread/items/list': () => ({ result: { data: [] } }),
+  })
+  const path = join(fixture.directory, 'native.jsonl')
+  using db = openHistoryProjection(fixture.directory)
+  db.prepare('INSERT INTO thread_history_projection_state VALUES (?, ?, ?)').run('thread', 1, 1)
+  const line = (type, payload) => JSON.stringify({ type, payload }) + '\n'
+  const event = (type, fields) => line('event_msg', { type, turn_id: turn.id, ...fields })
+  const start = call_id => line('response_item', { type: 'custom_tool_call', name: 'exec', input: '查看图片', call_id })
+  const view = id => event('item_completed', { item: { type: 'ImageView', id, path: 'file:///same.png' } })
+  const first = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64')
+  const second = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64')
+  const png = { type: 'input_image', image_url: 'data:image/png;base64,' + first.toString('base64') }
+  const gif = { type: 'input_image', image_url: 'data:image/gif;base64,' + second.toString('base64') }
+  const end = (call_id, ...output) => line('response_item', { type: 'custom_tool_call_output', call_id, output })
+  await writeFile(path, event('task_started') + line('turn_context', { turn_id: turn.id, cwd: '/repo' })
+    + start('mismatch') + view('discard') + end('mismatch', png, gif)
+    + start('left') + start('right') + view('ambiguous') + end('left', png) + end('right', gif)
+    + start('cross') + view('wrong-turn') + line('response_item', { type: 'custom_tool_call_output', call_id: 'cross',
+      internal_chat_message_metadata_passthrough: { turn_id: 'other' }, output: [gif] })
+    + start('batch') + view('a') + view('b') + end('batch', png, { type: 'input_text', text: '说明'.repeat(20_000) }, gif)
+    + start('single') + view('c'))
+  const reader = (await fixture.get('/api/codex/watch?threadId=thread')).body.getReader()
+  t.after(() => reader.cancel())
+  const frame = async () => JSON.parse(new TextDecoder().decode((await reader.read()).value).slice(6))
+  const read = id => fixture.get('/api/codex/image-view?id=' + id)
+  assert.equal((await frame()).type, 'snapshot')
+  const initial = await frame()
+  assert.ok(initial.turnImageViews?.round)
+  const refs = initial.turnImageViews.round
+  assert.deepEqual(Object.keys(refs), ['a', 'b'])
+  assert.ok(Buffer.byteLength(JSON.stringify(initial)) < 500)
+  const b = await read(refs.b)
+  assert.equal(b.headers.get('content-type'), 'image/gif')
+  assert.equal(b.headers.get('cache-control'), 'no-store')
+  assert.equal(b.headers.get('x-codex-image-match'), 'order')
+  assert.deepEqual(Buffer.from(await b.arrayBuffer()), second)
+  assert.deepEqual(Buffer.from(await (await read(refs.a)).arrayBuffer()), first)
+  await appendFile(path, end('single', png))
+  const next = (await frame()).turnImageViews.round
+  assert.equal(next.b, refs.b)
+  assert.equal((await read(next.c)).headers.get('x-codex-image-match'), 'single')
+  await appendFile(path, event('thread_rolled_back', { num_turns: 1 }))
+  assert.deepEqual((await frame()).turnImageViews, { round: null })
+  assert.equal((await read(next.c)).status, 404)
+  await appendFile(path, event('task_started') + start('again') + view('a') + end('again', gif))
+  const again = (await frame()).turnImageViews.round.a
+  assert.equal((await read(again)).status, 200)
+  await reader.cancel()
+  assert.equal((await read(again)).status, 404)
+})
+
 test('分页历史 WAL 只唤醒检查点变动的会话，rollout 单独推送变化字段', { timeout: 5000 }, async t => {
   const threads = ['first', 'second', 'third']
   const turn = { id: 'round', status: 'completed', items: [] }

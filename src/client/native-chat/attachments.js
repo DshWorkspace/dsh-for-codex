@@ -1,6 +1,44 @@
+import { fileMediaUrl } from '@deepseek-ai/dsh-util-workspace-path'
+
 /** 由原生消息及其内容位置得到当前会话内稳定的附件 ID。 */
 export function inlineAttachmentId(itemId, index) {
   return `codex:${itemId}:${index}`
+}
+
+async function imageDimensions(url) {
+  const image = new Image()
+  image.src = url
+  await image.decode()
+  return { width: image.naturalWidth, height: image.naturalHeight }
+}
+
+/** 只在工具行展开期间持有图片。历史引用过期或图片损坏时再尝试同源文件。 */
+export async function readImageView(base, path, imageId, signal) {
+  const saved = imageId && new URL('api/codex/image-view?' + new URLSearchParams({ id: imageId }), base)
+  for (const source of [saved, fileMediaUrl(base, path)]) {
+    if (signal.aborted) break
+    if (!source) continue
+    let url
+    try {
+      const response = await fetch(source, { signal, cache: 'no-store' })
+      if (!response.ok) continue
+      const blob = await response.blob()
+      signal.throwIfAborted()
+      url = URL.createObjectURL(blob)
+      const dimensions = await imageDimensions(url)
+      signal.throwIfAborted()
+      signal.addEventListener('abort', () => URL.revokeObjectURL(url), { once: true })
+      const ordered = response.headers.get('x-codex-image-match') === 'order'
+      return {
+        source: source === saved ? ordered ? 'order' : 'single' : 'file',
+        attachment: { attachmentId: url, name: path.split(/[/\\]/).at(-1), mediaType: blob.type, bytes: blob.size, ...dimensions },
+        loadImage: async () => url,
+      }
+    } catch {
+      if (url) URL.revokeObjectURL(url)
+    }
+  }
+  return null
 }
 
 async function decodeAttachment(attachmentId, url, signal) {
@@ -8,11 +46,8 @@ async function decodeAttachment(attachmentId, url, signal) {
     const response = await fetch(url, { signal })
     const mediaType = response.headers.get('content-type').split(';', 1)[0]
     const data = new Uint8Array(await response.arrayBuffer())
-    const image = new Image()
-    image.src = url
-    await image.decode()
     return [attachmentId, {
-      attachment: { attachmentId, mediaType, bytes: data.byteLength, width: image.naturalWidth, height: image.naturalHeight },
+      attachment: { attachmentId, mediaType, bytes: data.byteLength, ...await imageDimensions(url) },
       data, url,
     }]
   } catch {

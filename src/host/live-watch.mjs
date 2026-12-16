@@ -74,7 +74,7 @@ function* historyChangeFrames({ turn, items, onlyIfLoaded }, lastPage, watchingS
 
 /** 每个会话独立跟随原生历史，当前查看者还共享运行中的交互与助手文字。 */
 export function createWatchRoute(socketPath, ownerSignal, questions, backgroundTerminals, readDraftPlanMode, steers, readPreferences,
-  watchTitleHistory, models) {
+  watchTitleHistory, models, imageViews) {
   const watchNativeUnread = createNativeUnreadMonitor()
   const watchCatalogActivity = createCatalogActivityMonitor()
   return {
@@ -209,7 +209,7 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
           async function sendFacts() {
             const path = observedThread.path
             if (!path) return
-            rolloutFacts ??= createRolloutFacts(path, signal, threadId)
+            rolloutFacts ??= createRolloutFacts(path, signal, threadId, imageViews)
             const facts = await rolloutFacts?.read({ path, changesOnly: true })
             if (!facts || signal.aborted) return
             const { settingsStamp: stamp, ...projection } = facts

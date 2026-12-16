@@ -33,6 +33,7 @@ export function createRolloutProjection(rowsById, transcript, renderTurn, publis
   const pendingRolloutTurns = new Set()
   let cancelledToolCalls = new Map()
   const turnWorkingDirectories = Object.create(null)
+  const turnImageViews = Object.create(null)
   let goalInputs = {}
   let savedGoalCompletions = {}
   let goalCompletions = {}
@@ -49,12 +50,12 @@ export function createRolloutProjection(rowsById, transcript, renderTurn, publis
     cancelledToolCalls = next
   }
 
-  function updateTurnDirectories(directories) {
-    const updates = directories ? Object.entries(directories) : Object.keys(turnWorkingDirectories).map(id => [id, null])
-    for (const [id, cwd] of updates) {
-      if (turnWorkingDirectories[id] === (cwd ?? undefined)) continue
-      if (cwd === null) delete turnWorkingDirectories[id]
-      else turnWorkingDirectories[id] = cwd
+  function updateTurnValues(saved, changes) {
+    const updates = changes ? Object.entries(changes) : Object.keys(saved).map(id => [id, null])
+    for (const [id, value] of updates) {
+      if (saved[id] === (value ?? undefined)) continue
+      if (value === null) delete saved[id]
+      else saved[id] = value
       if (rowsById.has(id)) pendingRolloutTurns.add(id)
     }
   }
@@ -101,18 +102,20 @@ export function createRolloutProjection(rowsById, transcript, renderTurn, publis
   }
 
   return {
-    get options() { return { cancelledToolCalls, turnWorkingDirectories, goalInputs, goalCompletions } },
+    get options() { return { cancelledToolCalls, turnWorkingDirectories, turnImageViews, goalInputs, goalCompletions } },
     forget(id) { pendingRolloutTurns.delete(id) },
     publishGoalCompletion,
     update(frame) {
       updateCancelledToolCalls(frame.cancelledToolCalls)
-      if (frame.turnWorkingDirectories) updateTurnDirectories(frame.turnWorkingDirectories)
+      if (frame.turnWorkingDirectories) updateTurnValues(turnWorkingDirectories, frame.turnWorkingDirectories)
+      if (frame.turnImageViews) updateTurnValues(turnImageViews, frame.turnImageViews)
       if (frame.goalInputs || frame.goalCompletions) updateGoalHistory(frame.goalInputs, frame.goalCompletions)
       publishRolloutTurns()
     },
     reset() {
       updateCancelledToolCalls([])
-      updateTurnDirectories()
+      updateTurnValues(turnWorkingDirectories)
+      updateTurnValues(turnImageViews)
       updateGoalHistory({}, {})
       publishRolloutTurns()
     },

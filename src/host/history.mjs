@@ -2,6 +2,7 @@ import { isAbsolute, join } from 'node:path'
 import { CodexRpcError, readCodex, withCodexReader } from './app-server.mjs'
 import { createCatalogReader, readArchivedCatalog, readChildThreads, readProjectPage, readThreadSummary } from './catalog.mjs'
 import { createWatchRoute } from './live-watch.mjs'
+import { createImageViewRoute } from './rollout-images.mjs'
 import { readThreadTurns } from './live-history.mjs'
 import { createThreadActionRoute } from './thread-actions.mjs'
 import { createProjectActionRoute, createProjectOpener } from './project-actions.mjs'
@@ -74,6 +75,7 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
   const readCatalog = createCatalogReader(socketPath, ownerSignal, cacheDirectory)
   const questions = createQuestionBridge(socketPath, ownerSignal)
   const steers = createQueuedSteers()
+  const imageViews = new Map()
   const files = attachmentStore && createFileUploads(attachmentStore, socketPath, ownerSignal, steers)
   const openProject = createProjectOpener()
   const backgroundTerminals = createBackgroundTerminalMonitor(socketPath, ownerSignal)
@@ -122,8 +124,9 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
     questions.approvalRoute,
     questions.mcpRoute,
     createAsyncQuestionActionRoute(socketPath, ownerSignal, submit, steers, models),
+    createImageViewRoute(imageViews),
     createWatchRoute(socketPath, ownerSignal, questions, backgroundTerminals, readDraftPlanMode, steers, historyPreferences.get,
-      titles.watchHistory, models),
+      titles.watchHistory, models, imageViews),
     createOlderHistoryRoute(socketPath, ownerSignal, historyPreferences.get),
     route('history-items', (query, signal) => {
       const itemIds = query.getAll('itemId')

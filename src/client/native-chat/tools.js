@@ -95,7 +95,7 @@ function imageGeneration(item) {
 }
 
 /** 按原生类型分开读取参数和返回值，避免把整条记录当作工具输出。 */
-function toolFields(item, cwd) {
+function toolFields(item, cwd, imageId) {
   switch (item.type) {
     case 'cancelledToolCall':
       return { name: item.name, args: { input: item.input }, output: item.output, isError: true }
@@ -104,7 +104,8 @@ function toolFields(item, cwd) {
     case 'fileChange':
       return fileChange(item, cwd)
     case 'imageView':
-      return { name: 'read_image', args: { file_path: item.path }, meta: { path: scopeTurnFile(item.path, cwd) } }
+      return { name: 'read_image', args: { file_path: item.path },
+        meta: { path: scopeTurnFile(item.path, cwd), codexImageView: imageId ?? null } }
     case 'sleep': {
       // DSH 折叠行读取 description，详情保留请求的毫秒数，不能用可被中断的实际耗时替代。
       const { durationMs } = item
@@ -129,8 +130,8 @@ function toolFields(item, cwd) {
 }
 
 /** 将原生命令、文件变更和工具输出交给 DSH 已注册的工具行。 */
-export function projectTool(item, cwd) {
-  const { name, args, output, meta, isError } = toolFields(item, cwd)
+export function projectTool(item, cwd, imageId) {
+  const { name, args, output, meta, isError } = toolFields(item, cwd, imageId)
   return {
     name, args, meta,
     output: output == null ? '' : typeof output === 'string' ? output : JSON.stringify(output, null, 2),

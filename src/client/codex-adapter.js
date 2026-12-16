@@ -9,6 +9,7 @@ import { installLiveStatus } from './native-dsh/live-status.jsx'
 import { installMessageSearch } from './native-dsh/message-search.jsx'
 import { installArchiveView } from './native-dsh/archive-view.jsx'
 import { installTurnChanges } from './native-dsh/turn-changes.jsx'
+import { installImageViews } from './native-dsh/image-view.jsx'
 import { installTurnFork } from './native-dsh/turn-fork.jsx'
 import { installForkFeedback } from './native-dsh/fork-feedback.jsx'
 import { installTurnRevert } from './native-dsh/turn-revert.jsx'
@@ -98,6 +99,7 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
       installMessageSearch(ctx, nativeThreadId)
       installArchiveView(ctx, deleteSession, nativeThreadId)
       installTurnChanges(ctx)
+      installImageViews(ctx)
       installVisualizePreview(ctx, nativeThreadId)
       installSubagentActivity(ctx, catalog, displaySessionId)
       installTurnFork(ctx)
