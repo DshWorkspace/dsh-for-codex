@@ -243,7 +243,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         combined.throwIfAborted()
         if (record.transport || record.running || records.get(sessionId) !== record) return
         if (next.log !== previous?.log || record.snapshot.status !== (next.status ?? 'idle')) {
-          record.applyHistory(transport, next.log, next.info, next.status)
+          record.applyHistory(transport, next.log, next.info, next.status, next.tasks)
         } else if (next.info) record.updateInfo(next.info)
         snapshots.set(record, next)
       } catch (error) {
@@ -325,7 +325,9 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     if (home) watchAntigravity(home, record.info.sessionId, async changed => {
       const loading = pending.get(record.info.sessionId)
       if (loading) await loading.promise.catch(() => {})
-      if (!changed && snapshots.get(record)?.status !== 'running') return
+      // 只凭摘要停下的轮次仍可能收到纠正信号。明确的最终回复或后台任务无需再查摘要。
+      const last = snapshots.get(record)
+      if (!changed && (last?.tasks?.length || (!last?.awaitingReply && last?.status !== 'running'))) return
       if (!lifecycle.aborted && records.get(record.info.sessionId) === record) {
         await read(record, lifecycle, false, changed)
       }

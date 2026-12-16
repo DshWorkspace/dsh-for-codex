@@ -46,12 +46,14 @@ function transcripts(home, sessionId) {
   return [join(logs, 'transcript_full.jsonl'), join(logs, 'transcript.jsonl')]
 }
 
-// 终端等待下次推理时，摘要可能为空，甚至回到上次空闲的步数。只接受与正文同步的空闲信号。
-function idleStepCount(home, sessionId) {
+// IDLE 只描述当前推理循环。旧版摘要表可能没有 not_fully_idle，缺少该列时仍核对步数。
+function idleSummary(home, sessionId, stepCount) {
   try {
     using db = new DatabaseSync(join(home, 'conversation_summaries.db'), { readOnly: true })
-    const row = db.prepare('SELECT step_count, status FROM conversation_summaries WHERE conversation_id = ?').get(sessionId)
-    if (row?.status === 'CASCADE_RUN_STATUS_IDLE') return row.step_count
+    const row = db.prepare('SELECT * FROM conversation_summaries WHERE conversation_id = ?').get(sessionId)
+    if (row?.step_count !== stepCount) return
+    if (row.not_fully_idle || row.status === 'CASCADE_RUN_STATUS_RUNNING') return false
+    if (row.status === 'CASCADE_RUN_STATUS_IDLE') return true
   } catch {
     // 旧版没有摘要库或正在替换文件时，仍可按 transcript 的模型回复判断。
   }
@@ -111,40 +113,109 @@ function userText(content) {
   return content.slice(start.length, end).replace(/^\r?\n|\r?\n$/gu, '')
 }
 
+// 通知可能是超时提醒或子 Agent 消息。只认原任务自己发出的结束通知，不回显系统正文。
+function finishTask(content, tasks) {
+  const header = /^(?:[^\n]*\n\s*)?<SYSTEM_MESSAGE>\r?\n\[Message\] timestamp=\S+ sender=(\S+) priority=\S+ content=(.*)/.exec(content)
+  if (!header || !tasks.has(header[1])) return
+  const message = /^Task id "([^"]+)" (finished|was canceled) with result:$/.exec(header[2])
+  if (!message || message[1] !== header[1]) return
+  const [, id, outcome] = message
+  const task = tasks.get(id)
+  tasks.delete(id)
+  const exit = /\nDuration: [\dhms. ]+\r?\nCommand exited with code (-?\d+)\./.exec(content)
+  const status = outcome === 'was canceled' ? 'cancelled' : exit && exit[1] !== '0' ? 'failed' : 'completed'
+  return { sessionUpdate: 'tool_call_update', toolCallId: task.toolCallId, status,
+    rawOutput: exit?.[0].trim() ?? 'Task id "' + id + '" ' + outcome }
+}
+
+// transcript.jsonl 将复合参数编码成字符串，截断时只能保留上次确认的整份计划。
+function planItems(steps) {
+  if (typeof steps === 'string') {
+    try { steps = JSON.parse(steps) } catch { return }
+  }
+  if (!Array.isArray(steps) || !steps.every(step => typeof step?.title === 'string'
+    && ['pending', 'in_progress', 'done'].includes(step.status))) return
+  return steps.map(({ title, status }) => ({ content: title, status: status === 'done' ? 'completed' : status }))
+}
+
+/** 计划提交成功后再替换清单。后台命令的启动回执与任务退出分别落盘。 */
+function projectTool(row, state, sessionId, emit) {
+  const { toolCallId, title, rawInput } = state.calls.shift()
+  const status = row.status === 'DONE' ? 'completed' : row.status === 'RUNNING' ? 'in_progress' : 'failed'
+  const result = { sessionUpdate: 'tool_call_update', toolCallId, status, rawOutput: row.content ?? row.error }
+  if (title === 'update_steps' && status === 'completed') {
+    const todos = planItems(rawInput?.steps)
+    if (todos) {
+      state.hasPlan = todos.length > 0
+      emit({ ...result, title: 'todo_write', rawInput: { todos } })
+      emit({ sessionUpdate: 'plan', entries: todos })
+      return
+    }
+  } else if (title === 'run_command' && status === 'in_progress') {
+    const id = /^(?:Created At: [^\n]+\n)?Tool is running as a background task with task id: (\S+)/.exec(row.content)?.[1]
+    if (id === sessionId + '/task-' + row.step_index) {
+      const command = rawInput?.CommandLine
+      state.background.set(id, { toolCallId, command: command || rawInput?.toolSummary })
+      result.title = 'bash'
+      result.rawInput = { command, description: rawInput?.toolSummary || command, run_in_background: true }
+    }
+  }
+  emit(result)
+}
+
 /** 只转换可展示的步骤。原生 USER_INPUT 的环境附录、系统提示和工具内嵌指令不作为用户消息。 */
-function projectStep(row, calls, entries) {
+function projectStep(row, state, entries, sessionId) {
   const { step_index: index, type, created_at: time, content, model } = row
+  const { calls, background } = state
   const emit = update => entries.push(replayEntry(update, time))
   function text(sessionUpdate, value) {
     if (typeof value === 'string' && value) emit({ sessionUpdate, content: { type: 'text', text: value },
       messageId: String(index), ...(model && { _meta: { modelId: model } }) })
   }
   if (type === 'USER_INPUT') {
+    state.awaitingReply = true
     calls.length = 0
     text('user_message_chunk', userText(content ?? ''))
+    // 清空计划属于新轮次，不能让它的时间戳延长上一轮。
+    if (state.hasPlan) {
+      emit({ sessionUpdate: 'plan_removed', planId: 'plan' })
+      state.hasPlan = false
+    }
   } else if (type === 'PLANNER_RESPONSE') {
+    state.awaitingReply = Boolean(row.tool_calls?.length || row.status === 'RUNNING' || (row.status === 'DONE' && !content))
     text('agent_thought_chunk', row.thinking)
     text('agent_message_chunk', content)
     // 同批工具的 GENERIC 步骤按调用顺序写入，可能在下一次文件通知里才有结果。
     calls.length = 0
     for (const [position, call] of (row.tool_calls ?? []).entries()) {
       const toolCallId = index + ':' + position
-      calls.push(toolCallId)
-      emit({ sessionUpdate: 'tool_call', toolCallId, title: call.name, rawInput: call.args, status: 'pending' })
+      const update = { sessionUpdate: 'tool_call', toolCallId, title: call.name, rawInput: call.args, status: 'pending' }
+      calls.push(update)
+      emit(update)
     }
-  } else if (type === 'GENERIC' && calls.length) {
-    const status = row.status === 'DONE' ? 'completed' : row.status === 'RUNNING' ? 'in_progress' : 'failed'
-    emit({ sessionUpdate: 'tool_call_update', toolCallId: calls.shift(), status, rawOutput: content ?? row.error })
+  } else if (type === 'GENERIC') {
+    // DONE 和 ERROR 都只描述单个步骤。工具返回后模型还会继续。
+    state.awaitingReply = true
+    if (calls.length) projectTool(row, state, sessionId, emit)
+  } else if (type === 'SYSTEM_MESSAGE' && row.source === 'SYSTEM') {
+    const update = finishTask(content, background)
+    if (update) {
+      emit(update)
+      // 通知会唤醒模型。即使最后一条后台命令已经退出，仍需等下一次回复。
+      state.awaitingReply = true
+    }
   }
 }
 
 /** 只在正文变化时重读文件，摘要单独更新时复用已经发布的步骤。 */
 export async function readAntigravityHistory(home, sessionId, previous, signal, changed = true) {
   const next = changed ? await readSteps(home, sessionId, previous, signal) : previous
-  if (next?.status === 'running' && next.stepCount === idleStepCount(home, sessionId)) {
-    return { ...next, status: 'idle' }
-  }
-  return next
+  // 其他 agy 进程可能把同一步数的摘要改写成完全空闲。原生后台任务的生命周期优先。
+  if (!next?.stepCount || next.background.size) return next
+  const idle = idleSummary(home, sessionId, next.stepCount)
+  if (idle == null) return next
+  const status = idle ? 'idle' : 'running'
+  return status === next.status ? next : { ...next, status }
 }
 
 /** agy 会原地重写已落盘步骤，即使 inode 不变且文件变长也不能只看尾行。
@@ -167,23 +238,19 @@ async function readSteps(home, sessionId, previous, signal) {
   if (append && end === offset) return previous
   if (!append) hash = createHash('sha256')
   const extra = data.subarray(append ? offset : 0, end)
-  const calls = append ? previous.calls.slice() : []
+  const state = append ? { calls: previous.calls.slice(), background: new Map(previous.background),
+    awaitingReply: previous.awaitingReply, hasPlan: previous.hasPlan } : { calls: [], background: new Map() }
   const entries = []
-  let status = append ? previous.status : 'idle'
   let stepCount
   for (const line of extra.toString('utf8').split('\n')) {
     if (!line) continue
     const row = JSON.parse(line)
     stepCount = row.step_index + 1
-    projectStep(row, calls, entries)
-    // DONE 和 ERROR 都只描述单个步骤。工具结束后模型还会继续，不能提前生成 turn/end。
-    if (row.type === 'USER_INPUT' || row.type === 'GENERIC') status = 'running'
-    if (row.type === 'PLANNER_RESPONSE') {
-      status = row.tool_calls?.length || row.status === 'RUNNING' || (row.status === 'DONE' && !row.content)
-        ? 'running' : 'idle'
-    }
+    projectStep(row, state, entries, sessionId)
   }
   const log = append ? entries.length ? previous.log.concat(entries) : previous.log : entries
-  return { offset: end, digest: hash.update(extra).digest(), log, calls, status, stepCount,
+  const tasks = Array.from(state.background, ([id, { command }]) => ({ kind: 'task', id, command, canStop: false }))
+  const status = state.awaitingReply || tasks.length ? 'running' : 'idle'
+  return { ...state, offset: end, digest: hash.update(extra).digest(), log, tasks, status, stepCount,
     info: log.length ? { updatedAt: new Date(log.at(-1).time).toISOString() } : undefined }
 }

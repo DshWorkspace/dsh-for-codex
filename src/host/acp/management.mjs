@@ -7,8 +7,8 @@ import { liveTasks, manageTasks } from './managed-tasks.mjs'
 import { AcpHostError } from './transport.mjs'
 
 /** 只发布可用于当前会话的入口和任务状态，真实查询仍由当前连接执行。 */
-export function acpManagement(capabilities = {}, log = [], attached = true) {
-  return { grok: Boolean(capabilities.grok), attached, tasks: attached ? liveTasks(capabilities, log) : [] }
+export function acpManagement(capabilities = {}, log = [], attached = true, observedTasks = []) {
+  return { grok: Boolean(capabilities.grok), attached, tasks: attached ? liveTasks(capabilities, log) : observedTasks }
 }
 
 function invalid() {

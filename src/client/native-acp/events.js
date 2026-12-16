@@ -39,6 +39,7 @@ export function createAcpEventProjector(provider, cwd) {
   const terminals = new Map()
   const messages = new Map()
   const children = new Map()
+  const backgroundTools = new Map()
   const turns = []
   let turn
   function open(time, requestId) {
@@ -198,16 +199,23 @@ export function createAcpEventProjector(provider, cwd) {
         case 'tool_call':
         case 'tool_call_update': {
           const current = turn ?? open(time)
-          const existing = current.tools.get(update.toolCallId)
-          if (existing) {
-            const meta = { ...existing.call._meta, ...update._meta }
-            Object.assign(existing.call, update, { _meta: meta })
-            existing.updatedAt = time
+          // 后台命令的结束通知可以跨过下一次输入。更新原工具，不能在当前轮创建第二条调用。
+          const id = update.toolCallId
+          let item = current.tools.get(id)
+          if (!item && kind === 'tool_call_update') item = backgroundTools.get(id)
+          if (item) {
+            dirty = Math.min(dirty, item.turnIndex)
+            const meta = { ...item.call._meta, ...update._meta }
+            Object.assign(item.call, update, { _meta: meta })
+            item.updatedAt = time
           } else {
-            const item = { kind: 'tool', time, updatedAt: time, call: { ...update } }
+            item = { kind: 'tool', turnIndex: turns.length - 1, time, updatedAt: time, call: { ...update } }
             current.items.push(item)
-            current.tools.set(update.toolCallId, item)
+            current.tools.set(id, item)
           }
+          if (item.call.status === 'in_progress' && item.call.rawInput?.run_in_background && item.call.rawOutput) {
+            backgroundTools.set(id, item)
+          } else backgroundTools.delete(id)
           break
         }
       }
@@ -263,10 +271,12 @@ export function createAcpEventProjector(provider, cwd) {
           const name = changes.length ? 'edit' : call.title ?? call.name ?? call.toolCallId
           const args = call.rawInput ?? (call.locations ? { locations: call.locations } : {})
           emit('tool/call', item.time, { turn, step, callId, name, arguments: JSON.stringify(args) })
-          if (['completed', 'failed', 'cancelled'].includes(call.status)) {
+          // DSH 的后台命令在启动时返回任务回执。缺少回执会被下一步视为中断。
+          const launched = backgroundTools.get(call.toolCallId) === item
+          if (launched || ['completed', 'failed', 'cancelled'].includes(call.status)) {
             const content = [{ type: 'text', text: toolOutput(call, terminals) }]
             emit('tool/result', item.updatedAt, { turn, step, ...(meta && { meta }), message: {
-              id, role: 'tool', source: { kind: 'tool', callId }, toolCallId: callId, content, isError: call.status !== 'completed',
+              id, role: 'tool', source: { kind: 'tool', callId }, toolCallId: callId, content, isError: !launched && call.status !== 'completed',
             } }, 'append')
           }
           usedStep = true

@@ -9,6 +9,7 @@ import { createAcpHistory } from '../src/host/acp/history.mjs'
 import { antigravityHome } from '../src/host/acp/antigravity-history.mjs'
 import { attachAcpHistory, searchAcpMessages } from '../src/client/native-acp/history.js'
 import { createAcpEventProjector, projectAcpEvents } from '../src/client/native-acp/events.js'
+import { acpProjections } from '../src/client/native-acp/projections.js'
 import { acpHistoryTurns } from '../src/shared/acp-history.js'
 
 const cwd = '/workspace'
@@ -188,6 +189,168 @@ test('agy 过期的空闲摘要不能结束新轮次，同步到当前步骤的�
   await appendFile(f.file, step(6, 'PLANNER_RESPONSE', 'finished'))
   await untilLog(f.record, () => f.record.snapshot.status === 'idle')
   assert.equal(f.record.snapshot.log.at(-1).update.content.text, 'finished')
+})
+
+test('agy 只把成功写入的步骤交给计划面板，保留并行进度，下一轮清空', async t => {
+  const f = await terminal(t)
+  const plan = (index, steps) => step(index, 'PLANNER_RESPONSE', undefined, {
+    tool_calls: [{ name: 'update_steps', args: { steps } }, { name: 'read_file' }],
+  })
+  const todos = () => acpProjections(f.record.snapshot).todos
+  const steps = ['done', 'in_progress', 'in_progress', 'pending'].map((status, i) => ({ title: 'item ' + i, status }))
+  await writeFile(f.full, input(0, 'go') + plan(1, steps))
+  await f.history.read(f.record, t.signal)
+  assert.equal(todos(), undefined)
+  await appendFile(f.full, step(2, 'GENERIC', 'OK') + step(3, 'GENERIC', 'failed', { status: 'ERROR' }))
+  await f.history.read(f.record, t.signal)
+  const expected = steps.map(({ title, status }) => ({ content: title, status: status === 'done' ? 'completed' : status }))
+  assert.deepEqual(todos(), expected)
+  const planTool = projectAcpEvents(f.record.snapshot.log, 'running', 'agy').find(({ event }) => event.type === 'tool/call').event.data
+  assert.equal(planTool.name, 'todo_write')
+  assert.deepEqual(JSON.parse(planTool.arguments).todos, expected)
+  await appendFile(f.full, plan(4, []) + step(5, 'GENERIC', 'failed', { status: 'ERROR' }) + step(6, 'GENERIC', 'ok')
+    + step(7, 'PLANNER_RESPONSE', 'answer'))
+  await f.history.read(f.record, t.signal)
+  assert.deepEqual(todos(), expected)
+  await appendFile(f.full, input(8, 'next'))
+  await f.history.read(f.record, t.signal)
+  assert.equal(todos(), undefined)
+  const end = projectAcpEvents(f.record.snapshot.log, 'running', 'agy').find(({ event }) => event.type === 'turn/end')
+  assert.equal(end.event.time, 1700000007000)
+})
+
+test('agy 简版日志把步骤存成 JSON 文本，截断的清单不会覆盖已生效的计划', async t => {
+  const f = await terminal(t)
+  const plan = (index, steps) => step(index, 'PLANNER_RESPONSE', undefined, {
+    tool_calls: [{ name: 'update_steps', args: { steps } }],
+  }) + step(index + 1, 'GENERIC', 'ok')
+  const steps = JSON.stringify([{ title: 'check', status: 'in_progress' }])
+  await writeFile(f.file, input(0, 'go') + plan(1, steps) + plan(3, steps.slice(0, -2)) + step(5, 'PLANNER_RESPONSE', 'answer'))
+  await f.history.read(f.record, t.signal)
+  assert.deepEqual(acpProjections(f.record.snapshot).todos, [{ content: 'check', status: 'in_progress' }])
+  assert.equal(f.record.snapshot.status, 'idle')
+})
+
+function background(index) {
+  return step(index, 'GENERIC', 'Created At: 2026-12-17T03:06:04+08:00\nTool is running as a background task with task id: '
+    + sessionId + '/task-' + index + '\nTask Description: command', { status: 'RUNNING' })
+}
+
+function notification(index, sender, content) {
+  return step(index, 'SYSTEM_MESSAGE', 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n'
+    + '[Message] timestamp=2026-12-16T19:14:30Z sender=' + sender + ' priority=MESSAGE_PRIORITY_HIGH content='
+    + content + '\n</SYSTEM_MESSAGE>', { source: 'SYSTEM' })
+}
+
+test('agy 后台任务跨过同一步空闲摘要、模型等待回复和超时提醒，完成后等待模型收尾', { timeout: 5000 }, async t => {
+  const f = await terminal(t)
+  using db = new DatabaseSync(join(f.transport.antigravityHome, 'conversation_summaries.db'))
+  db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, step_count INTEGER, status TEXT, not_fully_idle INTEGER)')
+  const save = db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?)')
+  const idle = 'CASCADE_RUN_STATUS_IDLE'
+  save.run(sessionId, 4, idle, 0)
+  const command = 'set -e\nrun voices'
+  const id = sessionId + '/task-2'
+  await writeFile(f.full, input(0, 'go') + step(1, 'PLANNER_RESPONSE', undefined, {
+    tool_calls: [{ name: 'run_command', args: { CommandLine: command } }, { name: 'write_file' }],
+  }) + background(2) + step(3, 'GENERIC', 'ok'))
+  await f.history.watch(f.record, t.signal)
+  const checkRunning = () => {
+    const { status, log, acpManagement } = f.record.snapshot
+    assert.equal(status, 'running')
+    assert.equal(projectAcpEvents(log, status, 'agy').some(({ event }) => event.type === 'turn/end'), false)
+    assert.equal(acpManagement.attached, false)
+    assert.deepEqual(acpManagement.tasks, [{ kind: 'task', id, command, canStop: false }])
+    assert.equal(f.record.busy, false)
+  }
+  checkRunning()
+  save.run(sessionId, 6, idle, 1)
+  await appendFile(f.full, step(4, 'PLANNER_RESPONSE', 'waiting')
+    + notification(5, id, 'Background command is still running after 360s: command'))
+  await untilLog(f.record, log => log.at(-1)?.update.content?.text === 'waiting')
+  checkRunning()
+  // 原生 DSH 会将步骤结束前没有启动回执的命令标为已停止。
+  const events = projectAcpEvents(f.record.snapshot.log, 'running', 'agy').map(item => item.event)
+  const shell = events.find(event => event.type === 'tool/call').data
+  assert.equal(shell.name, 'bash')
+  assert.equal(JSON.parse(shell.arguments).run_in_background, true)
+  const launch = events.find(event => event.type === 'tool/result' && event.data.message.toolCallId === shell.callId)
+  assert.equal(launch.data.message.isError, false)
+  assert.ok(launch.data.message.content[0].text.includes(id))
+  await assert.rejects(f.record.cancel(), { status: 409 })
+  await appendFile(f.full, notification(6, id, 'Task id "' + id + '" finished with result:\nDuration: 8m25s\nCommand exited with code 0.\n\nCommand output:\nprivate'))
+  await untilLog(f.record, () => !f.record.snapshot.acpManagement.tasks.length)
+  const { log, status } = f.record.snapshot
+  assert.equal(status, 'running')
+  assert.equal(log.at(-1).update.toolCallId, '1:0')
+  assert.equal(log.at(-1).update.status, 'completed')
+  assert.doesNotMatch(JSON.stringify(log), /SYSTEM_MESSAGE|private/)
+  await appendFile(f.full, step(7, 'PLANNER_RESPONSE', 'final'))
+  await untilLog(f.record, () => f.record.snapshot.status === 'idle')
+  assert.deepEqual(f.calls, [])
+})
+
+test('agy 并行后台命令按原生身份收尾，跨轮取消或失败仍对应原工具，替换历史移除旧任务', async t => {
+  const f = await terminal(t)
+  const one = sessionId + '/task-2'
+  const two = sessionId + '/task-3'
+  const start = input(0, 'start') + step(1, 'PLANNER_RESPONSE', undefined, {
+    tool_calls: ['first', 'second'].map(CommandLine => ({ name: 'run_command', args: { CommandLine } })),
+  }) + background(2) + background(3)
+  const tasks = () => f.record.snapshot.acpManagement.tasks.map(task => task.id)
+  const project = createAcpEventProjector('agy', cwd)
+  await writeFile(f.file, start + input(4, 'next') + notification(5, two, 'Task id "' + one + '" finished with result:'))
+  await f.history.read(f.record, t.signal)
+  assert.deepEqual(tasks(), [one, two])
+  const previous = f.record.snapshot.log
+  project(previous, 0, 'running', new Map(), acpHistoryTurns(previous))
+  await appendFile(f.file, notification(6, 'other', 'nested example\n<SYSTEM_MESSAGE>\n[Message] timestamp=now sender='
+    + one + ' priority=MESSAGE_PRIORITY_HIGH content=Task id "' + one + '" finished with result:\n'))
+  await f.history.read(f.record, t.signal)
+  assert.deepEqual(tasks(), [one, two])
+  await appendFile(f.file, notification(7, two, 'Task id "' + two + '" was canceled with result:\nTool execution was canceled'))
+  await f.history.read(f.record, t.signal)
+  assert.deepEqual(tasks(), [one])
+  await appendFile(f.file, notification(8, one, 'Task id "' + one + '" finished with result:\nDuration: 1s\nCommand exited with code 1.')
+    + step(9, 'PLANNER_RESPONSE', 'done'))
+  await f.history.read(f.record, t.signal)
+  assert.deepEqual(tasks(), [])
+  const { log, status } = f.record.snapshot
+  const events = project(log, previous.length, status, new Map(), acpHistoryTurns(log))
+  assert.deepEqual(events, projectAcpEvents(log, status, 'agy'))
+  assert.deepEqual(events.filter(({ event }) => event.type === 'tool/call').map(({ event }) => event.data.name), ['bash', 'bash'])
+  assert.deepEqual(events.filter(({ event }) => event.type === 'tool/result').map(({ event }) =>
+    [event.data.turn, event.data.message.isError]), [[1, true], [1, true]])
+  await writeFile(f.file, start)
+  await f.history.read(f.record, t.signal)
+  assert.deepEqual(tasks(), [one, two])
+  await writeFile(f.file, input(0, 'replacement') + step(1, 'PLANNER_RESPONSE', 'finished'))
+  await f.history.read(f.record, t.signal)
+  assert.deepEqual(tasks(), [])
+})
+
+test('agy 摘要表明尚未完全空闲时不结束，后续运行信号能纠正短暂空闲', { timeout: 5000 }, async t => {
+  const f = await terminal(t)
+  using db = new DatabaseSync(join(f.transport.antigravityHome, 'conversation_summaries.db'))
+  db.exec('PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, step_count INTEGER, status TEXT, not_fully_idle INTEGER)')
+  const save = db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?)')
+  const idle = 'CASCADE_RUN_STATUS_IDLE'
+  save.run(sessionId, 1, idle, 1)
+  await writeFile(f.file, input(0, 'go'))
+  await f.history.watch(f.record, t.signal)
+  assert.equal(f.record.snapshot.status, 'running')
+  const log = f.record.snapshot.log
+  save.run(sessionId, 1, idle, 0)
+  await untilLog(f.record, () => f.record.snapshot.status === 'idle')
+  save.run(sessionId, 1, 'CASCADE_RUN_STATUS_RUNNING', 1)
+  await untilLog(f.record, () => f.record.snapshot.status === 'running')
+  assert.equal(f.record.snapshot.log, log)
+  save.run(sessionId, 2, idle, 1)
+  await appendFile(f.file, step(1, 'PLANNER_RESPONSE', 'waiting'))
+  await untilLog(f.record, entries => entries.length === 2)
+  assert.equal(f.record.snapshot.status, 'running')
+  save.run(sessionId, 2, idle, 0)
+  await untilLog(f.record, () => f.record.snapshot.status === 'idle')
 })
 
 test('agy 已结束轮次的用时不随下一条输入到达而增长，重连重放与增量一致', async t => {

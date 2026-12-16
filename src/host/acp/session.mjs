@@ -37,6 +37,7 @@ export class AcpSession {
   #status = 'opening'
   #revision = 0
   #log = []
+  #observedTasks
   #running
   #opening
   #error
@@ -79,6 +80,7 @@ export class AcpSession {
   releaseHistory() {
     if (this.transport || this.busy || this.#opening || this.#listeners.size || this.#queue.items.length) return
     this.#log = []
+    this.#observedTasks = undefined
     this.#configOptions = []
     this.#commands = undefined
     this.#status = 'opening'
@@ -90,7 +92,7 @@ export class AcpSession {
     return {
       info: this.info, status: this.#status, revision: this.#revision, log: this.#log,
       capabilities: this.capabilities, commands: this.#commands ?? this.capabilities.commands ?? [],
-      acpManagement: acpManagement(this.capabilities, this.#log, Boolean(this.transport)), tier: this.#tier,
+      acpManagement: acpManagement(this.capabilities, this.#log, Boolean(this.transport), this.#observedTasks), tier: this.#tier,
       queue: this.#queue.items, queuePaused: this.#queue.paused,
       permissions: Array.from(this.#permissions.values(), ({ view }) => view),
       configOptions: this.#configOptions, acceptedRequestIds: Array.from(this.#receipts.keys()),
@@ -157,9 +159,10 @@ export class AcpSession {
   }
 
   /** 外部轮次只更新展示状态，不占用本连接的提交队列、审批或取消句柄。 */
-  applyHistory(transport, log, info, status = 'idle') {
+  applyHistory(transport, log, info, status = 'idle', tasks) {
     if (this.running || transport.signal.aborted || (this.transport && this.transport !== transport)) return
     this.#log = log
+    this.#observedTasks = tasks
     this.#setInfo(info ?? {})
     this.#status = status
     this.#canReopen = true
@@ -185,6 +188,7 @@ export class AcpSession {
   open(transport) {
     if (this.#opening?.transport === transport) return this.#opening.promise
     if (this.transport === transport && this.#status !== 'unavailable') return
+    this.#observedTasks = undefined
     this.transport = transport
     this.#status = 'opening'
     this.#error = undefined
