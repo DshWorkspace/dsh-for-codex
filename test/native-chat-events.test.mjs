@@ -5,6 +5,26 @@ import { build } from 'esbuild'
 import { codexSubagentActivity } from '../src/client/native-chat/subagent-activity.js'
 import { codexTurnChanges } from '../src/client/native-chat/turn-changes.js'
 import { visualizeFence } from '../src/client/native-chat/visualize.js'
+import { modelCallHeaders } from '../src/client/native-chat/model-calls.js'
+
+test('只对可信的工具区间判断并发，启动区间冲突时优先使用直接 ID', () => {
+  const command = (id, startedAtMs, completedAtMs) => ({ id, type: 'commandExecution', startedAtMs, completedAtMs })
+  const calls = [{ index: 0, tools: [{ id: 'first', start: 10, end: 80 }] },
+    { index: 1, tools: [{ id: 'second', start: 60, end: 100 }] }]
+  const items = [command('a', 11, 30), command('b', 20, 40), command('c', 39, 50),
+    command('unknown', 66, 70), command('second', 65, 75), command('after', 90, 90), command('late', 12, 120)]
+  const headers = modelCallHeaders(calls, { items })
+  assert.equal(headers.get('a').mode, 'mixed')
+  assert.equal(headers.get('late').number, 1)
+  assert.equal(headers.has('unknown'), false)
+  assert.equal(headers.get('second').number, 2)
+  assert.equal(headers.get('second').mode, undefined)
+  const open = [{ index: 2, tools: [{ id: 'current', start: 10 }] }]
+  assert.equal(modelCallHeaders(open, { items, status: 'completed' }).size, 0)
+  assert.equal(modelCallHeaders(open, { items: items.slice(1), status: 'inProgress' }).get('b').number, 3)
+  const untimed = [command('first'), command('nested', 20, 30)]
+  assert.equal(modelCallHeaders(calls, { items: untimed }).get('first').mode, undefined)
+})
 
 test('轮次改动按原生路径归组，保留同一文件的多次变更并排除拒绝项', () => {
   function edit(id, status, path, diff) {

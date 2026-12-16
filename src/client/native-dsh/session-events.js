@@ -75,6 +75,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   const contextBreakdown = createSnapshotStore(undefined)
   const tokenUsage = createSnapshotStore(undefined)
   const codexStats = createSnapshotStore(undefined)
+  const modelCallHeaders = createSnapshotStore(new Map())
   const { queueStore, inbox, publishQueue, captureQueueView, queuedImageUrl } =
     createSessionQueue(thread.id, signal, enqueue, publishQuestions)
   const codexQuestions = createSnapshotStore([])
@@ -99,12 +100,12 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     ['contextBreakdown', contextBreakdown], ['tokenUsage', tokenUsage], ['codexStats', codexStats],
     ['modelSelection', modelSelection], ['inbox', inbox], ['codexQuestions', codexQuestions], ['userQuestions', userQuestions],
     ['codexApprovals', codexApprovals], ['codexMcpRequests', codexMcpRequests], ['permissions', permissions],
-    ['historyDetails', historyDetails], ['titleHistory', titleHistory]])
+    ['historyDetails', historyDetails], ['titleHistory', titleHistory], ['codexModelCalls', modelCallHeaders]])
   const partialTurns = new Map()
   const rows = []
   const rowsById = new Map()
   const liveTurns = new Map()
-  const rollout = createRolloutProjection(rowsById, transcript, renderTurn, publish)
+  const rollout = createRolloutProjection(rowsById, transcript, renderTurn, publish, modelCallHeaders)
   const pendingQuestionReplies = new Map()
   let windowEntries = []
   let appendedEntries = []
@@ -296,6 +297,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       older.at(-1).entries.push(entry)
     }
     rows.unshift(...older)
+    rollout.refreshModelCalls(turns.map(turn => turn.id))
     nextCursor = page.nextCursor
     for (const turn of turns) {
       if (turn.itemsView === 'summary') trackHistoryDetail(turn)
@@ -321,6 +323,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
         rollbackAttachments = cacheAttachments(images, true)
       }
       renderTurn(next, firstChanged)
+      if (firstChanged < next.items.length || next.status !== 'inProgress') rollout.refreshModelCalls([next.id])
     } catch (error) {
       // 投影可能已推进轮次内的事件位置。撤回原生合并，让重放重新生成该轮事件。
       liveTurns.delete(next.id)

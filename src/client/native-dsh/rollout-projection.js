@@ -1,4 +1,5 @@
 import { goalCompletion } from '../../shared/goal-completion.js'
+import { modelCallHeaders } from '../native-chat/model-calls.js'
 
 function countTurn(stats, turn, sign) {
   if (!turn) return
@@ -29,15 +30,45 @@ export function updateCodexStats(previous, updates) {
 }
 
 /** 每个会话只为受补充记录影响的已加载轮次重新投影。历史替换和重连共用失效逻辑。 */
-export function createRolloutProjection(rowsById, transcript, renderTurn, publish) {
+export function createRolloutProjection(rowsById, transcript, renderTurn, publish, headers) {
   const pendingRolloutTurns = new Set()
   let cancelledToolCalls = new Map()
   const turnWorkingDirectories = Object.create(null)
   const turnImageViews = Object.create(null)
+  const modelCalls = new Map()
   let goalInputs = {}
   let savedGoalCompletions = {}
   let goalCompletions = {}
   const announcedGoalCompletions = new Map()
+
+  // 模型用量与工具历史来自两个独立通道。标题单独发布，避免补齐用量时重建聊天事件窗口。
+  function refreshModelCalls(ids) {
+    const previous = headers.getSnapshot()
+    let next
+    for (const id of ids) {
+      const calls = modelCalls.get(id)
+      const turn = calls && transcript.getTurn(id)
+      const old = previous.get(id)
+      const updated = turn && modelCallHeaders(calls, turn, old, cancelledToolCalls.get(id))
+      if (updated === old) continue
+      next ??= new Map(previous)
+      if (updated) next.set(id, updated)
+      else next.delete(id)
+    }
+    if (next) headers.set(next)
+  }
+
+  function updateModelCalls(changes) {
+    for (const [id, suffix] of Object.entries(changes)) {
+      if (!suffix?.length) modelCalls.delete(id)
+      else {
+        const from = suffix[0].index
+        const prefix = modelCalls.get(id)?.slice(0, from) ?? []
+        modelCalls.set(id, prefix.concat(suffix))
+      }
+    }
+    refreshModelCalls(new Set([...Object.keys(changes), ...pendingRolloutTurns]))
+  }
 
   function updateCancelledToolCalls(calls) {
     if (!calls) return
@@ -103,16 +134,23 @@ export function createRolloutProjection(rowsById, transcript, renderTurn, publis
 
   return {
     get options() { return { cancelledToolCalls, turnWorkingDirectories, turnImageViews, goalInputs, goalCompletions } },
-    forget(id) { pendingRolloutTurns.delete(id) },
+    refreshModelCalls,
+    forget(id) {
+      pendingRolloutTurns.delete(id)
+      refreshModelCalls([id])
+    },
     publishGoalCompletion,
     update(frame) {
       updateCancelledToolCalls(frame.cancelledToolCalls)
+      if (frame.turnModelCalls || frame.cancelledToolCalls) updateModelCalls(frame.turnModelCalls ?? {})
       if (frame.turnWorkingDirectories) updateTurnValues(turnWorkingDirectories, frame.turnWorkingDirectories)
       if (frame.turnImageViews) updateTurnValues(turnImageViews, frame.turnImageViews)
       if (frame.goalInputs || frame.goalCompletions) updateGoalHistory(frame.goalInputs, frame.goalCompletions)
       publishRolloutTurns()
     },
     reset() {
+      modelCalls.clear()
+      headers.set(new Map())
       updateCancelledToolCalls([])
       updateTurnValues(turnWorkingDirectories)
       updateTurnValues(turnImageViews)

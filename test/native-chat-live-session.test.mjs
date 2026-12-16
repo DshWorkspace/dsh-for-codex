@@ -478,6 +478,46 @@ test('保留计划的原生条目身份和正文，供聊天及侧栏共用', as
   assert.equal(await session.readPlanMarkdown('unknown', item.id), undefined)
 })
 
+test('模型调用标题独立于聊天事件，按响应划分串行与并行，保留纯文字、取消和晚到结果', async t => {
+  const source = mockTransport(t)
+  const { session, events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const send = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const headers = () => session.projections.faceOf('codexModelCalls').getSnapshot().get('active')
+  const command = (id, startedAtMs, completedAtMs) => ({ id, type: 'commandExecution', command: 'pwd',
+    startedAtMs, completedAtMs, status: completedAtMs == null ? 'inProgress' : 'completed' })
+  const first = { index: 0, messageId: 'note', reasoningTokens: 23, tools: [{ id: 'one', start: 10, end: 40 }] }
+  const second = { index: 1, reasoningTokens: 0, tools: [{ id: 'two', start: 50, end: 90 }] }
+  const facts = active => send({ type: 'rollout-facts', turnModelCalls: { active } })
+  await facts([first, second])
+  assert.equal(headers(), undefined)
+  await send({ type: 'snapshot', mode: 'live', page: { data: [turn('active', 'inProgress', [ask,
+    { ...answer, id: 'note' }, command('a', 20, 29), command('b', 12), command('c', 51, 54), command('d', 58, 64)])] } })
+  assert.deepEqual([...headers().keys()], ['a', 'c'])
+  assert.deepEqual(headers().get('a'), { number: 1, reasoningTokens: 23, mode: undefined })
+  const serial = headers().get('c')
+  assert.deepEqual(serial, { number: 2, reasoningTokens: 0, mode: 'serial' })
+  await send({ type: 'change', turn: { id: 'active' }, items: [command('b', 12, 115), answer] })
+  assert.equal(headers().get('a').mode, 'parallel')
+  assert.equal(headers().get('c'), serial)
+  const snapshot = events.getSnapshot()
+  await facts([{ index: 2, messageId: answer.id }])
+  assert.equal(headers().get(answer.id).number, 3)
+  assert.equal(headers().get(answer.id).reasoningTokens, undefined)
+  assert.equal(headers().get('c'), serial)
+  assert.equal(events.getSnapshot(), snapshot)
+  assert.equal(snapshot.entries.find(({ event }) => event.type === 'tool/result'
+    && event.data.message.toolCallId === 'b').event.data.meta.codexDurationMs, 103)
+  await send({ type: 'rollout-facts', turnModelCalls: { active: [{ index: 3, tools: [{ id: 'cancel' }] }] },
+    cancelledToolCalls: [{ id: 'cancel', turnId: 'active', name: 'exec', input: 'pwd', output: 'aborted by user' }] })
+  assert.equal(headers().get('codex:cancelled:cancel').number, 4)
+  await facts(null)
+  assert.equal(headers(), undefined)
+  await facts([first, second])
+  assert.equal(headers().get('a').mode, 'parallel')
+  await source().onopen()
+  assert.equal(headers(), undefined)
+})
+
 test('整轮速度按已计时的输出加权，增量替换、回退和重连与已加载的消息窗口无关', async t => {
   const source = mockTransport(t)
   const { session, events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })

@@ -1,5 +1,5 @@
 /** 适配现有 DSH 插槽。原生条目替换或卸载后撤回本次修改。 */
-export function adaptSlot(ctx, slot, find, adapt) {
+export function adaptSlot(ctx, slot, find, adapt, { optionalInject = false } = {}) {
   return ctx.effect(() => {
     let entry
     let restore
@@ -9,7 +9,7 @@ export function adaptSlot(ctx, slot, find, adapt) {
       restore?.()
       entry = next
       restore = undefined
-      if (!entry?.component || !entry.inject) return
+      if (!entry?.component || (!optionalInject && !entry.inject)) return
       const { inject, component } = entry
       const replacement = adapt(inject, component)
       entry.inject = replacement.inject

@@ -6,6 +6,43 @@ import { setImmediate } from 'node:timers/promises'
 import { estimateMessage, estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import { createRolloutFacts } from '../src/host/rollout-facts.mjs'
 
+test('模型响应以原生 ID 去重，嵌套执行按外层请求闭合，只补发变化后缀', async t => {
+  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'model-calls-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'native.jsonl')
+  const facts = createRolloutFacts(path, AbortSignal.timeout(5000), 'thread')
+  const line = (type, payload, time = 0) => JSON.stringify({ type, payload, timestamp: new Date(time).toISOString() }) + '\n'
+  const start = turn_id => line('event_msg', { type: 'task_started', turn_id })
+  const usage = (turn_id, response_id, reasoning_output_tokens) =>
+    line('token_usage_record', { turn_id, response_id, usage: { reasoning_output_tokens } })
+  const message = id => line('response_item', { type: 'message', role: 'assistant', id, content: '文字' })
+  const request = (call_id, time) => line('response_item', { type: 'custom_tool_call', name: 'exec',
+    call_id, input: 'text(await tools.exec_command({cmd:"pwd"}))' }, time)
+  const result = (call_id, time) => line('response_item', { type: 'custom_tool_call_output', call_id, output: 'done' }, time)
+  async function append(text) {
+    await appendFile(path, text)
+    return (await facts.read({ changesOnly: true }))?.turnModelCalls
+  }
+
+  const initial = await append(start('a') + message('note') + request('one', 10) + usage('a', 'r1', 0))
+  assert.deepEqual(initial.a, [{ index: 0, messageId: 'note', tools: [{ id: 'one', start: 10 }], reasoningTokens: 0 }])
+  assert.equal(await append(usage('a', 'r1', 0)), undefined)
+  assert.deepEqual((await append(result('one', 35))).a[0].tools, [{ id: 'one', start: 10, end: 35 }])
+  assert.equal(initial.a[0].tools[0].end, undefined)
+  const later = await append(request('two', 40) + result('two', 50) + usage('a', 'r2', 12)
+    + line('response_item', { type: 'reasoning', id: 'hidden' }) + message('answer') + usage('a', 'r3'))
+  assert.deepEqual(later.a, [{ index: 1, tools: [{ id: 'two', start: 40, end: 50 }], reasoningTokens: 12 },
+    { index: 2, messageId: 'answer' }])
+  const next = await append(start('b') + line('response_item', { type: 'function_call', call_id: 'direct', name: 'sleep' })
+    + usage('b', 'r4', 0))
+  assert.deepEqual(next, { b: [{ index: 0, tools: [{ id: 'direct' }], reasoningTokens: 0 }] })
+  const back = await append(line('event_msg', { type: 'thread_rolled_back', num_turns: 1 }))
+  assert.equal(back.b, null)
+  assert.equal(back.a.length, 3)
+  await writeFile(path, start('a') + message('replacement') + usage('a', 'r5', 8))
+  assert.deepEqual((await facts.read()).turnModelCalls, { a: [{ index: 0, messageId: 'replacement', reasoningTokens: 8 }] })
+})
+
 test('恢复自动目标轮次的输入，并去重桌面端已经记录的目标消息', async t => {
   const dir = await mkdtemp(join(process.cwd(), '.runtime', 'goal-facts-'))
   t.after(() => rm(dir, { recursive: true, force: true }))

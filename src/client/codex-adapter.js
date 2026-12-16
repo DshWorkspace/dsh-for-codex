@@ -17,6 +17,7 @@ import { installMessageEdit } from './native-dsh/message-edit.jsx'
 import { installFileDownloads } from './native-dsh/file-downloads.jsx'
 import { installCommands } from './native-dsh/commands.jsx'
 import { installPlanDocuments } from './native-dsh/plan-document.jsx'
+import { installModelCalls } from './native-dsh/model-calls.jsx'
 import { installModelPicker } from './native-dsh/model-picker.js'
 import { installCodexSettings } from './native-dsh/codex-settings.jsx'
 import { installHistoryPreferences } from './native-dsh/history-preferences.jsx'
@@ -112,6 +113,7 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
       installThreadTitleSettings(ctx, signal, modelCatalog, loadModelCatalog)
       installCommands(ctx, nativeThreadId, aggregate)
       installPlanDocuments(ctx, ownsSession)
+      installModelCalls(ctx, ownsSession)
       installBackgroundTerminals(ctx, catalog.backgroundTerminals, nativeThreadId)
       installReadReceipts(ctx, catalog, nativeThreadId)
     },

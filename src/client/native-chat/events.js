@@ -1,5 +1,5 @@
 import { inlineAttachmentId } from './attachments.js'
-import { projectQuestionReply, projectTool, questionReplyContent } from './tools.js'
+import { cancelledToolId, projectQuestionReply, projectTool, questionReplyContent } from './tools.js'
 import { projectFileLinks } from './file-links.js'
 import { projectVisualizeReferences } from './visualize.js'
 import { subagentActivityEvent, subagentActivityKinds } from './subagent-activity.js'
@@ -108,7 +108,7 @@ function mergeCancelledToolCalls(items, cancelled, firstChanged, previous) {
       matched.set(index, { call })
     }
     const recovered = [...unmatched.values()]
-      .map(call => ({ call, item: { ...call, type: 'cancelledToolCall', id: `codex:cancelled:${call.id}` } }))
+      .map(call => ({ call, item: { ...call, type: 'cancelledToolCall', id: cancelledToolId(call.id) } }))
       .sort((a, b) => itemTime(a.item) - itemTime(b.item))
     const pending = new Map(recovered.map(tool => [tool.call.id, tool]))
     state = { calls: cancelled, matched, pending, recovered, recoveredThrough: [], items: [], untimedTail: 0 }

@@ -1,14 +1,22 @@
 import { toDiffHunks } from '../file-change.js'
 import { scopeTurnFile } from './file-links.js'
 
+/** 补录工具和模型调用标题共用该标识，避免与迟到的原生条目重复。 */
+export function cancelledToolId(id) {
+  return `codex:cancelled:${id}`
+}
+
 function command(item) {
   const { command, cwd, aggregatedOutput, exitCode } = item
+  // 事件回放可能借用上一个条目的时间。耗时只取原始计时，不用回填值。
+  const elapsed = Number.isFinite(item.startedAtMs) && Number.isFinite(item.completedAtMs)
+    ? item.completedAtMs - item.startedAtMs : item.durationMs
   return {
     name: 'bash',
     // RC.2 用 description 区分独立命令与持久终端，用末行标记还原退出码。
     args: { command, description: command, workdir: cwd },
     output: `${aggregatedOutput ?? ''}\n[exit code: ${exitCode ?? 'null'}]`,
-    meta: { cwd, codexStatus: item.status },
+    meta: { cwd, codexStatus: item.status, ...(Number.isFinite(elapsed) && elapsed >= 0 && { codexDurationMs: elapsed }) },
     isError: item.status === 'declined' || (item.status === 'failed' && exitCode == null),
   }
 }

@@ -7,6 +7,7 @@ import { planModeOf } from '../shared/plan-mode.js'
 import { goalCommandObjective } from '../shared/user-input.js'
 import { goalCompletion } from '../shared/goal-completion.js'
 import { recordTokenUsage, recordTurnTiming } from './rollout-usage.mjs'
+import { completeModelExecution, recordModelOutput, recordModelUsage } from './rollout-model-calls.mjs'
 import { recordContextItem } from './rollout-context.mjs'
 import { indexImageViews, recordImageView } from './rollout-images.mjs'
 
@@ -50,6 +51,7 @@ export function createRolloutFacts(path, signal, threadId, images) {
   const pendingTurns = new Map()
   const turnDirectories = new Map()
   const turnStats = new Map()
+  const turnModelCalls = new Map()
   const turnImageViews = new Map()
   let rebuildTurns = false
   let turns = []
@@ -90,13 +92,19 @@ export function createRolloutFacts(path, signal, threadId, images) {
   }
 
   function consume(text, filePath) {
-    if (!/"(?:task_started|turn_started|task_complete|turn_complete|turn_aborted|thread_rolled_back|thread_goal_(?:updated|cleared)|UserMessage|ImageView|plan_update|token_count|thread_settings_applied|turn_context|response_item|compacted)"/.test(text)) return
+    if (!/"(?:task_started|turn_started|task_complete|turn_complete|turn_aborted|thread_rolled_back|thread_goal_(?:updated|cleared)|UserMessage|ImageView|plan_update|token_count|token_usage_record|thread_settings_applied|turn_context|response_item|compacted)"/.test(text)) return
     let record
     try { record = JSON.parse(text) } catch { return }
     const value = record.payload
+    if (record.type === 'token_usage_record') {
+      const turn = turns.findLast(turn => turn.id === value?.turn_id)
+      if (recordModelUsage(turn, value)) pendingTurns.set(turn.id, turn)
+      return
+    }
     if (record.type === 'compacted') {
       // 压缩替换整个窗口。缺少替换历史时也必须丢弃旧窗口的估算。
       const turn = currentTurn()
+      turn.pendingResponse = undefined
       turn.context = {}
       if (Array.isArray(value?.replacement_history)) {
         for (const item of value.replacement_history) recordContextItem(turn.context, item)
@@ -186,6 +194,8 @@ export function createRolloutFacts(path, signal, threadId, images) {
       } else if (value?.type === 'token_count') {
         const turn = currentTurn()
         if (recordTokenUsage(turn, value.info, project.tokenUsage())) {
+          // 缺少逐次响应记录的旧历史仍有累计用量，不能把旧请求并入后续响应。
+          turn.pendingResponse = undefined
           pending.add('tokenUsage')
           if (turn.id) pendingTurns.set(turn.id, turn)
         }
@@ -211,6 +221,7 @@ export function createRolloutFacts(path, signal, threadId, images) {
     }
     if (record.type !== 'response_item') return
     recordContextItem(currentTurn().context, value)
+    const response = recordModelOutput(currentTurn(), value, record.timestamp)
     pending.add('contextBreakdown')
     if (!value?.call_id) return
     const goalCall = value.type === 'function_call' && !value.namespace && ['create_goal', 'update_goal'].includes(value.name)
@@ -221,10 +232,14 @@ export function createRolloutFacts(path, signal, threadId, images) {
       : value.type === 'function_call' && (goalCall || ['exec_command', 'shell_command', 'view_image'].includes(value.name)) ? value.arguments : undefined
     if (typeof input === 'string' && currentTurn().id) {
       pendingToolCalls.set(value.call_id, { id: value.call_id, name: value.name, input, startedAtMs: Date.parse(record.timestamp),
+        ...(value.name === 'exec' && { response }),
         ...(goalCall && { goalCall }) })
     } else if (value.type === 'custom_tool_call_output' || value.type === 'function_call_output') {
       const call = pendingToolCalls.get(value.call_id)
       pendingToolCalls.delete(value.call_id)
+      if (call?.response && completeModelExecution(currentTurn(), call, Date.parse(record.timestamp))) {
+        pendingTurns.set(currentTurn().id, currentTurn())
+      }
       if (call?.views?.length) {
         const turn = currentTurn()
         const location = { path: filePath, start: lineStart, end: lineStart + Buffer.byteLength(text) - 1 }
@@ -250,7 +265,7 @@ export function createRolloutFacts(path, signal, threadId, images) {
         // 有些请求在执行前取消，Codex 只保留这对原始调用和返回，常规轮次没有工具项。
         const turn = currentTurn()
         turn.cancelledToolCalls ??= []
-        const { goalCall, views, ...execution } = call
+        const { goalCall, views, response, ...execution } = call
         turn.cancelledToolCalls.push({ ...execution, output: value.output, completedAtMs: Date.parse(record.timestamp) })
         pending.add('cancelledToolCalls')
       }
@@ -314,10 +329,25 @@ export function createRolloutFacts(path, signal, threadId, images) {
       pendingTurns.clear()
       for (const id of turnDirectories.keys()) pendingTurns.set(id, null)
       for (const id of turnStats.keys()) pendingTurns.set(id, null)
+      for (const id of turnModelCalls.keys()) pendingTurns.set(id, null)
       for (const id of turnImageViews.keys()) pendingTurns.set(id, null)
       for (const turn of turns) if (turn.id) pendingTurns.set(turn.id, turn)
-      rebuildTurns = false
     }
+    // 长轮次的每次调用只追加新响应。回退或换文件才覆盖已有序列。
+    const calls = []
+    for (const [id, turn] of pendingTurns) {
+      if (!turn?.modelCalls) {
+        if (turnModelCalls.delete(id)) calls.push([id, null])
+        continue
+      }
+      const from = rebuildTurns ? 0 : turn.callsFrom
+      if (from == null) continue
+      turnModelCalls.set(id, turn.modelCalls)
+      calls.push([id, structuredClone(turn.modelCalls.slice(from))])
+      turn.callsFrom = undefined
+    }
+    if (calls.length) changes.turnModelCalls = Object.fromEntries(calls)
+    rebuildTurns = false
     // 常规追加只核对涉及的轮次。回退和换文件时才重建，向客户端显式发送已删除的键。
     for (const [key, field, saved] of [['turnWorkingDirectories', 'cwd', turnDirectories], ['turnStats', 'stats', turnStats],
       ['turnImageViews', 'imageViews', turnImageViews]]) {
@@ -387,6 +417,7 @@ export function createRolloutFacts(path, signal, threadId, images) {
       return changesOnly ? changes : {
         ...previous, ...(turnDirectories.size && { turnWorkingDirectories: Object.fromEntries(turnDirectories) }),
         ...(turnStats.size && { turnStats: Object.fromEntries(turnStats) }),
+        ...(turnModelCalls.size && { turnModelCalls: structuredClone(Object.fromEntries(turnModelCalls)) }),
         ...(turnImageViews.size && { turnImageViews: Object.fromEntries(turnImageViews) }),
       }
     } finally {
