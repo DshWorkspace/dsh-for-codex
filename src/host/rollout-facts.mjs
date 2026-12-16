@@ -7,6 +7,7 @@ import { planModeOf } from '../shared/plan-mode.js'
 import { goalCommandObjective } from '../shared/user-input.js'
 import { goalCompletion } from '../shared/goal-completion.js'
 import { recordTokenUsage, recordTurnTiming } from './rollout-usage.mjs'
+import { recordContextItem } from './rollout-context.mjs'
 
 const statuses = new Set(['pending', 'in_progress', 'completed'])
 const userCancelled = /^(?:aborted by user(?: after \d[\d.msµnh ]*)?\.?|Wall time: \d+(?:\.\d+)? seconds\r?\naborted by user)\s*$/i
@@ -68,7 +69,7 @@ export function createRolloutFacts(path, signal, threadId) {
   let queue = Promise.resolve()
 
   function currentTurn() {
-    if (!turns.length) turns.push({})
+    if (!turns.length) turns.push({ context: {} })
     return turns.at(-1)
   }
 
@@ -78,10 +79,20 @@ export function createRolloutFacts(path, signal, threadId) {
   }
 
   function consume(text) {
-    if (!/task_started|turn_started|task_complete|turn_complete|turn_aborted|thread_rolled_back|thread_goal_(?:updated|cleared)|UserMessage|plan_update|update_plan|(?:create|update)_goal|function_call_output|token_count|thread_settings_applied|turn_context|custom_tool_call|exec_command|shell_command/.test(text)) return
+    if (!/"(?:task_started|turn_started|task_complete|turn_complete|turn_aborted|thread_rolled_back|thread_goal_(?:updated|cleared)|UserMessage|plan_update|token_count|thread_settings_applied|turn_context|response_item|compacted)"/.test(text)) return
     let record
     try { record = JSON.parse(text) } catch { return }
     const value = record.payload
+    if (record.type === 'compacted') {
+      // 压缩替换整个窗口。缺少替换历史时也必须丢弃旧窗口的估算。
+      const turn = currentTurn()
+      turn.context = {}
+      if (Array.isArray(value?.replacement_history)) {
+        for (const item of value.replacement_history) recordContextItem(turn.context, item)
+      }
+      pending.add('contextBreakdown')
+      return
+    }
     if (record.type === 'turn_context') {
       const turn = currentTurn()
       const turnId = value?.turn_id ?? turn.id
@@ -107,7 +118,8 @@ export function createRolloutFacts(path, signal, threadId) {
     if (record.type === 'event_msg') {
       if (value?.type === 'task_started' || value?.type === 'turn_started') {
         if (!value.turn_id || turns.at(-1)?.id !== value.turn_id) {
-          turns.push({ id: value.turn_id })
+          // 只复制三项计数。回退删除后续轮次即可恢复当时的活跃窗口。
+          turns.push({ id: value.turn_id, context: { ...turns.at(-1)?.context } })
           pending.add('turnPermission')
         }
         if (value.turn_id && value.turn_attribution?.turn_trigger === 'goal' && pendingGoalInput) {
@@ -184,7 +196,10 @@ export function createRolloutFacts(path, signal, threadId) {
       }
       return
     }
-    if (record.type !== 'response_item' || !value?.call_id) return
+    if (record.type !== 'response_item') return
+    recordContextItem(currentTurn().context, value)
+    pending.add('contextBreakdown')
+    if (!value?.call_id) return
     const goalCall = value.type === 'function_call' && !value.namespace && ['create_goal', 'update_goal'].includes(value.name)
       ? value.name
       : value.type === 'custom_tool_call' && value.name === 'exec'
@@ -247,6 +262,11 @@ export function createRolloutFacts(path, signal, threadId) {
     todos: () => turns.findLast(turn => turn.todos !== undefined)?.todos,
     tokenUsage: () => turns.findLast(turn => turn.totalUsage)?.totalUsage,
     contextPressure: () => turns.findLast(turn => turn.contextPressure !== undefined)?.contextPressure,
+    contextBreakdown() {
+      const context = turns.at(-1)?.context
+      // 旧记录可能只有消息。缺失的指令和工具定义不能显示为零。
+      if (context?.systemTokens && context.toolsTokens != null && context.messageTokens != null) return { ...context }
+    },
     settingsStamp: () => settingsChanges ? `${generation}:${settingsChanges}` : undefined,
     permission() {
       const turn = turns.findLast(turn => turn.permission)?.permission

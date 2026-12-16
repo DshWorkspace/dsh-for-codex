@@ -290,6 +290,8 @@ MCP 服务查询、OAuth 登录和插件 App 状态查询共用设置面板的�
 
 DSH 的任务清单投影自原生 rollout 中已确认的 `update_plan` 调用。上下文占用来自同一原生记录的最近上下文 token 总量与模型窗口容量，在原生输入栏和 `/status` 中显示。实时连接复用已扫描的字节位置，追加记录只更新受影响的元数据字段。工作目录按轮次 ID 合并，SSE 只传新增、更正和移除的目录。回退时显式清除已删除轮次的补充记录，重连时重新读取当前 rollout。实时连接关闭时取消该连接的扫描。
 
+输入栏的 `contextBreakdown` 独立估算当前窗口的组成，沿用 DSH 的 `@deepseek-ai/dsh-token-meter/estimate`。从 `response_item` 读取系统和开发者指令、工具定义、消息及工具往返，跳过会话元数据和事件中的副本。每轮只继承三个计数，回退恢复上一轮的值。压缩时用 `compacted.replacement_history` 整体替换，按 Codex 的 `estimate_compaction_content_length` 口径将加密摘要折算为对话 Token。缺少分类依据时清除明细。三项不参与 `contextPressure` 和累计用量的计算。
+
 ### 性能与用量
 
 Host 在原有 rollout 扫描里分别读取 `token_count` 的累计用量和最近上下文。累计快照去重后按差值计入当前轮，缓存读写从输入中分开，推理保留为输出的子集。结束记录按轮次 ID 提供总耗时和可选的首 Token 延迟。SSE 发送会话用量和变动轮次的统计，沿用工作目录的增量比对和回退清理。

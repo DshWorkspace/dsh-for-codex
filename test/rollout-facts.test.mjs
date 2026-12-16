@@ -3,6 +3,7 @@ import { appendFile, mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promise
 import { join } from 'node:path'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
+import { estimateMessage, estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import { createRolloutFacts } from '../src/host/rollout-facts.mjs'
 
 test('恢复自动目标轮次的输入，并去重桌面端已经记录的目标消息', async t => {
@@ -154,6 +155,70 @@ test('上下文表采用原生上次上下文总量和窗口容量', async t => 
   assert.equal(await reader.read(), null)
   await appendFile(path, frame({ last_token_usage: { total_tokens: 5000 }, model_context_window: 20000 }))
   assert.deepEqual((await reader.read()).contextPressure, { pressureTokens: 5000, contextWindow: 20000 })
+})
+
+test('上下文按当前窗口的指令、工具定义和消息估算，压缩后替换旧内容，回退恢复旧窗口', async t => {
+  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'context-window-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'native.jsonl')
+  const line = (type, payload) => JSON.stringify({ type, payload }) + '\n'
+  const item = payload => line('response_item', payload)
+  const event = (type, fields) => line('event_msg', { type, ...fields })
+  const usage = total_tokens => event('token_count', { info: {
+    last_token_usage: { total_tokens }, model_context_window: 10000,
+  } })
+  const message = (role, text) => ({ type: 'message', role, content: [{ type: 'input_text', text }] })
+  const price = (role, text) => estimateMessage({ role, content: [{ type: 'text', text }] })
+  const tools = { type: 'additional_tools', role: 'developer', tools: [{ type: 'function', name: 'read' }] }
+  const ask = message('user', '读取文件')
+  ask.content.push({ type: 'input_image', image_url: 'data:image/png;base64,' + 'A'.repeat(20000) })
+  await writeFile(path, line('session_meta', { base_instructions: { text: '基础指令' } })
+    + event('task_started', { turn_id: 'a' }) + item(tools) + item(message('developer', '基础指令'))
+    + item(ask) + event('item_completed', { item: { type: 'UserMessage', content: ask.content } })
+    + item({ type: 'custom_tool_call', call_id: 'c', name: 'exec', input: 'read()' })
+    + item({ type: 'custom_tool_call_output', call_id: 'c', output: [{ type: 'input_text', text: '文件内容' }] })
+    + usage(2000))
+  const facts = createRolloutFacts(path, t.signal)
+  const read = () => facts.read({ changesOnly: true })
+  const first = await read()
+  const call = estimateMessage({ role: 'assistant', content: [{ type: 'tool-call', name: 'exec', arguments: 'read()' }] })
+  assert.deepEqual(first.contextBreakdown, {
+    systemTokens: price('system', '基础指令'), toolsTokens: estimateToolsTokens(tools),
+    messageTokens: price('user', '读取文件') + call + price('tool', '文件内容'),
+  })
+  await appendFile(path, usage(2000))
+  assert.equal(await read(), null)
+
+  const added = { type: 'additional_tools', tools: [{ name: 'edit' }] }
+  await appendFile(path, event('task_started', { turn_id: 'b' }) + item(added)
+    + item(message('assistant', '已读')) + usage(2100))
+  assert.deepEqual((await read()).contextBreakdown, {
+    ...first.contextBreakdown, toolsTokens: first.contextBreakdown.toolsTokens + estimateToolsTokens(added),
+    messageTokens: first.contextBreakdown.messageTokens + price('assistant', '已读'),
+  })
+
+  const compacted = line('compacted', { replacement_history: [
+    tools, message('developer', '压缩后指令'), message('user', '保留的消息'),
+    { type: 'compaction', encrypted_content: 'a'.repeat(1201) },
+  ] })
+  await appendFile(path, compacted + usage(420))
+  const compressed = await read()
+  assert.deepEqual(compressed.contextPressure, { pressureTokens: 420, contextWindow: 10000 })
+  assert.deepEqual(compressed.contextBreakdown, {
+    systemTokens: price('system', '压缩后指令'), toolsTokens: estimateToolsTokens(tools),
+    messageTokens: price('user', '保留的消息') + 101,
+  })
+  assert.deepEqual(await createRolloutFacts(path, t.signal).read(), compressed)
+  await appendFile(path, item({ type: 'function_call_output', call_id: 'f', output: '新结果' }) + usage(500))
+  assert.deepEqual((await read()).contextBreakdown, {
+    ...compressed.contextBreakdown, messageTokens: compressed.contextBreakdown.messageTokens + price('tool', '新结果'),
+  })
+  await appendFile(path, line('compacted', { message: '只有摘要' }) + usage(250))
+  assert.deepEqual(await read(), { contextPressure: { pressureTokens: 250, contextWindow: 10000 }, contextBreakdown: null })
+  await appendFile(path, event('thread_rolled_back', { num_turns: 1 }))
+  assert.deepEqual(await read(), first)
+  await writeFile(path, item(message('developer', '旧指令')) + item(ask) + usage(300))
+  assert.deepEqual(await read(), { contextPressure: { pressureTokens: 300, contextWindow: 10000 }, contextBreakdown: null })
 })
 
 test('累计用量按轮拆分，重复快照、迟到计时和回退只推送变化的轮次', async t => {

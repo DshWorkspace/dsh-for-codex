@@ -509,6 +509,27 @@ test('整轮速度按已计时的输出加权，增量替换、回退和重连�
   assert.equal(stats().durationMs, 2000)
 })
 
+test('上下文面板随增量明细更新，压缩缺少明细和重连时清空，聊天记录不重建', async t => {
+  const source = mockTransport(t)
+  const { session, events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const send = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const breakdown = () => session.projections.faceOf('contextBreakdown').getSnapshot()
+  await send({ type: 'snapshot', mode: 'live', page: { data: [turn('active', 'inProgress', [ask])] } })
+  const messages = events.getSnapshot()
+  const contextPressure = { pressureTokens: 240, contextWindow: 1000 }
+  const contextBreakdown = { systemTokens: 10, toolsTokens: 40, messageTokens: 170 }
+  await send({ type: 'rollout-facts', contextPressure, contextBreakdown })
+  assert.deepEqual(breakdown(), contextBreakdown)
+  await send({ type: 'rollout-facts', contextBreakdown: null })
+  assert.equal(breakdown(), undefined)
+  assert.deepEqual(session.projections.faceOf('contextPressure').getSnapshot(), contextPressure)
+  await send({ type: 'rollout-facts', contextBreakdown })
+  assert.deepEqual(breakdown(), contextBreakdown)
+  assert.equal(events.getSnapshot(), messages)
+  await source().onopen()
+  assert.equal(breakdown(), undefined)
+})
+
 test('活动轮次显示自己的权限，切换后续权限和重新连接按轮次核对', async t => {
   const source = mockTransport(t)
   const { session } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
