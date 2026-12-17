@@ -5,11 +5,13 @@ import { useEffect, useId, useState, useSyncExternalStore } from 'react'
 import { acpAgentPresets } from '../../shared/acp-presets.js'
 import { leaveBlock } from '../web-mode.jsx'
 import { AcpDefaults } from './defaults.jsx'
+import { permissionLabels } from './permissions.jsx'
 import { acpSourcesChanged, createAcpSettingsRequests, parseAcpArguments, parseAcpMcpServers } from './settings-state.js'
 
 const locale = 'acp.settings'
 const labels = {
   zh: {
+    ...permissionLabels.zh,
     title: 'ACP Agents', loading: '正在读取 ACP Agent 设置…', empty: '尚未配置 ACP Agent。', retry: '重试',
     add: '添加 Agent', adding: '正在添加…', custom: '自定义', edit: '编辑', done: '完成', cancel: '取消', remove: '移除 Agent',
     removeTitle: '移除 {name}？', removeHelp: '此操作会从当前实例移除该来源。会话仍保存在 Agent 中。',
@@ -29,6 +31,7 @@ const labels = {
     submission: '请等待当前的提交完成。', draft: '刷新会放弃只保存在当前页面的编辑、模型选择或附件。是否继续？',
   },
   en: {
+    ...permissionLabels.en,
     title: 'ACP Agents', loading: 'Reading ACP Agent settings…', empty: 'No ACP Agents are configured.', retry: 'Retry',
     add: 'Add Agent', adding: 'Adding…', custom: 'Custom', edit: 'Edit', done: 'Done', cancel: 'Cancel', remove: 'Remove Agent',
     removeTitle: 'Remove {name}?', removeHelp: 'This removes the source from this instance. Sessions remain with the Agent.',

@@ -46,6 +46,7 @@ const hook = registerHooks({
 })
 const { installModelPicker } = await import('../src/client/native-dsh/model-picker.js')
 const { installPermissions } = await import('../src/client/native-dsh/permissions.js')
+const { installAcpPermissionPicker } = await import('../src/client/native-acp/permissions.jsx')
 const { installTurnViews } = await import('../src/client/native-dsh/turn-views.jsx')
 const { withWorkspaceSourceMenu } = await import('../src/client/native-dsh/harness-picker.jsx')
 hook.deregister()
@@ -263,6 +264,40 @@ test('混排权限读取和修改指向 Codex 原始线程，DSH 菜单及 Gener
     ['/api/codex/permissions', { threadId: rawId }],
     ['/api/codex/permission-action', { action: 'select', threadId: rawId, profileId: ':read-only' }],
   ])
+})
+
+test('ACP 权限菜单使用当前会话的选项和原生确认标识，切换写回 Agent 值', async t => {
+  const sent = []
+  const acpConfigOptions = createSnapshotStore([])
+  const session = { acpConfigOptions, async setConfigOption(...args) { sent.push(args); return { ok: true } } }
+  const original = { select: () => assert.fail('ACP 不应提交原生 DSH 权限命令') }
+  function Native() {}
+  const picker = { locale: 'permission.access', inject: () => original, component: Native }
+  const { ctx } = controls(t, { entries: { 'conversation.input.permission': picker }, fetch: () => assert.fail() })
+  const id = 'claude:same'
+  ctx.sessions.binding = key => key === id ? { session } : undefined
+  installAcpPermissionPicker(ctx, key => key === id)
+  for (const key of [rawId, displayId]) {
+    assert.strictEqual(picker.inject(key), original)
+    assert.equal(picker.component(original).type, Native)
+  }
+  const branch = picker.component(picker.inject(id))
+  const render = () => branch.type(branch.props)
+  acpConfigOptions.set([{ id: 'mode', category: 'mode', type: 'select', options: [{ value: 'plan' }] }])
+  assert.equal(render(), null)
+  const mode = { id: 'access', type: 'select', permissionAgent: 'claude', currentValue: 'acceptEdits',
+    options: ['acceptEdits', 'auto', 'bypassPermissions'].map(value => ({ value })) }
+  acpConfigOptions.set([mode])
+  const view = render().props.children[0]
+  assert.equal(view.type, Native)
+  const choices = view.props.usePermissionCatalog(state => state.value.options)
+  assert.deepEqual(choices.map(item => item.value), ['acp:acceptEdits', 'auto', 'danger-full-access'])
+  assert.equal(view.props.useProjection('permissions').currentValue, 'acp:acceptEdits')
+  await view.props.select('danger-full-access')
+  assert.deepEqual(sent, [['access', 'bypassPermissions']])
+  acpConfigOptions.set([{ ...mode, options: [{ value: 'acceptEdits' }] }])
+  assert.equal(await render().props.children[0].props.select('danger-full-access'), false)
+  assert.equal(sent.length, 1)
 })
 
 test('混排轨迹只读取 Codex 来源的事件投影', t => {

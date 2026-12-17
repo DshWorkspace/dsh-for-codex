@@ -45,7 +45,7 @@ async function fixture() {
       const agentCapabilities = capabilityMode === 'partial' ? {}
         : { ...(capabilityMode !== 'resume' && { loadSession: true }), sessionCapabilities: { list: {}, resume: {} } }
       if (capabilityMode === 'grok') return { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } },
-        _meta: { grokShell: true, availableCommands: [{ name: 'compact' }], hostname: secret } }
+        _meta: { grokShell: true, agentVersion: '1.0.96', availableCommands: [{ name: 'compact' }], hostname: secret } }
       if (capabilityMode === 'claude') return { protocolVersion: 1, agentCapabilities: { _meta: { claudeCode: { promptQueueing: true } } },
         _meta: { steering: { supported: true } } }
       return { protocolVersion: PROTOCOL_VERSION, agentCapabilities }
@@ -132,6 +132,7 @@ async function fixture() {
       }
       return { stopReason: 'end_turn' }
     })
+    .onNotification('_x.ai/yolo_mode_changed', value => value, ({ params }) => record('approval-mode', params))
     .onNotification(methods.agent.session.cancel, ({ params }) => {
       cancelled.add(params.sessionId)
       record('cancel', params)
@@ -586,6 +587,33 @@ test('断线保留请求回执，重开只重放 Agent 原生历史', { timeout:
   const received = await messages()
   assert.equal(received.filter(event => event.method === 'spawn').length, 2)
   assert.deepEqual(received.filter(event => event.method === 'prompt').map(event => event.text), ['disconnect', 'after reconnect'])
+})
+
+test('Grok 在创建时指定审批，切换同时写入两个开关且不伪造确认或投递消息', { timeout: 7000 }, async t => {
+  const { action, watch, messages } = await host(t, 'grok')
+  const configId = 'grok-approval'
+  await action({ action: 'new', cwd, defaults: { [configId]: 'invalid' } }, 400)
+  const { session: { sessionId } } = await action({ action: 'new', cwd, defaults: { [configId]: 'auto' } })
+  const until = await watch(sessionId)
+  const approval = state => state.configOptions.find(item => item.permissionAgent === 'grok')
+  const initial = await until(state => approval(state)?.currentValue === 'auto')
+  assert.equal(approval(initial).defaultOnly, false)
+  const choose = (value, status) => action({ action: 'config', sessionId, configId, value, clientIdentifier: 'injected' }, status)
+  await choose('unknown', 400)
+  await choose('always-approve')
+  await until(state => approval(state)?.currentValue === 'always-approve')
+  await choose('ask')
+  await until(state => approval(state)?.currentValue === 'ask')
+  // 紧接一条有回执的请求，确保子进程已经消费此前所有无回执通知。
+  await action({ action: 'config', sessionId, configId: 'thinking', value: 'high' })
+  const sent = await messages()
+  assert.deepEqual(sent.filter(item => item.method === 'new').map(item => item._meta),
+    [{ askUserQuestion: true, autoMode: true, yoloMode: false }])
+  assert.deepEqual(sent.filter(item => item.method === 'approval-mode'), ['always-approve', 'ask'].map(value => ({
+    method: 'approval-mode', sessionId, clientIdentifier: 'dsh-session-' + sessionId,
+    permission_mode: value, yolo_mode: value === 'always-approve', auto_mode: false,
+  })))
+  assert.equal(sent.some(item => item.method === 'prompt'), false)
 })
 
 test('Grok 提前发布命令、原生问答、带图插话和可编辑的待发消息走同一条连接', { timeout: 7000 }, async t => {

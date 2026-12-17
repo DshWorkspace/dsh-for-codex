@@ -2,10 +2,12 @@ import { createHash, randomUUID } from 'node:crypto'
 import { methods } from '@agentclientprotocol/sdk'
 import { AcpHostError, publicAcpError } from './transport.mjs'
 import { acpCommands, sessionOptions } from './extensions.mjs'
+import { grokApproval, requestGrokApproval } from './grok-approval.mjs'
 import { acpInteraction, cancelledInteraction } from './interactions.mjs'
 import { AcpQueue, sendAcpPrompt, turnFailure } from './turns.mjs'
 import { acpManagement } from './management.mjs'
 import { acpAnswerUpdate, acpHistoryTurns } from '../../shared/acp-history.js'
+import { optionChoices } from '../../shared/acp-presets.js'
 
 function contentDigest(content) {
   return createHash('sha256').update(JSON.stringify(content)).digest('hex')
@@ -42,6 +44,7 @@ export class AcpSession {
   #opening
   #error
   #configOptions = []
+  #requestedApproval
   #configRevision = 0
   #configQueue = Promise.resolve()
   #receipts = new Map()
@@ -89,13 +92,18 @@ export class AcpSession {
   }
 
   get snapshot() {
+    // Grok 不会回传当前审批策略。单独附加请求值，避免模型目录更新覆盖它。
+    const configOptions = this.capabilities.grok && ['idle', 'running'].includes(this.#status)
+      ? [...this.#configOptions, { ...grokApproval, currentValue: this.#requestedApproval,
+        defaultOnly: !this.capabilities.grokSessionApproval }]
+      : this.#configOptions
     return {
       info: this.info, status: this.#status, revision: this.#revision, log: this.#log,
       capabilities: this.capabilities, commands: this.#commands ?? this.capabilities.commands ?? [],
       acpManagement: acpManagement(this.capabilities, this.#log, Boolean(this.transport), this.#observedTasks), tier: this.#tier,
       queue: this.#queue.items, queuePaused: this.#queue.paused,
       permissions: Array.from(this.#permissions.values(), ({ view }) => view),
-      configOptions: this.#configOptions, acceptedRequestIds: Array.from(this.#receipts.keys()),
+      configOptions, acceptedRequestIds: Array.from(this.#receipts.keys()),
       ...(this.#error && { error: this.#error }),
     }
   }
@@ -135,8 +143,9 @@ export class AcpSession {
     this.#log.push({ ...entry, time })
   }
 
-  useNewSession(transport, response, capabilities) {
+  useNewSession(transport, response, capabilities, approval) {
     this.transport = transport
+    this.#requestedApproval = approval
     this.created = true
     this.info = { ...this.info, blank: true }
     this.#recordActivity(Date.now())
@@ -151,6 +160,7 @@ export class AcpSession {
       this.cancelPermissions(false)
     }
     this.transport = undefined
+    this.#requestedApproval = undefined
     this.#status = archived ? 'idle' : 'opening'
     this.#commands = undefined
     this.#configOptions = []
@@ -293,6 +303,7 @@ export class AcpSession {
 
   #unavailable(message) {
     this.transport = undefined
+    this.#requestedApproval = undefined
     this.#queue.paused = true
     this.#queue.native = []
     this.#commands = undefined
@@ -510,7 +521,7 @@ export class AcpSession {
       const value = defaults[option.id]
       if (value === option.currentValue) continue
       try {
-        if (!option.options.flatMap(item => item.options ?? [item]).some(item => item.value === value)) {
+        if (!optionChoices(option).some(item => item.value === value)) {
           throw new AcpHostError('此会话没有对应的默认选项。', 409)
         }
         await this.configure(option.id, value)
@@ -531,10 +542,21 @@ export class AcpSession {
 
   async #configure(transport, configId, value) {
     if (!transport || this.transport !== transport) throw new AcpHostError('ACP Agent 连接已断开。', 503)
+    if (this.capabilities.grok && configId === grokApproval.id) {
+      await requestGrokApproval(transport, this.info.sessionId, value)
+      if (this.transport === transport) {
+        this.#requestedApproval = value
+        this.#publish()
+      }
+      return
+    }
     const option = this.#configOptions.find(option => option.id === configId)
     if (!option) throw new AcpHostError('Agent 未提供此配置项。', 400)
     if (option.type === 'boolean' ? typeof value !== 'boolean' : typeof value !== 'string') {
       throw new AcpHostError('ACP 配置值类型不符。', 400)
+    }
+    if (option.permissionAgent && !optionChoices(option).some(item => item.value === value)) {
+      throw new AcpHostError('此会话没有对应的权限选项。', 409)
     }
     const revision = this.#configRevision
     const { sessionId } = this.info
@@ -545,7 +567,7 @@ export class AcpSession {
     const response = await transport.agent.request(method, params)
     if (this.transport === transport && this.#configRevision === revision) {
       this.#configOptions = response?.configOptions ? sessionOptions(response, this.capabilities, this.#configOptions)
-        : this.#configOptions.map(item => item.id === configId ? { ...item, currentValue: value } : item)
+        : this.#configOptions.map(item => item === option ? { ...item, currentValue: value } : item)
       this.#configRevision++
       this.#publish()
     }

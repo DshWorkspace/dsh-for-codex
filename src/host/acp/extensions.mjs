@@ -55,6 +55,13 @@ export function acpCapabilities(response) {
   if (meta?.grokShell || caps._meta?.['x.ai/capabilities']) {
     result.grok = true
     result.models = modelOptions(meta?.modelState, true)
+    // 旧实现只按客户端广播。1.0.96 是已验证支持通知中 sessionId 的最低版本，
+    // 握手未声明独立能力时，未知版本只允许在 session/new 中指定策略。
+    const version = meta?.agentVersion
+    if (typeof version === 'string' && /^\d+\.\d+\.\d+$/u.test(version)
+      && version.localeCompare('1.0.96', 'en', { numeric: true }) >= 0) {
+      result.grokSessionApproval = true
+    }
   }
   if (meta?.availableCommands) result.commands = acpCommands(meta.availableCommands)
   if (meta?.steering?.supported) result.steering = true
@@ -71,9 +78,9 @@ export function acpCapabilities(response) {
 
 /** 保留标准选项的原生 ID。旧版模式和模型只补缺，不重复显示，不允许 Agent 指定写方法。 */
 export function sessionOptions(response, caps, previous = []) {
-  const options = (response?.configOptions ?? []).map(({ method, ...option }) => ({ ...option, id: option.id ?? option.configId }))
+  const options = (response?.configOptions ?? []).map(({ method, permissionAgent, ...option }) => ({ ...option, id: option.id ?? option.configId }))
   // Grok 实现了 session/set_mode 和 current_mode_update，但会话建立响应不含 modes。
-  // 历史的当前值未知时保留空选择，避免把默认模式误报为 Agent 已确认的权限。
+  // 历史的当前值未知时保留空选择，不推断工作模式。
   const modes = response?.modes ?? (caps.grok && !previous.some(item => item.category === 'mode') ? {
     availableModes: [{ id: 'default', name: 'Agent' }, { id: 'plan', name: 'Plan' }, { id: 'ask', name: 'Ask' }],
   } : undefined)
@@ -87,6 +94,9 @@ export function sessionOptions(response, caps, previous = []) {
   for (const option of [...fallback, ...previous.filter(item => item.method)]) {
     if (!options.some(item => item.id === option.id || item.category === option.category)) options.push(option)
   }
+  // 两家把计划与审批放在同一原生选项里。Grok 和未知来源的 mode 仍为工作模式。
+  const mode = options.find(option => option.category === 'mode' && option.type === 'select')
+  if (mode && (caps.claude || caps.antigravity)) mode.permissionAgent = caps.claude ? 'claude' : 'antigravity'
   return options
 }
 

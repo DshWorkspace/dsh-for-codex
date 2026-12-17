@@ -43,6 +43,69 @@ function openSession(caps, request) {
 }
 const message = text => [{ type: 'text', text }]
 
+test('Grok 只在支持会话隔离的版本发送通知，写入失败和重连不误报策略', async () => {
+  const calls = []
+  const approval = record => record.snapshot.configOptions.find(option => option.permissionAgent === 'grok')
+  for (const agentVersion of [undefined, '1.0.95', 'unknown', '1.0.96', '1.1.0']) {
+    const caps = acpCapabilities({ protocolVersion: 1, agentCapabilities: { loadSession: true },
+      _meta: { grokShell: true, agentVersion } })
+    const record = openSession(caps, async () => ({}))
+    const transport = record.transport
+    transport.agent.notify = async (method, params) => calls.push({ method, params })
+    const { id } = approval(record)
+    assert.equal(approval(record).currentValue, undefined)
+    if (agentVersion !== '1.0.96' && agentVersion !== '1.1.0') {
+      assert.equal(approval(record).defaultOnly, true)
+      await assert.rejects(record.configure(id, 'always-approve'), { status: 409 })
+      assert.equal(calls.length, 0)
+      continue
+    }
+    await record.configure(id, 'auto')
+    assert.deepEqual(calls.at(-1).params, { sessionId: 's', clientIdentifier: 'dsh-session-s',
+      yolo_mode: false, auto_mode: true, permission_mode: 'auto' })
+    record.update({ sessionUpdate: 'current_mode_update', currentModeId: 'plan' })
+    record.modelsChanged({ currentModelId: 'm', availableModels: [{ modelId: 'm', name: 'New' }] })
+    assert.equal(approval(record).currentValue, 'auto')
+    transport.agent.notify = async () => { throw new Error('disconnected') }
+    await assert.rejects(record.configure(id, 'ask'), /disconnected/)
+    assert.equal(approval(record).currentValue, 'auto')
+    record.disconnect(new Error('closed'))
+    assert.equal(approval(record), undefined)
+    await record.open({ ...transport, agent: { request: async (_, params) => {
+      assert.deepEqual(params._meta, { askUserQuestion: true })
+      return {}
+    } } })
+    assert.equal(approval(record).currentValue, undefined)
+  }
+})
+
+test('仅已知 Agent 的原生模式进入权限菜单，更新目录后拒绝过期选择并沿用会话审批', async () => {
+  const mode = { id: 'access', category: 'mode', type: 'select', currentValue: 'default',
+    options: [{ group: 'permissions', options: [{ value: 'default' }, { value: 'auto' }] }] }
+  const configOptions = [mode]
+  assert.equal(sessionOptions({ configOptions: [{ ...mode, permissionAgent: 'claude' }] }, {})[0].permissionAgent, undefined)
+  assert.equal(sessionOptions({ configOptions }, { antigravity: true })[0].permissionAgent, 'antigravity')
+  const sent = []
+  const record = openSession({ claude: true }, async (method, params) => {
+    sent.push([method, params])
+    record.update({ sessionUpdate: 'current_mode_update', currentModeId: 'default' })
+    return {}
+  })
+  record.update({ sessionUpdate: 'config_option_update', configOptions })
+  const answer = record.requestPermission('session/request_permission', {
+    toolCall: { toolCallId: 'existing' }, options: [{ optionId: 'deny', name: '拒绝', kind: 'reject_once' }],
+  }, record.transport.signal)
+  await record.applyDefaults({ access: 'auto' })
+  assert.deepEqual(sent, [['session/set_config_option', { sessionId: 's', configId: 'access', value: 'auto' }]])
+  assert.equal(record.snapshot.configOptions[0].currentValue, 'default')
+  record.update({ sessionUpdate: 'config_option_update', configOptions: [{ ...mode, options: [{ value: 'default' }] }] })
+  assert.equal(record.snapshot.configOptions[0].permissionAgent, 'claude')
+  await assert.rejects(record.configure('access', 'auto'), { status: 409 })
+  assert.equal(sent.length, 1)
+  record.settlePermission(record.snapshot.permissions[0].requestId, 'deny')
+  assert.deepEqual(await answer, { outcome: { outcome: 'selected', optionId: 'deny' } })
+})
+
 test('v2 接收回执和子会话 idle 均不推进队列，子会话审批跨越根轮次', async () => {
   const calls = []
   const record = openSession({ v2: true }, async (method, params) => { calls.push([method, params]); return {} })

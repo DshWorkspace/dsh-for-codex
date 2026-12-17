@@ -16,6 +16,7 @@ import { cancelledInteraction } from './interactions.mjs'
 import { manageAcpSession } from './management.mjs'
 import { promptBlocks } from './turns.mjs'
 import { grokRequest } from './extensions.mjs'
+import { grokApproval, grokApprovalFlags } from './grok-approval.mjs'
 
 const prefix = '/api/acp/'
 
@@ -210,7 +211,9 @@ function createAgent(ownerSignal, subprocess, remove) {
       signal.throwIfAborted()
       // 一旦发送 session/new，即使浏览器断开也保留 Agent 创建成功的原生会话。
       const input = { cwd, mcpServers: transport.mcpServers(capabilities) }
-      if (capabilities.grok) input._meta = { askUserQuestion: true }
+      const approval = capabilities.grok ? defaults?.[grokApproval.id] : undefined
+      if (capabilities.grok) input._meta = { askUserQuestion: true,
+        ...(approval !== undefined && grokApprovalFlags(approval)) }
       if (additionalDirectories?.length) {
         if (!capabilities.sessionCapabilities?.additionalDirectories) throw new AcpHostError('Agent 不支持附加目录。', 409)
         input.additionalDirectories = additionalDirectories.map(directory)
@@ -222,7 +225,7 @@ function createAgent(ownerSignal, subprocess, remove) {
         transport.signal.throwIfAborted()
         const record = session(response.sessionId, cwd, true)
         if (input.additionalDirectories) record.info.additionalDirectories = input.additionalDirectories
-        record.useNewSession(transport, response, capabilities)
+        record.useNewSession(transport, response, capabilities, approval)
         for (const update of connection.updates.get(response.sessionId) ?? []) record.update(update)
         if (defaults) await record.applyDefaults(defaults)
         return record.info

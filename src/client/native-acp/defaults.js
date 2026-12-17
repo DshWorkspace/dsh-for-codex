@@ -11,10 +11,8 @@ export function acpDefaults(id) {
   return agents.get(id)
 }
 
-export { optionChoices } from './model-options.js'
-
 export function rememberAcpOptions(agentId, options) {
-  const supported = options.filter(option => ['model', 'thought_level', 'mode'].includes(option.category)
+  const supported = options.filter(option => (option.permissionAgent || ['model', 'thought_level', 'mode'].includes(option.category))
     && option.type === 'select')
   if (!supported.length) return
   const directory = acpDefaults(agentId).options

@@ -3,7 +3,8 @@ import { useRef, useState, useSyncExternalStore } from 'react'
 import { McpRequestCard, mcpInteractionLabels } from '../native-dsh/mcp-interaction.jsx'
 import { FileChangesRow, changeLabels } from '../native-dsh/turn-changes.jsx'
 import { acpChanges } from './content.js'
-import { optionChoices } from './defaults.js'
+import { optionChoices } from '../../shared/acp-presets.js'
+import { installAcpPermissionPicker } from './permissions.jsx'
 import { installAcpCommands } from './commands.jsx'
 import { ApprovalFallback } from '../native-dsh/approval-ui.jsx'
 import { replaceMethod } from '../native-dsh/replace-method.js'
@@ -109,7 +110,7 @@ function ConfigControls({ acpSourceSession: session, t, useSession }) {
   const paused = useSession(state => state.queuePaused)
   return <>
     {paused && <Button size="sm" variant="outline" onClick={() => session.updateQueue(null, { kind: 'resume' })}>{t('resume')}</Button>}
-    {options.filter(option => option.type === 'boolean' || option.type === 'select')
+    {options.filter(option => !option.permissionAgent && (option.type === 'boolean' || option.type === 'select'))
       .map(option => <ConfigOption key={option.id} {...{ option, session, t }} />)}
   </>
 }
@@ -152,12 +153,10 @@ export function installAcpControls(ctx, ownsSession) {
       name: configSlot, id: 'acp-options', locale, order: 60, inject: sessionProps,
     }, props => props.acpSourceSession ? <ConfigControls {...props} /> : null))
 
-    // ACP 的配置来自 Agent 握手。原生模型和权限控件仍适用于各自的 DSH/Codex 会话。
-    for (const slot of ['conversation.input.model', 'conversation.input.permission']) {
-      adaptSlot(scope, slot, () => true, (inject, Native) => ({
-        inject: (id, ...args) => ownsSession(id) ? { acpSession: true } : inject(id, ...args),
-        component: ({ acpSession, ...props }) => acpSession ? null : <Native {...props} />,
-      }))
-    }
+    installAcpPermissionPicker(scope, ownsSession)
+    adaptSlot(scope, 'conversation.input.model', () => true, (inject, Native) => ({
+      inject: (id, ...args) => ownsSession(id) ? { acpSession: true } : inject(id, ...args),
+      component: ({ acpSession, ...props }) => acpSession ? null : <Native {...props} />,
+    }))
   })
 }

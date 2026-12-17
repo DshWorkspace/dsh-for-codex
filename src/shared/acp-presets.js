@@ -4,6 +4,11 @@ export const acpAgentPresets = [
   { id: 'antigravity', name: 'Antigravity', command: 'agy', args: ['acp'], help: 'antigravityHelp' },
 ]
 
+/** ACP 允许按组返回选择项。默认值校验与菜单共用展开后的原生值。 */
+export function optionChoices(option) {
+  return option.type === 'select' ? option.options.flatMap(item => item.options ?? [item]) : []
+}
+
 /** 从可执行文件识别已知品牌，显示名称可以独立编辑。 */
 export function acpAgentBrand(command = '') {
   const executable = command.trim().split(/[\\/]/u).at(-1).toLowerCase().replace(/\.(exe|cmd|bat)$/u, '')

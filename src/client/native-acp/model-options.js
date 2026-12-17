@@ -1,7 +1,4 @@
-/** ACP 按会话提供模型，搜索、输入选项和 /model 使用同一组选项值。 */
-export function optionChoices(option) {
-  return option.type === 'select' ? option.options.flatMap(item => item.options ?? [item]) : []
-}
+import { optionChoices } from '../../shared/acp-presets.js'
 
 export function acpModelGroup(options, id) {
   const option = options.find(item => item.category === 'model' || item.id === 'model')

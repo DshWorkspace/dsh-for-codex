@@ -152,6 +152,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
 
   function disconnected(error) {
     acpPermissions.set([])
+    acpConfigOptions.set([])
     if (state.getSnapshot().openState === 'loading') {
       publishInput(next => { next.openState = 'error'; next.openError = acpFailure(error) })
       ready.resolve(binding)
