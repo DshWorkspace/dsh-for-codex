@@ -329,10 +329,13 @@ function turnEvents(turn, number, {
 
     const { name, args, output, meta, isError } = replies ? projectQuestionReply(replies, item.clientId)
       : projectTool(item, cwd, turnImageViews?.[turn.id]?.[item.id], turn.id)
-    emit('tool/call', start, { ...coordinates(), callId: item.id, name, arguments: JSON.stringify(args) })
+    // 事件时间可借用相邻条目的时间。统计归属和计时只认工具自己的原生时间。
+    const codexTool = { id: item.id, type: item.type, startedAtMs: item.startedAtMs }
+    emit('tool/call', start, { ...coordinates(), callId: item.id, name, arguments: JSON.stringify(args), codexTool })
     if (item.status === 'inProgress') return
     emit('tool/result', end, {
       ...coordinates(),
+      codexCompletedAtMs: item.completedAtMs,
       message: {
         id: item.id,
         role: 'tool',

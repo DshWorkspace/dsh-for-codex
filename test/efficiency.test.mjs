@@ -19,11 +19,41 @@ async function openRollout(t) {
   t.after(() => rm(dir, { recursive: true }))
   const path = join(dir, 'session.jsonl')
   const reader = createRolloutFacts(path, t.signal)
-  return async text => {
+  return async (text, full = false) => {
     await appendFile(path, text)
-    return (await reader.read({ changesOnly: true }))?.turnModelCalls?.t
+    const changes = await reader.read({ changesOnly: true })
+    return full ? changes : changes?.turnModelCalls?.t
   }
 }
+
+test('分支首轮不吸收继承用量，压缩时较旧的 token_count 不覆盖响应累计值', async t => {
+  const append = await openRollout(t)
+  const tokens = n => ({ input_tokens: n * 100, cached_input_tokens: n * 60, output_tokens: n * 10 })
+  const response = (turn_id, response_id, turn, thread) => line('token_usage_record', {
+    turn_id, response_id, usage: tokens(1), turn_token_usage: tokens(turn), thread_token_usage: tokens(thread),
+  })
+  const snapshot = n => line('event_msg', { type: 'token_count', info: {
+    total_token_usage: tokens(n), last_token_usage: tokens(1), model_context_window: 10000,
+  } })
+  const first = await append(start + response('t', 'r1', 1, 11) + snapshot(11), true)
+  assert.equal(first.turnStats.t.usage.totalTokens, 110)
+  assert.equal(first.tokenUsage.totalTokens, 1210)
+  assert.equal(first.turnStats.t.calls, 1)
+  const second = response('t', 'r2', 2, 12)
+  const update = await append(second + second + line('compacted', {}) + snapshot(11), true)
+  assert.equal(update.turnStats.t.calls, 2)
+  assert.equal(update.turnStats.t.usage.totalTokens, 220)
+  assert.equal(update.tokenUsage.totalTokens, 1320)
+  assert.equal(await append(snapshot(11), true), null)
+  const next = await append(line('event_msg', { type: 'task_started', turn_id: 'next' })
+    + snapshot(11) + response('next', 'r3', 1, 13) + snapshot(12), true)
+  assert.equal(next.turnStats.next.calls, 1)
+  assert.equal(next.turnStats.next.usage.totalTokens, 110)
+  assert.equal(next.tokenUsage.totalTokens, 1430)
+  const back = await append(line('event_msg', { type: 'thread_rolled_back', num_turns: 1 }), true)
+  assert.equal(back.tokenUsage.totalTokens, 1320)
+  assert.equal(back.turnStats.next, null)
+})
 
 test('逐次用量拆分后折算，响应去重，压缩或缺记录时不跨窗口求差', async t => {
   const append = await openRollout(t)

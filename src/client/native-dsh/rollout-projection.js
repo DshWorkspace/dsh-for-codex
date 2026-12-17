@@ -5,6 +5,7 @@ function countTurn(stats, turn, sign) {
   if (!turn) return
   stats.calls += sign * (turn.calls ?? 0)
   stats.durationMs += sign * (turn.durationMs ?? 0)
+  if (turn.durationMs != null) stats.timedTurns += sign
   if (turn.ttftMs != null) {
     stats.ttftMs += sign * turn.ttftMs
     stats.ttftTurns += sign
@@ -19,7 +20,7 @@ function countTurn(stats, turn, sign) {
 /** 从全会话的增量记录维护统计，翻页和聊天窗口裁剪不改变合计。 */
 export function updateCodexStats(previous, updates) {
   const stats = previous ? { ...previous, byTurn: new Map(previous.byTurn) }
-    : { byTurn: new Map(), calls: 0, durationMs: 0, ttftMs: 0, ttftTurns: 0, timedMs: 0, timedTokens: 0 }
+    : { byTurn: new Map(), calls: 0, durationMs: 0, timedTurns: 0, ttftMs: 0, ttftTurns: 0, timedMs: 0, timedTokens: 0 }
   for (const [id, turn] of Object.entries(updates)) {
     countTurn(stats, stats.byTurn.get(id), -1)
     if (turn === null) stats.byTurn.delete(id)
@@ -27,6 +28,11 @@ export function updateCodexStats(previous, updates) {
     countTurn(stats, turn, 1)
   }
   return stats.byTurn.size ? stats : undefined
+}
+
+/** 整轮均速包含工具与等待。无耗时或无输出用量时没有可展示的速度。 */
+export function turnRate(tokens, durationMs) {
+  if (tokens != null && durationMs > 0) return tokens / (durationMs / 1000)
 }
 
 /** 每个会话只为受补充记录影响的已加载轮次重新投影。历史替换和重连共用失效逻辑。 */

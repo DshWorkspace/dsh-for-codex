@@ -29,6 +29,7 @@ const hook = registerHooks({
       'react-dom': 'export const createPortal = null',
       '@deepseek-ai/dsh-client-ui-primitives': 'export const Toast = null, Button = null, IconChevronDownOutlineRegular = null, Menu = null',
       './source-brand.jsx': 'export const SourceMark = null',
+      './stats-view.jsx': 'export const statsLabels = {}; export function CodexStats() {}',
       './model-default-settings.jsx': 'export function installModelDefaultSettings() {}',
       './codex-settings.jsx': "export const codexSettingsItem = 'settings.codex.item'",
       '@deepseek-ai/dsh-client-ui-trajectory/src/client/TrajectoryView.tsx': 'export function TrajectoryView() {}',

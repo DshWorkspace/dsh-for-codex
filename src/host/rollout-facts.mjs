@@ -6,7 +6,7 @@ import { permissionOf } from '../shared/permissions.js'
 import { planModeOf } from '../shared/plan-mode.js'
 import { goalCommandObjective } from '../shared/user-input.js'
 import { goalCompletion } from '../shared/goal-completion.js'
-import { recordTokenUsage, recordTurnTiming } from './rollout-usage.mjs'
+import { recordResponseUsage, recordTokenUsage, recordTurnTiming } from './rollout-usage.mjs'
 import { completeModelExecution, recordModelOutput, recordModelUsage } from './rollout-model-calls.mjs'
 import { recordCompletedTool, updateExecutions } from './rollout-efficiency.mjs'
 import { contextBreakdown, contextComposition, matchUserMessage, recordContextItem, retainedMessages } from './rollout-context.mjs'
@@ -107,7 +107,11 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
     const value = record.payload
     if (record.type === 'token_usage_record') {
       const turn = turns.findLast(turn => turn.id === value?.turn_id)
-      if (recordModelUsage(turn, value, record.timestamp)) pendingTurns.set(turn.id, turn)
+      if (recordModelUsage(turn, value, record.timestamp)) {
+        recordResponseUsage(turn, value)
+        pending.add('tokenUsage')
+        pendingTurns.set(turn.id, turn)
+      }
       return
     }
     if (record.type === 'compacted') {
@@ -223,7 +227,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
         }
       } else if (value?.type === 'token_count') {
         const turn = currentTurn()
-        if (recordTokenUsage(turn, value.info, project.tokenUsage())) {
+        if (recordTokenUsage(turn, value.info, turns.findLast(row => row.totalUsage)?.totalUsage)) {
           // 缺少逐次响应记录的旧历史仍有累计用量，不能把旧请求并入后续响应。
           if (turn.pendingResponse) turn.lastModelInput = undefined
           turn.pendingResponse = undefined
@@ -331,7 +335,10 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
 
   const project = {
     todos: () => turns.findLast(turn => turn.todos !== undefined)?.todos,
-    tokenUsage: () => turns.findLast(turn => turn.totalUsage)?.totalUsage,
+    tokenUsage() {
+      const latest = turns.findLast(turn => turn.threadUsage || turn.totalUsage)
+      return latest?.threadUsage ?? latest?.totalUsage
+    },
     contextPressure: () => turns.findLast(turn => turn.contextPressure !== undefined)?.contextPressure,
     contextBreakdown: () => contextBreakdown(turns.at(-1)?.context),
     contextComposition: () => contextTimeline && turns.length ? contextComposition(turns.at(-1).context) : undefined,

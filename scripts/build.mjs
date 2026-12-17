@@ -14,6 +14,7 @@ const clientLicenses = await Promise.all([
   '@deepseek-ai/dsh-client-ui-approval', '@deepseek-ai/dsh-client-ui-attachment', '@deepseek-ai/dsh-client-ui-chat',
   '@deepseek-ai/dsh-client-ui-conversation', '@deepseek-ai/dsh-client-ui-session-status',
   '@deepseek-ai/dsh-client-ui-message-feedback', '@deepseek-ai/dsh-client-ui-tool', '@deepseek-ai/dsh-client-ui-trajectory',
+  '@deepseek-ai/dsh-experimental-client-ui-stats',
 ].map(async name => {
   const notice = await readFile(new URL('./LICENSE', import.meta.resolve(`${name}/package.json`)), 'utf8')
   return `/*! ${name}\n${notice.trimEnd()}\n*/`
@@ -31,7 +32,8 @@ const client = await build({
   loader: { '.svg': 'dataurl' },
   // DSH 时间模块从 rrule 的 CommonJS 入口读取默认导出。
   alias: { rrule: 'rrule/dist/es5/rrule.js' },
-  plugins: [await dshTrajectorySource(), await patchedDshSource('@deepseek-ai/dsh-client-ui-conversation', './dsh-queue.patch')],
+  plugins: [await dshTrajectorySource(), await patchedDshSource('@deepseek-ai/dsh-client-ui-conversation', './dsh-queue.patch'),
+    await patchedDshSource('@deepseek-ai/dsh-experimental-client-ui-stats', './dsh-stats.patch')],
   platform: 'browser',
   write: false,
   external: [

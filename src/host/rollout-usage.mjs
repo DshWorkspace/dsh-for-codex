@@ -21,13 +21,24 @@ function difference(total, previous) {
   return usage
 }
 
-/** 按原生累计快照计量，返回累计值是否变化。额度广播可能重复携带上一条用量。 */
+/** 只接收按 response_id 去重的原生响应。分支会话的 thread 累计包含继承用量，不能归入首轮。 */
+export function recordResponseUsage(turn, value) {
+  const usage = tokenUsage(value.turn_token_usage)
+  const total = tokenUsage(value.thread_token_usage)
+  if (usage) turn.turnUsage = usage
+  if (total) turn.threadUsage = total
+  turn.stats = { ...turn.stats, calls: turn.modelCalls.length, ...(usage && { usage }) }
+}
+
+/** 保留独立的快照基线供旧历史求差。压缩后 token_count 可能一直落后于原生响应累计。 */
 export function recordTokenUsage(turn, info, previous) {
   const total = tokenUsage(info?.total_token_usage)
   if (!total || total.totalTokens === (previous?.totalTokens ?? 0)) return false
-  // 旧历史恢复后计数器可能从头开始。只把本次已确认的用量计入当前轮。
-  const delta = difference(total, previous) ?? tokenUsage(info.last_token_usage)
   turn.totalUsage = total
+  if (turn.turnUsage) return true
+  // 没有起始基线或恢复后计数器重置时，优先使用本次用量。
+  const delta = previous ? difference(total, previous) ?? tokenUsage(info.last_token_usage)
+    : tokenUsage(info.last_token_usage) ?? total
   if (!delta) return true
   const known = turn.stats?.usage
   const usage = { ...delta }
@@ -37,7 +48,8 @@ export function recordTokenUsage(turn, info, previous) {
       else usage[key] += known[key]
     }
   }
-  turn.stats = { ...turn.stats, calls: (turn.stats?.calls ?? 0) + 1, usage }
+  const calls = turn.modelCalls?.length ?? (turn.stats?.calls ?? 0) + 1
+  turn.stats = { ...turn.stats, calls, usage }
   return true
 }
 

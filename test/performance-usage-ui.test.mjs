@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
+import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { transformSync } from 'esbuild'
+import { patchedDshSource } from '../scripts/patched-dsh-source.mjs'
 import { projectCodexTurns } from '../src/client/native-chat/events.js'
 import { trajectoryCoordinates } from '../src/client/native-chat/trajectory.js'
 import { updateCodexStats } from '../src/client/native-dsh/rollout-projection.js'
@@ -19,6 +21,9 @@ const primitives = `
   export const HoverCard = Tooltip, ImageLightbox = () => null, MarkdownText = () => null,
     IconChevronDownOutlineRegular = 'i', SegmentedControl = () => null, Switch = () => null
 `
+let loadPatched
+const statsSource = await patchedDshSource('@deepseek-ai/dsh-experimental-client-ui-stats', './dsh-stats.patch')
+statsSource.setup({ onLoad: (_, load) => { loadPatched = load } })
 const hook = registerHooks({
   resolve(specifier, context, next) {
     if (specifier === '@deepseek-ai/dsh-client-ui-trajectory/src/client/TrajectoryView.tsx') {
@@ -34,13 +39,15 @@ const hook = registerHooks({
       ? 'export default { actions: "message-actions" }' : 'export default {}' }
     const loader = /\.(jsx|tsx|ts)$/.exec(url)?.[1]
     if (!loader) return next(url, context)
-    const { code } = transformSync(readFileSync(new URL(url), 'utf8'), { loader, jsx: 'automatic' })
+    const source = loadPatched({ path: fileURLToPath(url) })?.contents ?? readFileSync(new URL(url), 'utf8')
+    const { code } = transformSync(source, { loader, jsx: 'automatic' })
     return { format: 'module', shortCircuit: true, source: code }
   },
 })
 const { installPerformanceUsage } = await import('../src/client/native-dsh/performance-usage.jsx')
 const { installModelCalls } = await import('../src/client/native-dsh/model-calls.jsx')
 const { installTurnViews } = await import('../src/client/native-dsh/turn-views.jsx')
+const { createStatsRows } = await import('../src/client/native-dsh/stats.js')
 const { StatsView } = await import('@deepseek-ai/dsh-experimental-client-ui-stats/src/client/StatsView.tsx')
 const { zh: stats } = await import('@deepseek-ai/dsh-experimental-client-ui-stats/src/client/locales.ts')
 const { foldEvent, stepMetrics } = await import('@deepseek-ai/dsh-experimental-client-ui-stats/src/client/stats-fold.ts')
@@ -52,7 +59,7 @@ const { zh } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/locale.t
 const { zh: common } = await import('@deepseek-ai/dsh-client-locale/src/locales/zh.ts')
 hook.deregister()
 
-test('统计表与轨迹按同一窗口编号，补页只改变显示和无障碍标签', () => {
+function statsTable() {
   const slot = { options: { id: 'stats' }, inject: () => ({}), component: StatsView }
   const text = dict => (key, values) => dict[key].replace(/\{(\w+)\}/g, (_, name) => values[name])
   let labels, snapshot
@@ -64,22 +71,30 @@ test('统计表与轨迹按同一窗口编号，补页只改变显示和无障�
     locale: { register: (_, copy) => { labels = copy.zh }, bind: () => text(labels) },
   }
   installTurnViews(ctx, true)
+  return (entries, turns, { hasMore = false, id = 'codex:test', projections = {}, preferences = {} } = {}) => {
+    const coordinates = trajectoryCoordinates(entries)
+    snapshot = { entries, hasMore, readCodexTrajectory: () => coordinates }
+    return renderToStaticMarkup(createElement(slot.component, {
+      ...slot.inject(id), t: text(stats), useStats: read => read({ turns, stepCount: turns.length }),
+      usePreferences: read => read({ mode: 'all', contextMode: 'latest', showTotals: true, ...preferences }),
+      useProjection: (key, select = value => value) => select(projections[key]),
+    }))
+  }
+}
+
+test('统计表与轨迹按同一窗口编号，补页只改变显示和无障碍标签', () => {
+  const table = statsTable()
   const page = (id, options) => projectCodexTurns([{ id, status: 'completed', startedAt: 1,
     items: [{ id, type: 'agentMessage', text: '回答', completedAtMs: 2000 }] }], options)
   const newest = page('new')
   const { data: { turn }, seq } = newest[0].event
   const older = page('old', { beforeTurn: turn, beforeSeq: seq })
   const render = (pages, hasMore, id = 'codex:test') => {
-    const coordinates = trajectoryCoordinates(pages.flat())
-    snapshot = { hasMore, readCodexTrajectory: () => coordinates }
     const turns = pages.map(entries => {
       const step = stepMetrics(entries.reduce((state, { event }) => foldEvent(state, event), undefined))
       return aggregateTurn(step.turn, [step])
     })
-    const html = renderToStaticMarkup(createElement(slot.component, {
-      ...slot.inject(id), t: text(stats), useStats: read => read({ turns, stepCount: turns.length }),
-      usePreferences: read => read({ mode: 'none', contextMode: 'latest' }), useProjection: () => undefined,
-    }))
+    const html = table(pages.flat(), turns, { hasMore, id })
     return [...html.matchAll(/<tr data-turn="(\d+)"[^>]*><td[^>]*><button[^>]*aria-label="([^"]+)"[^>]*>([^<]+)<\/button>/g)]
       .map(([, key, aria, title]) => [Number(key), aria, title])
   }
@@ -89,6 +104,123 @@ test('统计表与轨迹按同一窗口编号，补页只改变显示和无障�
     [turn - 1, '展开或折叠第 1 轮', '第 1 轮'], [turn, '展开或折叠第 2 轮', '第 2 轮'],
   ])
   assert.deepEqual(render([page('native', { beforeTurn: 8 })], true, 'native'), [[7, '展开或折叠第 7 轮', '第 7 轮']])
+})
+
+test('统计表逐次归属并行和跨响应的工具，整轮与会话合计复用聊天读数', () => {
+  const table = statsTable()
+  const command = (id, start, end) => ({ type: 'commandExecution', command: 'pwd', id,
+    startedAtMs: start, completedAtMs: end, status: 'completed', exitCode: 0 })
+  const entries = projectCodexTurns([{ id: 't', status: 'completed', startedAt: 1, items: [
+    { id: 'a', type: 'agentMessage', text: '准备' },
+    command('fast', 1200, 1500), command('next', 1700, 1800),
+    { id: 'r', type: 'agentMessage', text: '已完成' },
+    command('slow', 1250, 2100),
+  ] }])
+  const turn = entries[0].event.data.turn
+  const turns = [{ ...aggregateTurn(turn, []), prompt: '执行测试' }]
+  const usage = { uncachedInputTokens: 20, cacheReadTokens: 70, cacheWriteTokens: 10, outputTokens: 40 }
+  const calls = [
+    { index: 0, messageId: 'a', tools: [{ id: 'group', start: 1100, end: 1600 }], usage, time: 1100 },
+    { index: 1, tools: [{ id: 'next' }], usage },
+    { index: 2, messageId: 'r', usage }, { index: 3, usage },
+  ]
+  const projections = {
+    codexCallDetails: new Map([['t', calls]]),
+    codexStats: updateCodexStats(undefined, {
+      t: { calls: 4, durationMs: 4000, ttftMs: 250, usage: { ...usage, uncachedInputTokens: 320, outputTokens: 160 } },
+      old: { calls: 1, durationMs: 1000, ttftMs: 750, usage },
+    }),
+    tokenUsage: { ...usage, uncachedInputTokens: 1320, outputTokens: 300 },
+  }
+  const render = (preferences, data = projections) => table(entries, turns, { hasMore: true, projections: data, preferences })
+  const rows = html => [...html.matchAll(/<tr[^>]*>(.*?)<\/tr>/gs)]
+    .map(match => match[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim())
+  const [head, row, first, second, third, fourth, total] = rows(render())
+  assert.match(head, /轮次.*模型调用/)
+  assert.match(row, /已加载第 1 轮.*执行测试.*0.10K.*0.16K.*250 ms.*40.0 tok\/s.*4.00 s/)
+  assert.match(first, /模型调用 #1.*bash.*×2.*0.10K.*0.04K.*70.00%.*1.15 s/)
+  assert.doesNotMatch(first, /起始时间未知/)
+  assert.match(render(), /用量记录时间/)
+  assert.match(second, /模型调用 #2.*bash.*100 ms/)
+  assert.match(third, /模型调用 #3.*已完成/)
+  assert.match(fourth, /模型调用 #4.*0.04K/)
+  assert.match(total, /全量合计.*2 轮.*5 次调用.*1.4K.*0.30K.*500 ms.*40.0 tok\/s.*5.00 s/)
+  assert.match(rows(render({ contextMode: 'cumulative' }))[1], /0.40K/)
+  assert.doesNotMatch(render({ showTotals: false }), /全量合计/)
+  const legacy = rows(render({}, {}))
+  assert.match(legacy[2], /聊天步骤/)
+  assert.match(legacy.at(-1), /本窗口合计/)
+  assert.doesNotMatch(legacy.slice(2).join(' '), /模型调用 #/)
+})
+
+test('迟到的工具归属与计时只更新所属轮，缺失和倒置的区间不能计为零', () => {
+  const project = createStatsRows()
+  const entries = projectCodexTurns([
+    { id: 'old', status: 'completed', items: [{ id: 'answer', type: 'agentMessage', text: '早先回复' }] },
+    { id: 't', status: 'completed', items: [
+      { id: 'a', type: 'commandExecution', command: 'pwd', status: 'completed', startedAtMs: 100 },
+      { id: 'b', type: 'commandExecution', command: 'pwd', status: 'completed', startedAtMs: 200, completedAtMs: 150 },
+      { id: 'c', type: 'commandExecution', command: 'pwd', status: 'completed', startedAtMs: 300, completedAtMs: 300 },
+    ] },
+  ])
+  const window = { entries }
+  const native = { turns: [] }
+  const rows = calls => project(window, native, new Map([['t', calls]])).turns
+  const before = rows([{ index: 0, tools: [{ id: 'a' }] }])
+  assert.equal(before[1].steps[1].codexKind, 'pending')
+  const after = rows([{ index: 0, tools: [{ id: 'a' }, { id: 'b' }, { id: 'c' }] }])
+  assert.equal(before[0], after[0])
+  assert.equal(after[1].steps.length, 1)
+  assert.deepEqual(after[1].steps[0].calls.map(item => item.ms), [null, null, 0])
+  assert.equal(after[1].tool, 0)
+  assert.equal(after[1].toolWall, 0)
+  assert.equal(after[1].steps[0].model, null)
+  assert.equal(after[1].steps[0].ttft, null)
+  assert.equal(after[1].steps[0].tps, null)
+  assert.equal(after[1].steps[0].context, null)
+})
+
+test('统计窗口只平均有首 Token 的轮次，旧记录累计输入和真实零值不会丢失', () => {
+  const entries = projectCodexTurns(['a', 'b', 'c'].map(id => ({ id, status: 'completed',
+    items: [{ id, type: 'agentMessage', text: '回答' }] })))
+  const usage = { uncachedInputTokens: 50, cacheReadTokens: 150, cacheWriteTokens: 0, outputTokens: 0 }
+  const stats = updateCodexStats(undefined, {
+    a: { usage, durationMs: 1000, ttftMs: 0 }, b: { usage: { ...usage, outputTokens: 200 }, durationMs: 3000, ttftMs: 600 },
+    c: { durationMs: 3000 }, outside: { usage, durationMs: 6000, ttftMs: 1000 },
+  })
+  const snapshot = createStatsRows()({ entries }, { turns: [] }, new Map(), stats)
+  assert.equal(snapshot.sessionTotals, undefined)
+  assert.equal(snapshot.turns[0].context, null)
+  assert.equal(snapshot.turns[0].cumulativeInput, 200)
+  assert.equal(snapshot.turns[0].tps, 0)
+  assert.equal(snapshot.windowTotals.context, 400)
+  assert.equal(snapshot.windowTotals.ttft, 300)
+  assert.equal(snapshot.windowTotals.tps, 50)
+  assert.equal(snapshot.windowTotals.wall, 7000)
+})
+
+test('长会话补页和原生统计迟到时保留调用明细，流式预览不参与计数', () => {
+  const project = createStatsRows()
+  const entries = projectCodexTurns([{ id: 'live', status: 'inProgress', items: [
+    { id: 'message', type: 'agentMessage', text: '执行中' },
+  ] }], { previews: [{ itemId: 'preview', text: '未落盘', startedAtMs: 123 }] })
+  const start = entries[0].event
+  const calls = new Map([['live', [{ index: 0, messageId: 'message' }]]])
+  const window = { entries }
+  const initial = project(window, { turns: [] }, calls).turns[0]
+  const native = { turns: [{ turn: start.data.turn, prompt: '用户输入', compactions: [{ startTime: 123 }] }] }
+  const later = project(window, native, calls).turns[0]
+  assert.equal(later.prompt, '用户输入')
+  assert.equal(later.compactions.length, 1)
+  assert.equal(later.steps, initial.steps)
+  assert.equal(later.steps.length, 1)
+  const earlier = projectCodexTurns(Array.from({ length: 1000 }, (_, index) => ({
+    id: String(index), status: 'completed', items: [{ type: 'agentMessage', id: 'before', text: '之前' }],
+  })), { beforeTurn: start.data.turn, beforeSeq: start.seq })
+  const loaded = project({ entries: [...earlier, ...entries] }, native, calls)
+  assert.equal(loaded.turns.length, 1001)
+  assert.equal(loaded.turns.at(-1).steps, initial.steps)
+  assert.equal(loaded.stepCount, 1)
 })
 
 test('工具节点使用 conversation 词典时，模型调用仍按 chat 词典分隔千位', () => {

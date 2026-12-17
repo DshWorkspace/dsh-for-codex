@@ -43,11 +43,10 @@ export function recordModelUsage(turn, value, timestamp) {
   if (usage) {
     const { uncachedInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens } = usage
     response.usage = { uncachedInputTokens, cacheReadTokens, outputTokens, ...(cacheWriteTokens && { cacheWriteTokens }) }
-    if (turn.timeline) {
-      response.context ??= contextComposition(turn.context)
-      const time = Date.parse(timestamp)
-      if (Number.isFinite(time)) response.time = time
-    }
+    // 统计页和上下文时间线共用响应落盘时间，不推算模型开始或解码时间。
+    const time = Date.parse(timestamp)
+    if (Number.isFinite(time)) response.time = time
+    if (turn.timeline) response.context ??= contextComposition(turn.context)
     if (turn.lastModelInput != null) response.inputDelta = value.usage.input_tokens - turn.lastModelInput
   } else delete response.context
   turn.lastModelInput = usage && value.usage.input_tokens

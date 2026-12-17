@@ -6,6 +6,7 @@ import { formatExactTokens } from '@deepseek-ai/dsh-client-ui-chat/src/client/ch
 import pill from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnUsagePanel.module.css'
 import actionStyles from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/MessageIconActions.module.css'
 import { adaptSlot } from './slot-adapter.js'
+import { turnRate } from './rollout-projection.js'
 import { Efficiency, efficiencyLabels } from './efficiency.jsx'
 
 const locale = 'codex.performance'
@@ -63,12 +64,13 @@ function SessionUsage({ Native, t, ...props }) {
 }
 
 function TurnTiming({ durationMs, ttftMs, usage, label, t }) {
+  const rate = turnRate(usage?.outputTokens, durationMs)
   const duration = durationMs != null && formatDuration(durationMs, t)
   const first = ttftMs != null && label('turnTtft', { duration: t('duration.milliseconds', { milliseconds: ttftMs }) })
   const text = [
     duration && label('turnDuration', { duration }), first,
-    durationMs > 0 && usage && label('turnRate', {
-      rate: t('message.tokensPerSecond', { tps: formatTokensPerSecond(usage.outputTokens * 1000 / durationMs) }),
+    rate != null && label('turnRate', {
+      rate: t('message.tokensPerSecond', { tps: formatTokensPerSecond(rate) }),
     }),
   ].filter(Boolean).join(' · ')
   return <Tooltip label={text} openOnClick>
