@@ -2499,6 +2499,55 @@ test('增量改写时间、目标提示和压缩完成后的事件与整轮回�
   assert.equal(events.getSnapshot().change.kind, 'replace')
 })
 
+test('Agent 通信按活动和收件时间合并，分页、原生调用迟到和重连不产生重复或用户插话', async t => {
+  const source = mockTransport(t)
+  const slots = { entries: () => [{ options: { id: 'context-modal' } }] }
+  const { events, session } = createCodexHistory({ slots, effect: install => t.after(install()) }, { id: 'root' })
+  const emit = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const sent = { send: { tool: 'sendMessage', encrypted: true }, failed: { tool: 'followupTask', text: '未发送' } }
+  const received = {
+    n: { id: 'n', author: '/root/a', kind: 'MESSAGE', encrypted: true, completedAtMs: 100_010 },
+    r: { id: 'r', author: '/root/a', kind: 'FINAL_ANSWER', text: '结果', completedAtMs: 100_030 },
+  }
+  const frame = { type: 'rollout-facts', turnAgentMessages: {
+    active: { received, sent }, old: { received: { t: { id: 't', kind: 'NEW_TASK', author: '/root', encrypted: true, completedAtMs: 99000 } } },
+  } }
+  const current = () => events.getSnapshot().entries.map(({ event }) => event)
+  const inputs = () => current().filter(event => event.type === 'user/message').map(event => event.data)
+  const calls = () => current().filter(event => event.type === 'tool/call').map(event => event.data)
+  await emit({ type: 'snapshot', mode: 'live', page: { nextCursor: 'older', data: [turn('active', 'inProgress', [ask])] } })
+  await emit(frame)
+  assert.equal(calls().length, 0)
+  const activity = { id: 'send', type: 'subAgentActivity', kind: 'interacted', agentPath: '/root/a', agentThreadId: 'child', completedAtMs: 100_020 }
+  await emit({ type: 'change', turn: { id: 'active' }, items: [activity, { ...answer, completedAtMs: 100_040 }] })
+  await emit({ type: 'rollout-facts', turnModelCalls: { active: [{ index: 0, tools: [{ id: 'send' }] }] } })
+  assert.equal(session.projections.faceOf('codexModelCalls').getSnapshot().get('active').get('send').number, 1)
+  await emit(frame)
+  assert.deepEqual(current().filter(event => ['user/message', 'tool/call', 'assistant/message'].includes(event.type))
+    .map(({ data }) => data.id ?? data.callId ?? data.message.id), ['ask', 'n', 'send', 'r', 'answer'])
+  assert.equal(current().some(event => event.type === 'agent/inbox/spliced'), false)
+  assert.equal(session.projections.faceOf('contextTimeline').getSnapshot().humanInputs, 1)
+  assert.equal(calls()[0].name, 'send_message')
+  assert.deepEqual(JSON.parse(calls()[0].arguments), { target: '/root/a', message: '正文已加密' })
+  assert.deepEqual(inputs()[1].source, { kind: 'agent-message', form: 'relay', senderSessionId: '/root/a' })
+  assert.match(inputs()[2].content[0].text, /最终答复.*结果/s)
+  globalThis.fetch = async () => Response.json({ data: [turn('old', 'completed', [])], nextCursor: null })
+  await session.loadOlder()
+  assert.deepEqual(inputs().map(row => row.id), ['t', 'ask', 'n', 'r'])
+  assert.match(inputs()[0].content[0].text, /任务指派.*正文已加密/s)
+  await emit({ type: 'change', turn: { id: 'active' }, items: [
+    { id: 'send', type: 'collabAgentToolCall', tool: 'sendMessage', status: 'completed', receiverThreadIds: ['child'],
+      prompt: '补充说明', completedAtMs: 100_020 },
+  ] })
+  assert.deepEqual(calls().map(call => JSON.parse(call.arguments).message), ['补充说明'])
+  await source().onopen()
+  assert.deepEqual(inputs().map(row => row.id), ['ask'])
+  await emit(frame)
+  assert.deepEqual(inputs().map(row => row.id), ['t', 'ask', 'n', 'r'])
+  await emit({ type: 'rollout-facts', turnAgentMessages: { active: null } })
+  assert.deepEqual(inputs().map(row => row.id), ['t', 'ask'])
+})
+
 test('实时活动与历史回放共享子智能体状态，重复条目保留原顺序和事件身份', async t => {
   const source = mockTransport(t)
   const history = createCodexHistory({ effect() {} }, { id: 'root' })

@@ -16,7 +16,7 @@ const load = async () => {
         return { shortCircuit: true, url: 'data:text/javascript,export const Button = "button"' }
       }
       if (specifier === '@deepseek-ai/dsh-client-ui-primitives/client') {
-        return { shortCircuit: true, url: 'data:text/javascript,export const IconChevronDownOutlineRegular = "i"' }
+        return { shortCircuit: true, url: 'data:text/javascript,export const IconChevronDownOutlineRegular = "i", JsonBlock = "pre"' }
       }
       return next(specifier, context)
     },
@@ -32,9 +32,36 @@ const load = async () => {
     const { installHistoryDetails } = await import(source)
     const { TurnProcessNodeView } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnProcessNodeView.tsx')
     const { zh } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/locale.ts')
-    return { installHistoryDetails, TurnProcessNodeView, zh }
+    const { messageDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/message.ts')
+    const { contextBody } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/ContextBody.tsx')
+    const { detailsCardModel } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/models/details-card-model.ts')
+    return { installHistoryDetails, TurnProcessNodeView, zh, messageDefinition, contextBody, detailsCardModel }
   } finally { hook.deregister() }
 }
+
+test('DSH 原生 relay 展示发送方和答复，发送回执展示目标和后续任务', async () => {
+  const { messageDefinition, contextBody, detailsCardModel, zh } = await load()
+  const received = { a: { id: 'a', author: '/root/review', kind: 'FINAL_ANSWER', text: '检查结束', completedAtMs: 200 } }
+  const sent = { b: { tool: 'followupTask', encrypted: true } }
+  const items = [{ id: 'b', type: 'subAgentActivity', kind: 'interacted', agentPath: '/root/review', agentThreadId: 'child', completedAtMs: 300 }]
+  const entries = projectCodexTurns([{ id: 'turn', status: 'completed', items }], { turnAgentMessages: { turn: { received, sent } } })
+  const event = entries.find(entry => messageDefinition.match(entry.event)).event
+  const start = { event, location: { kind: 'turn', turn: { turn: 1 } } }
+  const state = messageDefinition.start({}, start, { previous: () => undefined })
+  const node = messageDefinition.buildViewNode({ state, start })
+  assert.equal(node.kind, 'context')
+  const t = (key, args) => zh[key].replace('{session}', args?.session)
+  const { rendered, body } = contextBody(node.data.form, { ...node.data, t })
+  assert.equal(rendered, 'relay')
+  assert.match(renderToStaticMarkup(body), /来自会话 \/root\/review.*最终答复.*检查结束/s)
+  const call = entries.find(entry => entry.event.type === 'tool/call').event.data
+  const result = entries.find(entry => entry.event.type === 'tool/result').event.data.message
+  const details = detailsCardModel({ kind: 'tool-result', call: { name: call.name, argsRaw: call.arguments },
+    content: result.content, isError: result.isError }, key => key, 'zh')
+  assert.equal(details.items[0].title, '/root/review')
+  assert.equal(details.items[0].badge.label, 'detail.receipt.delivered')
+  assert.match(details.items[0].description, /后续任务.*正文已加密/s)
+})
 
 function elementWith(node, match) {
   if (Array.isArray(node)) return node.map(child => elementWith(child, match)).find(Boolean)

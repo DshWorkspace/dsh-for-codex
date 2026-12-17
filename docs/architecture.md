@@ -252,6 +252,8 @@ Codex 的 `imageView` 沿用 DSH 图片工具行、图库和大图预览。展�
 
 部分取消的请求只在 rollout 中留下原始工具调用和用户取消结果。历史监听按原生调用 ID 关联这两条记录，并把它们投影到对应轮次的工具行。前端记住补录在原生条目之间的插入位置，后续增量从受影响的位置合并和转换。缺少时间的尾部条目保留原生顺序。未定位的补录放在最近一个有可靠时间的条目或轮首输入之后，并排在无时间的尾部之前，使后续无时间条目能继续增量追加。后续出现可靠的时间锚点时按时间重新定位，同 ID 的原生条目到达后合并为一条。原生回退通过同一 rollout 观察移除这些条目。
 
+[Agent 通信](superpowers/specs/2026-11-22-codex-subagent-activity-design.md#agent-通信)复用上述补录顺序。Host 按轮次推送 `turnAgentMessages`，从 `response_item.agent_message` 提取发送方、消息类型和可读正文。聊天通过 DSH 的 `agent-message` 和 `relay` 展示收件，不计入用户输入。发件按调用 ID 将 `collaboration` 请求与原生 `interacted` 活动关联，沿用 DSH 的 `send_message` 行。只有请求、没有交互确认的记录不产生送达回执。加密正文仅传标记。
+
 ## 会话写入与执行
 
 ### 写入连接和按需恢复

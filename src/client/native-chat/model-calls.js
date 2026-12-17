@@ -18,13 +18,15 @@ function executionMode(tools) {
 }
 
 /** 仅为当前已加载的消息和工具分配标题。分页改变可见的首项，不改变原生响应编号。 */
-export function modelCallHeaders(calls, turn, previous, cancelled) {
+export function modelCallHeaders(calls, turn, previous, cancelled, sent) {
   const { items } = turn
   const owners = modelToolOwners(calls, items, turn.status === 'inProgress')
   const groups = new Map()
   let last
   for (const item of items) {
-    if (item.type === 'subAgentActivity' || item.type === 'reasoning') continue
+    if (item.type === 'reasoning') continue
+    // 只有投影为发送工具的交互才承接调用标题，启动、完成等状态行继续独立展示。
+    if (item.type === 'subAgentActivity' && !(item.kind === 'interacted' && sent?.[item.id])) continue
     const call = owners.get(item.id)
     if (call) {
       const group = groups.get(call) ?? { tools: [], anchors: [] }

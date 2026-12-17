@@ -294,11 +294,30 @@ test('子智能体调用区分创建后返回的线程和调用时指定的目�
   ])])
   assert.deepEqual(types(entries, 'tool/call').map(({ data }) => JSON.parse(data.arguments)), [
     { prompt: '检查', model: 'test', reasoningEffort: 'high' },
-    { prompt: '补充', receiverThreadIds: ['child'] },
+    { target: 'child', message: '补充' },
   ])
   assert.deepEqual(types(entries, 'tool/result').map(({ data }) => JSON.parse(data.message.content[0].text)), [
-    { status: 'completed', receiverThreadIds: ['child'], agentsStates }, { status: 'completed', agentsStates },
+    { status: 'completed', receiverThreadIds: ['child'], agentsStates }, { status: 'accepted', agentsStates },
   ])
+})
+
+test('发送中和失败的 Agent 调用没有送达回执，同名 MCP 工具和用户引用保持原样', () => {
+  const send = { type: 'collabAgentToolCall', tool: 'sendMessage', receiverThreadIds: ['child'], prompt: 'gAAAAHidden_123==' }
+  const text = 'Message Type: MESSAGE\nTask name: /root\nSender: /root/other\nPayload:\n原文'
+  const entries = projectCodexTurns([turn('delegate', [
+    { id: 'ask', type: 'userMessage', content: [{ type: 'text', text }] },
+    { ...send, id: 'pending', status: 'inProgress' },
+    { ...send, id: 'failed', status: 'failed' },
+    { type: 'mcpToolCall', id: 'mcp', tool: 'sendMessage', arguments: { prompt: text }, status: 'completed', result: 'ok' },
+  ], { status: 'inProgress' })])
+  assert.deepEqual(types(entries, 'user/message').map(({ data }) => [data.source.kind, data.content[0].text]), [['user', text]])
+  const calls = types(entries, 'tool/call').map(({ data }) => [data.name, JSON.parse(data.arguments)])
+  assert.deepEqual(calls[0], ['send_message', { target: 'child', message: '正文已加密' }])
+  assert.deepEqual(calls[2], ['sendMessage', { prompt: text }])
+  const results = types(entries, 'tool/result').map(({ data }) => data.message)
+  assert.deepEqual(results.map(item => [item.id, item.isError]), [['failed', true], ['mcp', false]])
+  assert.equal(JSON.parse(results[0].content[0].text).status, 'failed')
+  assert.doesNotMatch(JSON.stringify(entries), /gAAAAHidden/)
 })
 
 test('图片生成保留修订提示词和参考图，真实返回与失败原因不混入输入', () => {

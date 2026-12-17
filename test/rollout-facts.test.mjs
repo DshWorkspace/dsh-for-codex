@@ -6,6 +6,45 @@ import { setImmediate } from 'node:timers/promises'
 import { estimateMessage, estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import { createRolloutFacts } from '../src/host/rollout-facts.mjs'
 
+test('Agent 通信按原生 ID 和轮次补录，重复、迟到和回退不暴露密文或其他工具的参数', async t => {
+  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'agent-messages-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'native.jsonl')
+  const facts = createRolloutFacts(path, t.signal, 'thread')
+  const row = (type, payload) => JSON.stringify({ timestamp: new Date(1010).toISOString(), type, payload }) + '\n'
+  const start = turn_id => row('event_msg', { type: 'task_started', turn_id })
+  const message = (id, kind, text) => row('response_item', {
+    type: 'agent_message', id, author: '/root/review', recipient: '/root',
+    internal_chat_message_metadata_passthrough: { turn_id: 'a' },
+    content: [{ type: 'input_text', text: 'Message Type: ' + kind + '\nTask name: /root\nSender: /root/review\nPayload:\n' + (text ?? '') },
+      ...(!text ? [{ type: 'encrypted_content', encrypted_content: '密文' }] : [])],
+  })
+  const send = (call_id, name, message, namespace = 'collaboration') => row('response_item', {
+    type: 'function_call', namespace, name, call_id, arguments: JSON.stringify({ target: 'review', message, extra: '私有字段' }),
+  })
+  const read = () => facts.read({ changesOnly: true })
+  const task = message('task', 'NEW_TASK')
+  await writeFile(path, start('a') + task + task + message('notice', 'MESSAGE') +
+    send('send', 'send_message', 'gAAAASecret_123==') + send('other', 'send_message', '无关工具', 'mcp') +
+    send('follow', 'followup_task', '继续检查') + start('b'))
+  const first = await read()
+  assert.doesNotMatch(JSON.stringify(first), /密文|gAAAA|私有字段|无关工具/)
+  const { received, sent } = first.turnAgentMessages.a
+  assert.deepEqual(Object.keys(received), ['task', 'notice'])
+  assert.deepEqual(received.task, { id: 'task', author: '/root/review', kind: 'NEW_TASK', text: '', encrypted: true, completedAtMs: 1010 })
+  assert.deepEqual(sent, { send: { tool: 'sendMessage', encrypted: true }, follow: { tool: 'followupTask', text: '继续检查' } })
+  await appendFile(path, message('result', 'FINAL_ANSWER', '完成\nPayload:\n原文') + send('next', 'send_message', '另一轮'))
+  const late = (await read()).turnAgentMessages
+  assert.equal(late.a.received.result.text, '完成\nPayload:\n原文')
+  assert.equal(late.a.received.result.kind, 'FINAL_ANSWER')
+  assert.equal(late.b.sent.next.text, '另一轮')
+  assert.equal(received.result, undefined)
+  await appendFile(path, row('event_msg', { type: 'thread_rolled_back', num_turns: 1 }))
+  assert.deepEqual((await read()).turnAgentMessages, { b: null })
+  await writeFile(path, start('c'))
+  assert.deepEqual((await read()).turnAgentMessages, { a: null })
+})
+
 test('上下文订阅按请求前的输入留存分类，重复回执、压缩和回退保持原生用量', async t => {
   const dir = await mkdtemp(join(process.cwd(), '.runtime', 'context-calls-'))
   t.after(() => rm(dir, { recursive: true, force: true }))

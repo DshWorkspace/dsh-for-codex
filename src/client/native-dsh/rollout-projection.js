@@ -41,6 +41,7 @@ export function createRolloutProjection(rowsById, transcript, renderTurn, publis
   let cancelledToolCalls = new Map()
   const turnWorkingDirectories = Object.create(null)
   const turnImageViews = Object.create(null)
+  const turnAgentMessages = Object.create(null)
   let goalInputs = {}
   let savedGoalCompletions = {}
   let goalCompletions = {}
@@ -54,7 +55,7 @@ export function createRolloutProjection(rowsById, transcript, renderTurn, publis
       const calls = modelCalls.getSnapshot().get(id)
       const turn = calls && transcript.getTurn(id)
       const old = previous.get(id)
-      const updated = turn && modelCallHeaders(calls, turn, old, cancelledToolCalls.get(id))
+      const updated = turn && modelCallHeaders(calls, turn, old, cancelledToolCalls.get(id), turnAgentMessages[id]?.sent)
       if (updated === old) continue
       next ??= new Map(previous)
       if (updated) next.set(id, updated)
@@ -141,7 +142,7 @@ export function createRolloutProjection(rowsById, transcript, renderTurn, publis
   }
 
   return {
-    get options() { return { cancelledToolCalls, turnWorkingDirectories, turnImageViews, goalInputs, goalCompletions } },
+    get options() { return { cancelledToolCalls, turnWorkingDirectories, turnImageViews, turnAgentMessages, goalInputs, goalCompletions } },
     refreshModelCalls,
     forget(id) {
       pendingRolloutTurns.delete(id)
@@ -150,7 +151,8 @@ export function createRolloutProjection(rowsById, transcript, renderTurn, publis
     publishGoalCompletion,
     update(frame) {
       updateCancelledToolCalls(frame.cancelledToolCalls)
-      if (frame.turnModelCalls || frame.cancelledToolCalls) updateModelCalls(frame.turnModelCalls ?? {})
+      if (frame.turnAgentMessages) updateTurnValues(turnAgentMessages, frame.turnAgentMessages)
+      if (frame.turnModelCalls || frame.cancelledToolCalls || frame.turnAgentMessages) updateModelCalls(frame.turnModelCalls ?? {})
       if (frame.turnWorkingDirectories) updateTurnValues(turnWorkingDirectories, frame.turnWorkingDirectories)
       if (frame.turnImageViews) updateTurnValues(turnImageViews, frame.turnImageViews)
       if (frame.goalInputs || frame.goalCompletions) updateGoalHistory(frame.goalInputs, frame.goalCompletions)
@@ -162,6 +164,7 @@ export function createRolloutProjection(rowsById, transcript, renderTurn, publis
       updateCancelledToolCalls([])
       updateTurnValues(turnWorkingDirectories)
       updateTurnValues(turnImageViews)
+      updateTurnValues(turnAgentMessages)
       updateGoalHistory({}, {})
       publishRolloutTurns()
     },

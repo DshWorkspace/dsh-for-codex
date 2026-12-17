@@ -38,6 +38,8 @@ function chatWindow(entries, headers) {
       if (header && !row.byCall.has(header.number)) row.byCall.set(header.number, event)
     } else if (type === 'user/message' || type === 'assistant/message' || type === 'tool/result') {
       const message = type === 'user/message' ? data : data.message
+      // relay 的显示文本含类型和加密提示，不属于用户提供的模型输入。
+      if (message.source?.kind === 'agent-message') continue
       const node = messageNode(event, message, tools.get(message.toolCallId))
       if (!node) continue
       if (node.cat === 'user') inputs++

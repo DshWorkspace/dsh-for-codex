@@ -45,7 +45,7 @@ export function createHistoryNavigation(rows, transcript, partialTurns, loadTurn
     const row = rowAtTurn(turn)
     const source = transcript.getTurn(row?.id)
     if (!source || source.status === 'inProgress' || partialTurns.has(source.id)) return
-    const input = row.entries.find(({ event }) => event.type === 'user/message')?.event
+    const input = row.entries.find(({ event }) => event.type === 'user/message' && event.data.source.kind !== 'agent-message')?.event
     const message = source.items.find(item => item.type === 'userMessage')
     // 问答可在轮首投影为问答卡，后续第一个可见的普通气泡仍然属于插话。
     if (!message || input?.seq !== sequence || input?.data.id !== message.id) return

@@ -11,6 +11,7 @@ import { completeModelExecution, recordModelOutput, recordModelUsage } from './r
 import { recordCompletedTool, updateExecutions } from './rollout-efficiency.mjs'
 import { contextBreakdown, contextComposition, matchUserMessage, recordContextItem, retainedMessages } from './rollout-context.mjs'
 import { indexGeneratedImage, indexImageViews, recordImageView } from './rollout-images.mjs'
+import { recordAgentMessage } from './rollout-agents.mjs'
 
 const statuses = new Set(['pending', 'in_progress', 'completed'])
 const userCancelled = /^(?:aborted by user(?: after \d[\d.msµnh ]*)?\.?|Wall time: \d+(?:\.\d+)? seconds\r?\naborted by user)\s*$/i
@@ -55,6 +56,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
   const turnModelCalls = new Map()
   const turnContexts = new Map()
   const turnImageViews = new Map()
+  const turnAgentMessages = new Map()
   let rebuildTurns = false
   let turns = []
   let offset = 0
@@ -256,6 +258,11 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
     }
     if (record.type !== 'response_item') return
     const owner = currentTurn()
+    if (value.type === 'agent_message' || (value.type === 'function_call' && value.namespace === 'collaboration')) {
+      const turnId = value.internal_chat_message_metadata_passthrough?.turn_id
+      const turn = turnId && turnId !== owner.id ? turns.findLast(candidate => candidate.id === turnId) : owner
+      if (recordAgentMessage(turn, value, record.timestamp)) pendingTurns.set(turn.id, turn)
+    }
     const response = recordModelOutput(owner, value, record.timestamp)
     if (contextTimeline) {
       owner.lastUserInput = value?.type === 'message' && value.role === 'user' && value.id && Array.isArray(value.content)
@@ -374,6 +381,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
       for (const id of turnModelCalls.keys()) pendingTurns.set(id, null)
       for (const id of turnContexts.keys()) pendingTurns.set(id, null)
       for (const id of turnImageViews.keys()) pendingTurns.set(id, null)
+      for (const id of turnAgentMessages.keys()) pendingTurns.set(id, null)
       for (const turn of turns) if (turn.id) pendingTurns.set(turn.id, turn)
     }
     // 长轮次的每次调用只追加新响应。回退或换文件才覆盖已有序列。
@@ -394,7 +402,8 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
     rebuildTurns = false
     // 常规追加只核对涉及的轮次。回退和换文件时才重建，向客户端显式发送已删除的键。
     for (const [key, field, saved] of [['turnWorkingDirectories', 'cwd', turnDirectories], ['turnStats', 'stats', turnStats],
-      ['turnImageViews', 'imageViews', turnImageViews], ['turnContexts', 'timeline', turnContexts]]) {
+      ['turnImageViews', 'imageViews', turnImageViews], ['turnContexts', 'timeline', turnContexts],
+      ['turnAgentMessages', 'agentMessages', turnAgentMessages]]) {
       const updates = []
       for (const [id, turn] of pendingTurns) {
         const value = turn?.[field]
@@ -465,6 +474,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
         ...(turnModelCalls.size && { turnModelCalls: structuredClone(Object.fromEntries(turnModelCalls)) }),
         ...(turnContexts.size && { turnContexts: Object.fromEntries(turnContexts) }),
         ...(turnImageViews.size && { turnImageViews: Object.fromEntries(turnImageViews) }),
+        ...(turnAgentMessages.size && { turnAgentMessages: Object.fromEntries(turnAgentMessages) }),
       }
     } finally {
       await file.close()

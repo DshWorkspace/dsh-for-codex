@@ -3,7 +3,7 @@ import { cancelledToolId, projectQuestionReply, projectTool } from './tools.js'
 import { projectQuestionHistory, questionReplyContent, turnQuestions } from './questions.js'
 import { projectFileLinks } from './file-links.js'
 import { projectVisualizeReferences } from './visualize.js'
-import { subagentActivityEvent, subagentActivityKinds } from './subagent-activity.js'
+import { agentRelay, subagentActivityEvent, subagentActivityKinds } from './subagent-activity.js'
 import { goalCommandObjective } from '../../shared/user-input.js'
 import { fileAttachmentOf, splitFileAttachmentInput } from '../../shared/file-attachments.js'
 import { displayThreadReferenceText } from '../../shared/thread-references.js'
@@ -94,24 +94,28 @@ function applyCancellation(item, match) {
   return match.completed
 }
 
-function mergeCancelledToolCalls(items, cancelled, firstChanged, previous) {
+// 收到的 Agent 消息和未进入原生历史的取消调用共用时间锚点、迟到去重和增量检查点。
+function mergeRolloutItems(items, cancelled, received, firstChanged, previous) {
   let state = previous
   let nativeFrom = 0
   let hadTailRecovery = false
-  if (state?.calls !== cancelled) {
-    const unmatched = new Map(cancelled.map(call => [call.id, call]))
+  if (state?.calls !== cancelled || state?.received !== received) {
+    const pending = new Map()
+    for (const call of cancelled ?? []) {
+      pending.set(call.id, { id: call.id, call, item: { ...call, type: 'cancelledToolCall', id: cancelledToolId(call.id) } })
+    }
+    for (const message of Object.values(received ?? {})) {
+      pending.set(message.id, { id: message.id, item: { ...message, type: 'agentRelay' } })
+    }
     const matched = new Map()
     for (const [index, item] of items.entries()) {
-      const call = unmatched.get(item.id)
-      if (!call) continue
-      unmatched.delete(item.id)
-      matched.set(index, { call })
+      const entry = pending.get(item.id)
+      if (!entry) continue
+      pending.delete(item.id)
+      if (entry.call) matched.set(index, entry)
     }
-    const recovered = [...unmatched.values()]
-      .map(call => ({ call, item: { ...call, type: 'cancelledToolCall', id: cancelledToolId(call.id) } }))
-      .sort((a, b) => itemTime(a.item) - itemTime(b.item))
-    const pending = new Map(recovered.map(tool => [tool.call.id, tool]))
-    state = { calls: cancelled, matched, pending, recovered, recoveredThrough: [], items: [], untimedTail: 0 }
+    const recovered = [...pending.values()].sort((a, b) => itemTime(a.item) - itemTime(b.item))
+    state = { calls: cancelled, received, matched, pending, recovered, recoveredThrough: [], items: [], untimedTail: 0 }
   } else {
     const { matched, pending, recoveredThrough, untimedTail } = state
     hadTailRecovery = state.recovered.length > (recoveredThrough[untimedTail - 1] ?? 0)
@@ -120,14 +124,14 @@ function mergeCancelledToolCalls(items, cancelled, firstChanged, previous) {
       const pendingCount = pending.size
       for (let index = nativeFrom; index < items.length; index++) {
         const id = items[index].id
-        const tool = pending.get(id)
-        if (!tool) continue
+        const entry = pending.get(id)
+        if (!entry) continue
         // 同 ID 的原生条目晚到时，从旧补录位置移除副本，之前的插入计数仍然有效。
-        nativeFrom = Math.min(nativeFrom, tool.before)
+        nativeFrom = Math.min(nativeFrom, entry.before)
         pending.delete(id)
-        matched.set(index, { call: tool.call })
+        if (entry.call) matched.set(index, entry)
       }
-      if (pending.size !== pendingCount) state.recovered = state.recovered.filter(tool => pending.has(tool.call.id))
+      if (pending.size !== pendingCount) state.recovered = state.recovered.filter(entry => pending.has(entry.id))
     }
   }
 
@@ -160,9 +164,9 @@ function mergeCancelledToolCalls(items, cancelled, firstChanged, previous) {
     merged[index++] = item
   }
   function insertRecovered(before) {
-    const tool = recovered[recoveredIndex++]
-    tool.before = before
-    append(tool.item)
+    const entry = recovered[recoveredIndex++]
+    entry.before = before
+    append(entry.item)
   }
   for (let nativeIndex = nativeFrom; nativeIndex < items.length; nativeIndex++) {
     const item = applyCancellation(items[nativeIndex], matched.get(nativeIndex))
@@ -182,24 +186,25 @@ function mergeCancelledToolCalls(items, cancelled, firstChanged, previous) {
 
 function turnEvents(turn, number, {
   provider = 'codex', model = '', createdAt, attachments, cancelledToolCalls, turnWorkingDirectories, turnImageViews,
-  goalInputs, goalCompletions, renderMarkdown = renderChatMarkdown, liveTurns, fileThreadId, previews,
+  turnAgentMessages, goalInputs, goalCompletions, renderMarkdown = renderChatMarkdown, liveTurns, fileThreadId, previews,
   questionHistory = projectQuestionHistory([turnQuestions(turn)]),
 }, firstChanged = 0) {
   const source = { kind: 'model', provider, model }
   const cancelled = cancelledToolCalls?.get(turn.id)
+  const { received, sent } = turnAgentMessages?.[turn.id] ?? {}
   const cwd = turnWorkingDirectories?.[turn.id]
   const goalInput = goalInputs?.[turn.id]
   const goalCompletion = goalCompletions?.[turn.id]
   const previous = liveTurns?.get(turn.id)
   const checkpoints = previous?.checkpoints ?? (turn.status === 'inProgress' && liveTurns ? [] : undefined)
   let items = turn.items
-  let cancelledMerge
-  if (cancelled?.length) {
-    const merged = mergeCancelledToolCalls(items, cancelled, firstChanged, previous?.cancelledMerge)
-    cancelledMerge = merged.state
-    items = cancelledMerge.items
+  let rolloutMerge
+  if (cancelled?.length || received) {
+    const merged = mergeRolloutItems(items, cancelled, received, firstChanged, previous?.rolloutMerge)
+    rolloutMerge = merged.state
+    items = rolloutMerge.items
     firstChanged = merged.from
-  } else if (previous?.cancelledMerge) {
+  } else if (previous?.rolloutMerge) {
     firstChanged = 0
   }
   let from = previous ? Math.min(firstChanged, checkpoints.length) : 0
@@ -266,6 +271,13 @@ function turnEvents(turn, number, {
   }
 
   function projectItem(item) {
+    if (item.type === 'subAgentActivity' && item.kind === 'interacted') {
+      const call = sent?.[item.id]
+      if (!call) return
+      // 原生交互确认目标路径。仅有发起记录时，调用仍可能失败。
+      item = { ...item, type: 'collabAgentToolCall', tool: call.tool, status: 'completed',
+        prompt: call.text, encrypted: call.encrypted, receiverThreadIds: [item.agentThreadId] }
+    }
     const isSubagentActivity = item.type === 'subAgentActivity'
     if (isSubagentActivity && !subagentActivityKinds.includes(item.kind)) return
     const isUser = item.type === 'userMessage'
@@ -279,6 +291,10 @@ function turnEvents(turn, number, {
     const end = item.completedAtMs ?? start
     beginItem(start, end, isAssistant || isUser)
 
+    if (item.type === 'agentRelay') {
+      emit('user/message', end, agentRelay(item), 'append')
+      return
+    }
     if (item.type === 'codexQuestionReply') {
       emit('user/message', end, { id: item.id, role: 'user', content: [textBlock(JSON.stringify(questionReplyContent(item.replies)))],
         source: { kind: 'user-question-reply', callId: item.itemId, outcome: 'answered', rpcId: item.clientId },
@@ -359,7 +375,7 @@ function turnEvents(turn, number, {
     if (item.type === 'contextCompaction' && item.completedAtMs == null) openCompactionIndex = Math.min(openCompactionIndex, index)
   }
   if (checkpoints && turn.status === 'inProgress') {
-    liveTurns.set(turn.id, { checkpoints, firstTimedIndex, startedAt, goalMessageId, goalItemIndex, openCompactionIndex, cancelledMerge })
+    liveTurns.set(turn.id, { checkpoints, firstTimedIndex, startedAt, goalMessageId, goalItemIndex, openCompactionIndex, rolloutMerge })
   } else liveTurns?.delete(turn.id)
 
   // 预览只占用显示窗口的末尾，不写进原生条目检查点。历史补齐时从原来的步骤重新接续。

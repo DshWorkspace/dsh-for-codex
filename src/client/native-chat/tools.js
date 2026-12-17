@@ -1,5 +1,6 @@
 import { toDiffHunks } from '../file-change.js'
 import { scopeTurnFile } from './file-links.js'
+import { encryptedAgentPrompt } from '../../shared/codex-subagents.js'
 
 /** 补录工具和模型调用标题共用该标识，避免与迟到的原生条目重复。 */
 export function cancelledToolId(id) {
@@ -62,12 +63,20 @@ export function projectQuestionReply({ questions, answers }, clientUserMessageId
 }
 
 function collaboration(item) {
-  const { tool, prompt, model, reasoningEffort, receiverThreadIds = [], agentsStates, status } = item
+  const { tool, model, reasoningEffort, receiverThreadIds = [], agentsStates, status } = item
+  const prompt = item.encrypted || encryptedAgentPrompt(item.prompt) ? '正文已加密' : item.prompt
   const output = { status, agentsStates }
   if (tool === 'wait') {
     // Codex 正常结束等待却没有返回任何子智能体状态时，表示已到达等待时限。
     output.timedOut = status === 'completed' && agentsStates != null && Object.keys(agentsStates).length === 0
     return { name: 'wait_agent', args: { targets: receiverThreadIds }, output }
+  }
+  if ((tool === 'sendMessage' || tool === 'followupTask') && receiverThreadIds.length === 1) {
+    const target = item.agentPath ?? receiverThreadIds[0]
+    const message = tool === 'followupTask' ? ['后续任务', prompt].filter(Boolean).join('\n\n') : prompt
+    // DSH 的发送回执表示目标已接收，不代表目标已读或任务已完成。
+    if (status === 'completed') output.status = 'accepted'
+    return { name: 'send_message', args: { target, message }, output }
   }
   const args = { prompt: prompt ?? undefined, model: model ?? undefined, reasoningEffort: reasoningEffort ?? undefined }
   // 创建时目标线程尚不存在，其他协作操作则由调用方指定目标。
