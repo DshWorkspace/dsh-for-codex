@@ -75,7 +75,7 @@
 - 在混排页从原生 DSH 切到 CLI 正在运行的 Codex 会话，处理该轮的审批并修改一个原生待发项。切回 DSH 后，输入、审批和文件操作继续由 DSH 处理。
 - 用测试夹具给两个来源设置相同的原生会话 ID，验证打开、写操作和文件作用域都落到各自来源。断开 Codex 后，原生 DSH 会话仍可使用。
 
-现有入口已按 DSH 或 Codex 页面装配控制器，文件作用域已有来源标记。这两处是本阶段的主要改动边界。 [当前架构](https://github.com/lingsamuel/dsh-for-codex/blob/master/docs/architecture.md)
+现有入口已按 DSH 或 Codex 页面装配控制器，文件作用域已有来源标记。这两处是本阶段的主要改动边界。 [当前架构](https://github.com/DshWorkspace/dsh-for-codex/blob/master/docs/architecture.md)
 
 ### 阶段一装配与路由
 
