@@ -45,7 +45,7 @@ const hook = registerHooks({
 })
 const { installModelPicker } = await import('../src/client/native-dsh/model-picker.js')
 const { installPermissions } = await import('../src/client/native-dsh/permissions.js')
-const { installTrajectory } = await import('../src/client/native-dsh/trajectory.jsx')
+const { installTurnViews } = await import('../src/client/native-dsh/turn-views.jsx')
 const { withWorkspaceSourceMenu } = await import('../src/client/native-dsh/harness-picker.jsx')
 hook.deregister()
 const { createSnapshotStore } = await import(storeModule)
@@ -281,7 +281,7 @@ test('混排轨迹只读取 Codex 来源的事件投影', t => {
     assert.equal(id, displayId)
     return bindingFor(id)
   }
-  installTrajectory(ctx, true)
+  installTurnViews(ctx, true)
   assert.strictEqual(slot.inject(rawId), native)
   assert.strictEqual(slot.component(native).type, NativeTrajectory)
   const adapted = slot.component(slot.inject(displayId))

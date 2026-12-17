@@ -43,7 +43,7 @@ import { installCodexCapabilities } from './native-dsh/codex-capabilities.jsx'
 import { installCodexMcpInteractions } from './native-dsh/mcp-interaction.jsx'
 import { installWorktrees } from './native-dsh/worktree.jsx'
 import { installSidebarBrand } from './native-dsh/branding.jsx'
-import { installTrajectory } from './native-dsh/trajectory.jsx'
+import { installTurnViews } from './native-dsh/turn-views.jsx'
 import { installCodexSchedule } from './native-dsh/schedule.js'
 
 /** 为 DSH 提供 Codex 会话来源及按启动顺序挂载的专属控件。 */
@@ -80,7 +80,7 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
       installCodexSchedule(ctx, signal, open, aggregate && !standalone)
     },
     installControls(aggregateWorkspaces, sources = [{ id: 'codex', sessions, workspaces }], draftPicker) {
-      installTrajectory(ctx, aggregate)
+      installTurnViews(ctx, aggregate)
       const preview = installProjectWorkspaces(ctx, catalog, aggregate, aggregateWorkspaces, sources, draftPicker)
       if (!aggregate && preview) startupReady.set(true)
       installFileReferences(ctx, catalog.store, aggregate)

@@ -5,6 +5,8 @@ import test from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { transformSync } from 'esbuild'
+import { projectCodexTurns } from '../src/client/native-chat/events.js'
+import { trajectoryCoordinates } from '../src/client/native-chat/trajectory.js'
 import { updateCodexStats } from '../src/client/native-dsh/rollout-projection.js'
 
 // 用实际 DSH 底栏与轮尾组件验证数据契约。仅替换依赖浏览器的基础控件。
@@ -14,9 +16,14 @@ const primitives = `
   export const IconGaugeOutlineRegular = 'i', IconDatabaseOutlineRegular = 'i',
     IconBranchOutlineRegular = 'i', IconCheckOutlineRegular = 'i', IconCopyOutlineRegular = 'i'
   export const Tooltip = props => props.children, useDismissOnOutsidePointer = () => {}, useClipboardCopy = () => ({})
+  export const HoverCard = Tooltip, ImageLightbox = () => null, MarkdownText = () => null,
+    IconChevronDownOutlineRegular = 'i', SegmentedControl = () => null, Switch = () => null
 `
 const hook = registerHooks({
   resolve(specifier, context, next) {
+    if (specifier === '@deepseek-ai/dsh-client-ui-trajectory/src/client/TrajectoryView.tsx') {
+      return { shortCircuit: true, url: 'data:text/javascript,export function TrajectoryView() {}' }
+    }
     if (specifier === '@deepseek-ai/dsh-client-ui-primitives' || specifier === '@deepseek-ai/dsh-client-ui-primitives/client') {
       return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(primitives) }
     }
@@ -33,12 +40,56 @@ const hook = registerHooks({
 })
 const { installPerformanceUsage } = await import('../src/client/native-dsh/performance-usage.jsx')
 const { installModelCalls } = await import('../src/client/native-dsh/model-calls.jsx')
+const { installTurnViews } = await import('../src/client/native-dsh/turn-views.jsx')
+const { StatsView } = await import('@deepseek-ai/dsh-experimental-client-ui-stats/src/client/StatsView.tsx')
+const { zh: stats } = await import('@deepseek-ai/dsh-experimental-client-ui-stats/src/client/locales.ts')
+const { foldEvent, stepMetrics } = await import('@deepseek-ai/dsh-experimental-client-ui-stats/src/client/stats-fold.ts')
+const { aggregateTurn } = await import('@deepseek-ai/dsh-experimental-client-ui-stats/src/client/stats-aggregate.ts')
 const { zh: conversation } = await import('@deepseek-ai/dsh-client-ui-conversation/src/client/locales.ts')
 const { ActivityPill, UsagePill } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/StatsPills.tsx')
 const { TurnTailNodeView } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnTailNodeView.tsx')
 const { zh } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/locale.ts')
 const { zh: common } = await import('@deepseek-ai/dsh-client-locale/src/locales/zh.ts')
 hook.deregister()
+
+test('统计表与轨迹按同一窗口编号，补页只改变显示和无障碍标签', () => {
+  const slot = { options: { id: 'stats' }, inject: () => ({}), component: StatsView }
+  const text = dict => (key, values) => dict[key].replace(/\{(\w+)\}/g, (_, name) => values[name])
+  let labels, snapshot
+  const eventSource = { subscribe: () => () => {}, getSnapshot: () => snapshot }
+  const ctx = {
+    effect: install => install(), on: () => () => {},
+    inject: (_, install) => install(ctx),
+    slots: { entries: () => [slot] }, sessions: { binding: () => ({ eventSource }) },
+    locale: { register: (_, copy) => { labels = copy.zh }, bind: () => text(labels) },
+  }
+  installTurnViews(ctx, true)
+  const page = (id, options) => projectCodexTurns([{ id, status: 'completed', startedAt: 1,
+    items: [{ id, type: 'agentMessage', text: '回答', completedAtMs: 2000 }] }], options)
+  const newest = page('new')
+  const { data: { turn }, seq } = newest[0].event
+  const older = page('old', { beforeTurn: turn, beforeSeq: seq })
+  const render = (pages, hasMore, id = 'codex:test') => {
+    const coordinates = trajectoryCoordinates(pages.flat())
+    snapshot = { hasMore, readCodexTrajectory: () => coordinates }
+    const turns = pages.map(entries => {
+      const step = stepMetrics(entries.reduce((state, { event }) => foldEvent(state, event), undefined))
+      return aggregateTurn(step.turn, [step])
+    })
+    const html = renderToStaticMarkup(createElement(slot.component, {
+      ...slot.inject(id), t: text(stats), useStats: read => read({ turns, stepCount: turns.length }),
+      usePreferences: read => read({ mode: 'none', contextMode: 'latest' }), useProjection: () => undefined,
+    }))
+    return [...html.matchAll(/<tr data-turn="(\d+)"[^>]*><td[^>]*><button[^>]*aria-label="([^"]+)"[^>]*>([^<]+)<\/button>/g)]
+      .map(([, key, aria, title]) => [Number(key), aria, title])
+  }
+  assert.deepEqual(render([newest], false), [[turn, '展开或折叠第 1 轮', '第 1 轮']])
+  assert.deepEqual(render([newest], true), [[turn, '展开或折叠已加载第 1 轮', '已加载第 1 轮']])
+  assert.deepEqual(render([older, newest], false), [
+    [turn - 1, '展开或折叠第 1 轮', '第 1 轮'], [turn, '展开或折叠第 2 轮', '第 2 轮'],
+  ])
+  assert.deepEqual(render([page('native', { beforeTurn: 8 })], true, 'native'), [[7, '展开或折叠第 7 轮', '第 7 轮']])
+})
 
 test('工具节点使用 conversation 词典时，模型调用仍按 chat 词典分隔千位', () => {
   const tool = { options: { key: 'tool-call' }, inject: () => ({}), component: ({ t }) => t('quote.remove') }
