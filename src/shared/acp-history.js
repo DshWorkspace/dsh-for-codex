@@ -1,3 +1,8 @@
+/** Host 与输入栏按同一组能力判断能否在新连接中打开原会话。 */
+export function canResumeSession(capabilities) {
+  return Boolean(capabilities.loadSession || capabilities.sessionCapabilities?.resume != null)
+}
+
 /** 页面和 Host 只根据握手及 Agent 公布的位置启用原生写操作。 */
 export function acpHistorySupport(capabilities = {}) {
   const { grok, sessionCapabilities: methods = {}, air = [] } = capabilities

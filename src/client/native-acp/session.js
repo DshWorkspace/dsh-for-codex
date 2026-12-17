@@ -6,6 +6,7 @@ import { acpAttachments } from './content.js'
 import { createAcpProjections } from './projections.js'
 import { createAcpEventProjector } from './events.js'
 import { createAcpTurnIndex } from '../../shared/acp-history.js'
+import { waitForRead } from '../../shared/wait-for-read.js'
 import { acpRequest, watchAcpSession } from './transport.js'
 
 const accepted = { ok: true, value: { accepted: true } }
@@ -57,6 +58,8 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
   const submissions = new Map()
   const receipts = new Map()
   let watch
+  let stream
+  let revision
   let sending
   let hostRunning = false
 
@@ -129,6 +132,8 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     acpPermissions.set(permissions ?? [])
     acpConfigOptions.set(configOptions ?? [])
     rememberAcpOptions(agentId, configOptions ?? [])
+    stream = signal
+    revision = snapshot.revision
     publishInput(next => {
       next.blank &&= !entries.length
       next.acpManagement = snapshot.acpManagement
@@ -173,6 +178,19 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
 
   const action = (name, fields, signal) => acpRequest('action', {}, signal ? AbortSignal.any([signal, ownerSignal]) : ownerSignal,
     { ...identity, action: name, ...fields })
+
+  // HTTP 只确认加载到哪个版本。等同一条观察流应用该版本，避免旧回执覆盖更新的配置。
+  async function loadConfigOptions() {
+    const signal = stream
+    const result = await action('options', {}, signal)
+    signal.throwIfAborted()
+    if (revision >= result.revision) return
+    const applied = Promise.withResolvers()
+    const stop = state.subscribe(() => {
+      if (revision >= result.revision) applied.resolve()
+    })
+    try { await waitForRead(applied.promise, signal) } finally { stop() }
+  }
 
   async function control(name, fields) {
     try {
@@ -223,6 +241,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     commandDialog: createSnapshotStore(null),
     acpPermissions,
     acpConfigOptions,
+    loadConfigOptions,
     replyPermission: (requestId, optionId) => control('permission', { requestId, optionId }),
     replyForm: (requestId, answer) => action('permission', { requestId, answer }),
     setConfigOption: (configId, value) => control('config', { configId, value }),

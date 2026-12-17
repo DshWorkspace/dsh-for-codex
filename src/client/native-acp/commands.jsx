@@ -1,4 +1,3 @@
-import { acpModelGroup } from './model-options.js'
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { openGrokFeedback } from './feedback.js'
 import { FileChangesRow, changeLabels } from '../native-dsh/turn-changes.jsx'
@@ -91,23 +90,6 @@ export function installAcpCommands(ctx, ownsSession) {
   ctx.effect(() => ctx.locale.register(locale, {
     zh: { ...changeLabels.zh, ...commandLabels.zh, feedback: '向 Grok 提交反馈', 'goal.description': '设置当前会话的目标' },
     en: { ...changeLabels.en, ...commandLabels.en, feedback: 'Send feedback to Grok', 'goal.description': 'Set a goal for this session' },
-  }))
-  // DSH 的 /model 弹窗从 modelDirectories 读取，与左侧的 ACP 选项使用同一个来源。
-  ctx.inject(['modelDirectories', 'sessions'], scope => scope.effect(() => {
-    const directories = scope.modelDirectories
-    const original = directories.directoryFor
-    return replaceMethod(directories, 'directoryFor', function (id) {
-      if (!ownsSession(id)) return original.call(this, id)
-      const session = scope.sessions.binding(id)?.session
-      if (!session) throw new Error(t('unavailable'))
-      const store = observe(session.acpConfigOptions, options => {
-        const group = acpModelGroup(options, id)
-        return { current: group ? { model: group.current, provider: id } : null, failures: [],
-          groups: group ? [group] : [], configId: group?.configId }
-      })
-      return { store, load: async () => store.getSnapshot(),
-        select: ({ model }) => session.setConfigOption(store.getSnapshot().configId, model) }
-    })
   }))
   const t = ctx.locale.bind(locale)
   ctx.inject(['sessions', 'commandUi', 'contextMenus', 'uiSession'], scope => {

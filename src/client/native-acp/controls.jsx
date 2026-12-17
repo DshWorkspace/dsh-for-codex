@@ -6,6 +6,8 @@ import { acpChanges } from './content.js'
 import { optionChoices } from '../../shared/acp-presets.js'
 import { installAcpPermissionPicker } from './permissions.jsx'
 import { installAcpCommands } from './commands.jsx'
+import { installAcpModelPicker } from './model-picker.js'
+import { acpModelGroup } from './model-options.js'
 import { ApprovalFallback } from '../native-dsh/approval-ui.jsx'
 import { replaceMethod } from '../native-dsh/replace-method.js'
 import { adaptSlot } from '../native-dsh/slot-adapter.js'
@@ -13,8 +15,10 @@ import { observeAcpPermission } from './permission-view.js'
 
 const locale = 'harness.approval'
 const labels = {
-  zh: { ...changeLabels.zh, ...mcpInteractionLabels.zh, resume: '继续队列', recommended: '推荐', waiting: '等待审批', permissions: '允许此工具操作？', cancel: '取消' },
-  en: { ...changeLabels.en, ...mcpInteractionLabels.en, resume: 'Resume queue', recommended: 'Recommended', waiting: 'Waiting for approval', permissions: 'Allow this tool operation?', cancel: 'Cancel' },
+  zh: { ...changeLabels.zh, ...mcpInteractionLabels.zh, resume: '继续队列', recommended: '推荐', unavailable: '此会话的模型选项已变化，请重新选择。',
+    waiting: '等待审批', permissions: '允许此工具操作？', cancel: '取消' },
+  en: { ...changeLabels.en, ...mcpInteractionLabels.en, resume: 'Resume queue', recommended: 'Recommended', unavailable: 'Model options changed. Choose again.',
+    waiting: 'Waiting for approval', permissions: 'Allow this tool operation?', cancel: 'Cancel' },
 }
 const composer = 'conversation.composer'
 const configSlot = 'conversation.input.left'
@@ -108,9 +112,11 @@ function ConfigControls({ acpSourceSession: session, t, useSession }) {
   const directory = session.acpConfigOptions
   const options = useSyncExternalStore(directory.subscribe, directory.getSnapshot)
   const paused = useSession(state => state.queuePaused)
+  const group = acpModelGroup(options)
   return <>
     {paused && <Button size="sm" variant="outline" onClick={() => session.updateQueue(null, { kind: 'resume' })}>{t('resume')}</Button>}
-    {options.filter(option => !option.permissionAgent && (option.type === 'boolean' || option.type === 'select'))
+    {options.filter(option => !option.permissionAgent && option.id !== group?.configId && option.id !== group?.effortId
+      && (option.type === 'boolean' || option.type === 'select'))
       .map(option => <ConfigOption key={option.id} {...{ option, session, t }} />)}
   </>
 }
@@ -132,6 +138,7 @@ export function installAcpControls(ctx, ownsSession) {
       () => ({ inject: () => ({}), component: () => null }))
   }
   ctx.effect(() => ctx.locale.register(locale, labels))
+  ctx.inject(['sessions', 'modelDirectories'], scope => installAcpModelPicker(scope, ownsSession))
   ctx.inject(['uiSession', 'sessions'], scope => {
     const publish = scope.uiSession.registerPendingInteraction(() => 0.5)
     const installed = new WeakSet()
@@ -154,9 +161,5 @@ export function installAcpControls(ctx, ownsSession) {
     }, props => props.acpSourceSession ? <ConfigControls {...props} /> : null))
 
     installAcpPermissionPicker(scope, ownsSession)
-    adaptSlot(scope, 'conversation.input.model', () => true, (inject, Native) => ({
-      inject: (id, ...args) => ownsSession(id) ? { acpSession: true } : inject(id, ...args),
-      component: ({ acpSession, ...props }) => acpSession ? null : <Native {...props} />,
-    }))
   })
 }

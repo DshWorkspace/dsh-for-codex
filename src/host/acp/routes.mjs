@@ -344,6 +344,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
       if (action === 'new') return json({ session: await source.create(directory(cwd), signal, body.additionalDirectories, body.defaults) })
       const prepare = blocks => files.references(agentId, sessionId, blocks, source.snapshot(sessionId)?.capabilities ?? {}, signal)
       if (source.history.handles(action)) return json(await source.history.action(body, signal, prepare))
+      if (action === 'options' && !source.info(sessionId)) throw new AcpHostError('找不到此 Agent 的会话。', 404)
       const record = source.session(required(sessionId, '缺少 ACP 会话 ID。'), cwd)
       switch (action) {
         case 'prompt':
@@ -396,6 +397,9 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
             }
             return { accepted: true }
           }))
+        case 'options':
+          // 用户主动打开模型菜单才连接只读历史。复用写入前的终端占用检查，选项仍只走会话流。
+          return json(await source.history.use(record, signal, () => ({ revision: record.revision })))
         case 'config':
           await source.history.use(record, signal, async () => {
             await record.configure(required(configId, '缺少 ACP 配置项 ID。'), value)

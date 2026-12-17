@@ -259,6 +259,21 @@ async function host(t, capabilities = 'full', watchSettings = false) {
 const prompt = (sessionId, requestId, text) => ({ action: 'prompt', sessionId, requestId, content: [{ type: 'text', text }] })
 const finished = count => state => state.log.filter(entry => entry.kind === 'done').length === count
 
+test('显式读取模型选项只加载已发现的原会话，不发送消息，观察流可核对版本', { timeout: 7000 }, async t => {
+  const { action, json, watch, messages } = await host(t)
+  await json('sessions', { agentId: 'fixture' })
+  await action({ action: 'options', sessionId: 'unknown', cwd }, 404)
+  const request = { action: 'options', sessionId: 'existing', cwd }
+  const [first, second] = await Promise.all([action(request), action(request)])
+  const until = await watch('existing')
+  const snapshot = await until(state => state.status === 'idle')
+  assert.equal(first.revision, snapshot.revision)
+  assert.equal(second.revision, snapshot.revision)
+  assert.equal(snapshot.configOptions[0].currentValue, 'low')
+  assert.deepEqual((await messages()).filter(row => ['load', 'prompt', 'new', 'config'].includes(row.method))
+    .map(row => [row.method, row.sessionId]), [['load', 'existing']])
+})
+
 test('ACP 来源实时添加和启用，等价启动配置与名称修改沿用进程', { timeout: 7_000 }, async t => {
   const source = await host(t, 'full', true)
   const { configuration, json, action, messages, update } = source

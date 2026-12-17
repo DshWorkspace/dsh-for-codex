@@ -33,6 +33,7 @@ async function sourceModule() {
   const { outputFiles } = await build({
     stdin: { resolveDir: process.cwd(), contents: `
       export { createAcpAdapter } from './src/client/native-acp/adapter.js'
+      export { installAcpModelPicker } from './src/client/native-acp/model-picker.js'
       export { createHarnessControllers } from './src/client/native-dsh/harness-controllers.js'
       export { Context } from '@deepseek-ai/cordis'
       export { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/src/client/conversation/assembly.ts'
@@ -52,7 +53,7 @@ async function sourceModule() {
 }
 
 async function fixture(t, singleSource = false) {
-  const { createAcpAdapter, createHarnessControllers, Context, UiConversation, ConversationController, ComposerBlockRegistry,
+  const { createAcpAdapter, createHarnessControllers, installAcpModelPicker, Context, UiConversation, ConversationController, ComposerBlockRegistry,
     registerMessageConversationNode, registerAssistantConversationNode, registerTurnTailConversationNode,
     registerChatConversationView } = await sourceModule()
   const { createSnapshotStore } = await import(storeModule)
@@ -137,7 +138,7 @@ async function fixture(t, singleSource = false) {
     rejectNextPrompt = failed.resolve
     return failed.promise
   }
-  return { source, aggregate, nativeWorkspaces, conversation, calls, emit, closeWatch, failPrompt }
+  return { source, aggregate, nativeWorkspaces, conversation, calls, emit, closeWatch, failPrompt, installAcpModelPicker }
 }
 
 test('独立 ACP 页面登记工作目录并路由到唯一 Agent，展示身份仍隔离原生 DSH ID', async t => {
@@ -326,6 +327,90 @@ test('ACP 新建保留原生会话身份，未知发送结果一次提交', asyn
   failPrompt()
   assert.equal((await session.prompt([{ type: 'text', text: '结果未知' }], 'queue')).ok, false)
   assert.equal(calls.filter(([, body]) => body.action === 'prompt').length, 1)
+})
+
+test('只读 ACP 会话仅显式打开模型菜单时加载，沿用原生目录和选项 ID，切换后更新档位', async t => {
+  const { aggregate, emit, installAcpModelPicker } = await fixture(t)
+  const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })
+  t.after(() => reference.release())
+  const history = { capabilities: { antigravity: true, loadSession: true }, acpManagement: { attached: false } }
+  await emit([], 'idle', history)
+  const { ctx } = await reference.ready
+  const writes = []
+  const opened = Promise.withResolvers()
+  t.mock.method(globalThis, 'fetch', async (_, { body }) => {
+    const { action, configId, value, sessionId } = JSON.parse(body)
+    assert.equal(sessionId, rawId)
+    writes.push([action, configId, value])
+    if (action === 'options') {
+      if (writes.length === 1) return Response.json({ error: '终端占用' }, { status: 409 })
+      opened.resolve()
+      return Response.json({ revision: 3 })
+    }
+    if (value === 'bad') return Response.json({ error: '切换失败' }, { status: 409 })
+    return Response.json({ accepted: true })
+  })
+  const native = {}
+  const modelDirectories = { directoryFor: () => native }
+  const slot = {
+    inject(id) {
+      const directory = modelDirectories.directoryFor(id)
+      return { directory: directory.store, load: () => directory.load(), select: value => directory.select(value) }
+    },
+    component() {},
+  }
+  installAcpModelPicker({
+    sessions: aggregate.sessions, modelDirectories,
+    locale: { bind: () => key => key }, effect: fn => ctx.effect(fn), on: () => () => {},
+    slots: { entries: name => name === 'conversation.input.model' ? [slot] : [] },
+  }, id => id === displayId)
+  const picker = slot.inject(displayId)
+  const directory = modelDirectories.directoryFor(displayId)
+  assert.equal(modelDirectories.directoryFor(rawId), native)
+  assert.equal(picker.directory, directory.store)
+  await picker.load() // 全局搜索预热
+  assert.deepEqual(writes, [])
+  await assert.rejects(directory.load(), /终端占用/)
+  assert.equal(directory.store.getSnapshot().status, 'error')
+  const loaded = directory.load()
+  const again = directory.load()
+  await opened.promise
+  await emit([], 'opening', { ...history, acpManagement: { attached: true } })
+  assert.equal(directory.store.getSnapshot().status, 'loading')
+  const models = { category: 'model', id: 'engine', type: 'select', name: 'Model', currentValue: 'a',
+    options: ['a', 'b', 'bad'].map(value => ({ value, name: value.toUpperCase() })) }
+  const effort = { category: 'thought_level', id: 'thinking', type: 'select', currentValue: 'low',
+    options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] }
+  const live = { ...history, acpManagement: { attached: true } }
+  await emit([], 'idle', { ...live, configOptions: [models, effort] })
+  const current = await loaded
+  assert.equal((await again).current.model, 'a')
+  assert.equal(current.pending, null)
+  assert.deepEqual(current.current, { provider: displayId, model: 'a', reasoningEffort: 'low' })
+  assert.deepEqual(current.groups[0].models[0].reasoning.efforts.map(item => item.id), ['low', 'high'])
+  assert.equal(current.groups[0].models[1].reasoning, undefined)
+  assert.equal((await picker.select({ provider: displayId, model: 'a', reasoningEffort: 'high' })).ok, true)
+  assert.equal((await directory.select({ provider: displayId, model: 'bad' })).ok, false)
+  assert.equal(directory.store.getSnapshot().current.model, 'a')
+  assert.equal((await picker.select({ provider: displayId, model: 'b' })).ok, true)
+  await emit([], 'idle', { ...live, configOptions: [{ ...models, currentValue: 'b' }] })
+  assert.deepEqual((await directory.load()).current, { provider: displayId, model: 'b' })
+  assert.equal((await picker.select({ provider: displayId, model: 'a', reasoningEffort: 'high' })).ok, false)
+  assert.equal((await picker.select({ provider: rawId, model: 'a' })).ok, false)
+  assert.deepEqual(writes, [['options', undefined, undefined], ['options', undefined, undefined],
+    ['config', 'thinking', 'high'], ['config', 'engine', 'bad'], ['config', 'engine', 'b']])
+})
+
+test('只读模型加载等待观察流时，离开会话会取消等待', async t => {
+  const { aggregate, emit } = await fixture(t, true)
+  const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })
+  await emit([], 'idle', { capabilities, acpManagement: { attached: false } })
+  const { session } = await reference.ready
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ revision: 2 }))
+  const loading = session.loadConfigOptions()
+  await pause(0)
+  reference.release()
+  await assert.rejects(loading, { name: 'AbortError' })
 })
 
 test('ACP 首条发送等待 Host 受理时不提前显示停止，运行中追加消息仍可停止原轮次', async t => {

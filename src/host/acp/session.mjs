@@ -6,15 +6,11 @@ import { grokApproval, requestGrokApproval } from './grok-approval.mjs'
 import { acpInteraction, cancelledInteraction } from './interactions.mjs'
 import { AcpQueue, sendAcpPrompt, turnFailure } from './turns.mjs'
 import { acpManagement } from './management.mjs'
-import { acpAnswerUpdate, acpHistoryTurns } from '../../shared/acp-history.js'
+import { acpAnswerUpdate, acpHistoryTurns, canResumeSession } from '../../shared/acp-history.js'
 import { optionChoices } from '../../shared/acp-presets.js'
 
 function contentDigest(content) {
   return createHash('sha256').update(JSON.stringify(content)).digest('hex')
-}
-
-function canResumeSession(capabilities) {
-  return Boolean(capabilities.loadSession || capabilities.sessionCapabilities?.resume != null)
 }
 
 export function acpSessionInfo({ sessionId, cwd, title, updatedAt, archived, running, worktree, model, additionalDirectories, blank, firstPromptId }) {
