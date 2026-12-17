@@ -35,9 +35,11 @@ function project(items, archivedSessionIds, sources, combined, cache) {
       facts[hidden ? 'archived' : 'active'] = true
       facts.time = Math.max(facts.time, time)
     }
-    // 草稿只影响已有目录的排序。仅含草稿的临时目录仍不写入缓存，也不增加筛选结果。
+    // 已有目录中的草稿可以来自其他来源。保留其筛选和排序信息，不单独缓存临时目录。
+    if (!Object.keys(activity).length) return activity
     for (const [source, time] of Object.entries(draftTimes)) {
-      if (activity[source]) activity[source].time = Math.max(activity[source].time, time)
+      const facts = activity[source] ??= { time: 0 }
+      facts.time = Math.max(facts.time, time)
     }
     return activity
   })

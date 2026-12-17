@@ -74,13 +74,22 @@ test('路径别名完成核对时合并未就绪来源的活动，侧会话不�
   assert.equal(sessionActivity({ origin: 'rewind', updatedAt: 9000 }, false), 9000)
 })
 
-test('来源未返回时按已选 Agent 的目录活动预览，不受隐藏来源和空目录影响', t => {
+test('来源未返回时按已选 Agent 预览空目录和草稿，仅使用命中来源的时间', t => {
   const { open } = fixture(t)
   const cache = open()
-  cache.update([...snapshots, row('empty')], new Set(sources),
-    item => item.workspaceId === 'empty' ? { dsh: { time: 0 } } : describe(item))
+  const extra = {
+    empty: { dsh: { time: 0 } },
+    draft: { dsh: { time: 3000 }, codex: { time: 5000 } },
+    mixed: { dsh: { time: 0 }, codex: { active: true, time: 6000 } },
+    archived: { dsh: { archived: true, time: 0 } },
+  }
+  cache.update([...snapshots, ...Object.keys(extra).map(id => row(id))], new Set(sources),
+    item => extra[item.workspaceId] ?? describe(item))
   cache.save()
   const preview = open().update([], new Set(), describe)
-  const rows = filterWorkspaceRows(preview, { byId: {} }, () => false, { archivedSessionIds: [] }, ['dsh'])
-  assert.deepEqual(rows.map(item => [item.title, item.lastSessionActivityAt]), [['both', 1000], ['dsh', 2000]])
+  const filter = archivedFilter => filterWorkspaceRows(preview, { byId: {} }, () => false,
+    { archivedSessionIds: [], archivedFilter }, ['dsh'], () => [])
+  assert.deepEqual(filter('default').map(item => [item.title, item.lastSessionActivityAt]),
+    [['both', 1000], ['dsh', 2000], ['empty', undefined], ['draft', 3000]])
+  assert.deepEqual(filter('only'), [])
 })

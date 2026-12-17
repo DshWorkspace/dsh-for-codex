@@ -33,7 +33,7 @@ function AgentViewOptions({ Native, native, sources, selection, setSelection, t 
   })
 }
 
-function withFilteredSessionRows(element, includesSource, selection) {
+function withFilteredSessionRows(element, includesSource, selection, workspaceTargets) {
   const { props } = element
   const { list, rowState, workspaces, sessionIds, ungroupedSessionIds, setSessionOrder } = props
   // 原生浏览器仍保存完整目录和顺序。把拖动后的可见成员放回完整排列中的原位置。
@@ -48,12 +48,12 @@ function withFilteredSessionRows(element, includesSource, selection) {
   return cloneElement(element, {
     ...common,
     list: { ...list, ids: list.ids.filter(includesSource) },
-    workspaces: filterWorkspaceRows(workspaces, list, includesSource, rowState, selection),
+    workspaces: filterWorkspaceRows(workspaces, list, includesSource, rowState, selection, workspaceTargets),
     ungroupedSessionIds: ungroupedSessionIds.filter(includesSource),
   })
 }
 
-function renderWorkspaceAgentFilter(tree, filter, sources, t, includesSource, useSearchSessions) {
+function renderWorkspaceAgentFilter(tree, filter, sources, t, includesSource, useSearchSessions, workspaceTargets) {
   const selection = filter.getSnapshot()
   return adaptChildren(tree, element => {
     const { type: Native, props } = element
@@ -64,7 +64,7 @@ function renderWorkspaceAgentFilter(tree, filter, sources, t, includesSource, us
     }
     if (selection === null) return element
     if (props.rowState && typeof props.setSessionOrder === 'function' && props.list) {
-      return withFilteredSessionRows(element, includesSource, selection)
+      return withFilteredSessionRows(element, includesSource, selection, workspaceTargets)
     }
     if (props.remote && typeof props.useSessions === 'function' && typeof props.onUnarchive === 'function') {
       const { remote } = props
@@ -85,7 +85,7 @@ export function createAggregateWorkspaceOrder() {
 
 /** 复用原生浏览器，续接稳定目录偏好并在其列表子视图应用来源筛选。 */
 export function withAggregateWorkspaceView(Native, combined, sources, t) {
-  const { sessions, workspaces, workspaceAliases, manageWorkspace, sessionIdentity } = combined
+  const { sessions, workspaces, workspaceAliases, workspaceTargets, manageWorkspace, sessionIdentity } = combined
   const filter = createSnapshotStore(null, { persist: { name: 'dsh.aggregate.workspace-agents.v1' } })
   return function AggregateWorkspaceBrowser(props) {
     const { actions, useStore } = props
@@ -152,7 +152,7 @@ export function withAggregateWorkspaceView(Native, combined, sources, t) {
 
     const browser = { ...props, actions: aggregateActions, searchSessions, useWorkspaceActionRequest }
     return typeof Native === 'function'
-      ? renderWorkspaceAgentFilter(Native(browser), filter, sources, t, includesSource, useSearchSessions)
+      ? renderWorkspaceAgentFilter(Native(browser), filter, sources, t, includesSource, useSearchSessions, workspaceTargets)
       : createElement(Native, browser)
   }
 }

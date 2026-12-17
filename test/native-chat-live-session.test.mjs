@@ -7,6 +7,8 @@ import { build, transformSync } from 'esbuild'
 import { projectCodexTurns } from '../src/client/native-chat/events.js'
 import { fileAttachmentInput } from '../src/shared/file-attachments.js'
 import { openWorkspaceCache } from '../src/client/native-dsh/workspace-cache.js'
+import { createHarnessControllers } from '../src/client/native-dsh/harness-controllers.js'
+import { filterWorkspaceRows } from '../src/client/native-dsh/aggregate-workspace-filter.js'
 
 const storeModule = `data:text/javascript,${encodeURIComponent(`
   export function defineStore() { throw new Error('此测试只装配无 DOM 的 DSH 消费者') }
@@ -119,6 +121,22 @@ test('目录预览保留已有项目和会话目录的草稿活动，不缓存�
   ctx.dispose()
   const rows = open().update([], new Set())
   assert.deepEqual(rows.map(row => [row.path, row.lastSessionActivityAt]), [['/project', 15000], ['/existing', 20000]])
+
+  // 同一条临时草稿所在的目录已在另一来源登记时，两种来源都应能筛到预览行。
+  const dsh = { id: 'dsh',
+    sessions: { list: createSnapshotStore({ phase: 'ready', ids: [], byId: {} }) },
+    workspaces: { list: createSnapshotStore({ phase: 'ready', state: 'idle', archivedSessionIds: [], pinnedSessionIds: [],
+      items: [{ workspaceId: 'native', path: '/temp', title: 'Native', sessionIds: [] }] }) },
+  }
+  const combined = createHarnessControllers([dsh, source], undefined, 'dsh', { workspaceOrder: createSnapshotStore([]) })
+  const aggregate = () => openWorkspaceCache('aggregate', ['dsh', 'codex'])
+  installWorkspacePreview(ctx, aggregate(), [dsh, source], combined)
+  ctx.dispose()
+  const preview = aggregate().update([], new Set())
+  const filtered = id => filterWorkspaceRows(preview, { byId: {} }, () => false, { archivedSessionIds: [] }, [id], () => [])
+    .find(row => row.path === '/temp')
+  assert.equal(filtered('dsh').lastSessionActivityAt, undefined)
+  assert.equal(filtered('codex')?.lastSessionActivityAt, 30000)
 })
 
 test('千条会话的已读、状态和选中变化只更新相关行，移动时保留其他工作区', t => {
