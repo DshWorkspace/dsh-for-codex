@@ -130,62 +130,77 @@ export async function installCodexSidebarTerminals(ctx, { owners, readWorkspace,
   class CodexTerminalService extends TypertRemoteService {
     constructor() { super(ctx, codexTerminalNamespace) }
 
-    controller(id) {
+    controller() {
       const invocation = this.ctx.invocation
       if (invocation?.peer.principal.kind !== 'owner') {
         throw new RemoteError('remote-access/denied', '只有 Host 所有者可以使用终端。', {
           action: `${codexTerminalNamespace}/${invocation?.request.method ?? ''}`, reason: 'owner-required',
         })
       }
-      if (!available(id)) throw new RemoteError('terminal/unavailable', '当前会话的终端不可用。', {})
       // 在当前调用作用域取控制器，让 attach 继续读取 Gateway 的上行流。
       return this.ctx.isolate('terminalController', isolation).get('terminalController')
     }
 
+    async checkAvailable(id) {
+      if (!await available(id)) throw new RemoteError('terminal/unavailable', '当前会话的终端不可用。', {})
+    }
+
+    async checked(id) {
+      const controller = this.controller()
+      await this.checkAvailable(id)
+      return controller
+    }
+
     async environment(value, signal) {
       const scope = decodeTerminalScope(value)
-      const controller = this.controller(scope.id)
+      const controller = await this.checked(scope.id)
       const cwd = await readCwd(scope, signal)
       return controller.environment(agent(scope.id, { cwd }), signal)
     }
 
     async shells(value, signal) {
       const scope = decodeTerminalScope(value)
-      const controller = this.controller(scope.id)
+      const controller = await this.checked(scope.id)
       await readCwd(scope, signal)
       return controller.shells(agent(scope.id), signal)
     }
 
-    create(value, request, signal) {
+    async create(value, request, signal) {
       const scope = decodeTerminalScope(value)
-      const controller = this.controller(scope.id)
+      const controller = await this.checked(scope.id)
       const owner = owners.owner(scope.id, request.id)
       owners.remember(owner, request.id)
       return controller.create(agent(owner, scope), request, signal)
     }
 
-    list(id) {
-      return listTerminals(this.controller(id), owners, id)
+    async list(id) {
+      return listTerminals(await this.checked(id), owners, id)
     }
 
-    watch(id, signal) {
-      return watchTerminals(this.controller(id), owners, id, AbortSignal.any([signal, lifetime.signal]))
+    async *watch(id, signal) {
+      yield* watchTerminals(await this.checked(id), owners, id, AbortSignal.any([signal, lifetime.signal]))
+    }
+
+    // Gateway 在调用时同步校验终端归属。原生迭代器惰性启动，首帧和上行输入都要等来源核对完成。
+    async *authorized(id, stream) {
+      await this.checkAvailable(id)
+      yield* stream
     }
 
     attach(id, terminalId, signal) {
-      return this.controller(id).attach(agent(owners.owner(id, terminalId)), terminalId, signal)
+      return this.authorized(id, this.controller().attach(agent(owners.owner(id, terminalId)), terminalId, signal))
     }
 
     retain(id, terminalId, signal) {
-      return this.controller(id).retain(owners.owner(id, terminalId), terminalId, signal)
+      return this.authorized(id, this.controller().retain(owners.owner(id, terminalId), terminalId, signal))
     }
 
-    rename(id, terminalId, title) {
-      return this.controller(id).rename(agent(owners.owner(id, terminalId)), terminalId, title)
+    async rename(id, terminalId, title) {
+      return (await this.checked(id)).rename(agent(owners.owner(id, terminalId)), terminalId, title)
     }
 
-    close(id, terminalId) {
-      const controller = this.controller(id)
+    async close(id, terminalId) {
+      const controller = await this.checked(id)
       const owner = owners.owner(id, terminalId)
       owners.remember(owner, terminalId)
       return controller.close(agent(owner), terminalId)

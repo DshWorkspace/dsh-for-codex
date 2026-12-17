@@ -11,7 +11,7 @@ import { sessionStream } from './session-stream.mjs'
 import { waitForRead } from '../../shared/wait-for-read.js'
 import { createAcpSchedule } from './schedule.mjs'
 import { createAcpHistory } from './history.mjs'
-import { createAcpFiles } from './files.mjs'
+import { createAcpReferences, findAcpFile } from './files.mjs'
 import { cancelledInteraction } from './interactions.mjs'
 import { manageAcpSession } from './management.mjs'
 import { promptBlocks } from './turns.mjs'
@@ -34,7 +34,7 @@ function directory(value) {
   return value
 }
 
-function createAgent(ownerSignal, subprocess, remove) {
+function createAgent(ownerSignal, subprocess, remove, changed) {
   const records = new Map()
   const discovered = new Map()
   const changes = new EventTarget()
@@ -68,7 +68,7 @@ function createAgent(ownerSignal, subprocess, remove) {
   }
 
   function runningSessions() {
-    return Array.from(records.values()).filter(record => record.busy)
+    return Array.from(records.values()).filter(record => record.busy || record.hasBackgroundTasks)
   }
 
   function busy() {
@@ -84,6 +84,7 @@ function createAgent(ownerSignal, subprocess, remove) {
     }
     if (!configuration && !current && pendingWrites === 0) remove()
     changes.dispatchEvent(new Event('change'))
+    changed?.()
   }
 
   function setConfiguration(next) {
@@ -128,8 +129,10 @@ function createAgent(ownerSignal, subprocess, remove) {
         return
       }
       if (!update?.sessionUpdate) return
-      if (record?.transport === transport) record.update(update)
-      else if (current?.creating) {
+      if (record?.transport === transport) {
+        record.update(update)
+        if (outdated() && !record.busy) reconcileTransport()
+      } else if (current?.creating) {
         // 命令或配置可能先于 session/new 回执到达，按原生 ID 暂存至对应新会话登记。
         if (!creating.has(parent)) creating.set(parent, [])
         creating.get(parent).push(update)
@@ -237,7 +240,7 @@ function createAgent(ownerSignal, subprocess, remove) {
 
   function watch(record, signal) {
     if (!startup) {
-      if (!record.busy) assertEnabled()
+      if (!record.busy && !record.hasBackgroundTasks) assertEnabled()
       return
     }
     try {
@@ -253,12 +256,14 @@ function createAgent(ownerSignal, subprocess, remove) {
   return { setConfiguration, session, create, list, watch, write, history, quota: quota.read,
     info: id => startup && (records.get(id)?.created || discovered.has(id)) ? records.get(id)?.info ?? discovered.get(id) : undefined,
     snapshot: id => startup && (records.get(id)?.created || discovered.has(id)) ? records.get(id)?.snapshot : undefined,
+    // 暂停的队列仍需等待下一次显式操作，但不能阻挡原有的启动参数切换。
+    get active() { return busy() || Array.from(records.values()).some(record => record.hasQueue) },
     get drainingSource() { return !startup && busy() ? source : undefined },
   }
 }
 
 /** 通过 DSH 同源路由公布 Agent 名称及原生操作。订阅提供 Host 保存的完整列表和解除订阅函数。 */
-export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgents, attachments, referenceTools) {
+export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgents, referenceTools, changed) {
   const runtimes = new Map()
   let summaries = []
   function setAgents(configurations) {
@@ -268,7 +273,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
       if (!next.has(id)) runtime.setConfiguration(undefined)
     }
     for (const [id, configuration] of next) {
-      const runtime = runtimes.get(id) ?? createAgent(ownerSignal, subprocess, () => runtimes.delete(id))
+      const runtime = runtimes.get(id) ?? createAgent(ownerSignal, subprocess, () => runtimes.delete(id), changed)
       runtimes.set(id, runtime)
       runtime.setConfiguration(configuration)
     }
@@ -301,11 +306,11 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
   function route(path, method, operation) {
     return {
       path: prefix + path, methods: [method], requestBody: 'buffered',
-      async fetch(request) {
+      async fetch(request, verifiedFiles) {
         const signal = AbortSignal.any([ownerSignal, request.signal])
         try {
           signal.throwIfAborted()
-          return await operation(request, signal)
+          return await operation(request, signal, verifiedFiles)
         } catch (error) {
           const failure = publicAcpError(error)
           return json({ error: failure.message }, failure.status)
@@ -316,7 +321,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
 
   const workspace = (agentId, sessionId) => runtimes.get(agentId)?.info(sessionId)?.cwd
   const snapshot = (agentId, sessionId) => runtimes.get(agentId)?.snapshot(sessionId)
-  const files = createAcpFiles(attachments, workspace, ownerSignal, snapshot, referenceTools, agent)
+  const files = createAcpReferences(workspace, ownerSignal, snapshot, referenceTools, agent)
   const routes = [
     ...files.routes,
     route('agents', 'GET', () => json({ agents: summaries })),
@@ -337,7 +342,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
       source.watch(record, AbortSignal.any([signal, watch.signal]))
       return sessionStream(record, signal, () => watch.abort(), query.get('delta') === '1')
     }),
-    route('action', 'POST', async (request, signal) => {
+    route('action', 'POST', async (request, signal, verifiedFiles) => {
       const body = await request.json().catch(() => null) ?? {}
       const { agentId, action, sessionId, cwd, content, requestId, optionId, configId, value } = body
       const source = agent(agentId)
@@ -354,7 +359,9 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
           if (!record.receipt(requestId, content)) {
             await source.history.use(record, signal, async () => {
               signal.throwIfAborted()
-              const blocks = await promptBlocks(content, record.capabilities, files, agentId, sessionId, signal)
+              // 回执签名由持有附件仓库的插件校验，可信链接与网页正文分开发送。先查去重，再核对归属。
+              const resolve = (id, nativeId, receipt) => workspace(id, nativeId) && verifiedFiles?.get(receipt)
+              const blocks = await promptBlocks(content, record.capabilities, { ...files, resolve }, agentId, sessionId, signal)
               signal.throwIfAborted()
               await record.prompt(requestId, blocks, body.mode === 'steer' ? 'steer' : 'queue', content)
             })
@@ -411,5 +418,9 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
       return json({ accepted: true })
     }),
   ]
-  return { routes, drainingAgents, workspace, snapshot, schedule: createAcpSchedule({ agent, ownerSignal, files }) }
+  return { routes, drainingAgents, workspace, snapshot, setAgents,
+    get active() { return Array.from(runtimes.values()).some(runtime => runtime.active) },
+    lookupFile: (id, sessionId, attachmentId, name) => findAcpFile(snapshot(id, sessionId), id, sessionId, attachmentId, name),
+    schedule: createAcpSchedule({ agent, ownerSignal, files }),
+  }
 }

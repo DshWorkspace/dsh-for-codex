@@ -9,10 +9,10 @@ export async function isWorkspaceDirectory(cwd) {
 }
 
 /** 文件预览、候选与终端共用已确认的 ACP 会话目录，未知身份不退回其他来源。 */
-export function resolveAcpFileScope(sessionId, runtime) {
+export async function resolveAcpFileScope(sessionId, runtime) {
   const identity = acpScopeIdentity(sessionId)
   if (!identity || !runtime) return
-  const workspaceRoot = runtime.workspace(identity.agentId, identity.sessionId)
+  const workspaceRoot = await runtime.workspace(identity.agentId, identity.sessionId)
   if (workspaceRoot && isAbsolute(workspaceRoot)) return { sessionId, workspaceRoot }
 }
 

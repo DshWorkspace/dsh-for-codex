@@ -5,6 +5,7 @@ import { acpCommands, sessionOptions } from './extensions.mjs'
 import { grokApproval, requestGrokApproval } from './grok-approval.mjs'
 import { acpInteraction, cancelledInteraction } from './interactions.mjs'
 import { AcpQueue, sendAcpPrompt, turnFailure } from './turns.mjs'
+import { liveTasks } from './managed-tasks.mjs'
 import { acpManagement } from './management.mjs'
 import { acpAnswerUpdate, acpHistoryTurns, canResumeSession } from '../../shared/acp-history.js'
 import { optionChoices } from '../../shared/acp-presets.js'
@@ -21,7 +22,7 @@ export function acpSessionInfo({ sessionId, cwd, title, updatedAt, archived, run
   return info
 }
 
-/** 保存单个 Agent 会话的展示状态和本 Host 已接收的提交 ID。历史重连后以原生重放为准。 */
+/** 保存单个 Agent 会话的展示状态和服务已接收的提交 ID。历史重连后以原生重放为准。 */
 export class AcpSession {
   info
   transport
@@ -60,6 +61,13 @@ export class AcpSession {
   }
 
   get busy() { return this.running || this.#permissions.size > 0 }
+
+  // 外部终端的只读历史也可显示运行中。只有本连接收到的实时任务需要保留进程。
+  get hasBackgroundTasks() {
+    return Boolean(this.transport && liveTasks(this.capabilities, this.#log).length)
+  }
+
+  get hasQueue() { return this.#queue.items.length > 0 }
 
   get revision() { return this.#revision }
 
@@ -355,7 +363,7 @@ export class AcpSession {
     this.#publish()
   }
 
-  // Host 交接队列的回执早于 Agent 接收。首条真实投递随会话摘要返回，跨页面也能核对。
+  // 服务接收队列的回执早于 Agent 接收。首条真实投递随会话摘要返回，跨页面也能核对。
   #confirmPrompt(running) {
     const entry = running?.entry
     if (!this.created || this.info.firstPromptId || !entry || entry.scheduled || entry.goal) return false

@@ -227,3 +227,14 @@ test('客户提供的 MCP 服务按 ACP v1 和 v2 握手选择传输，保留原
   assert.deepEqual(v2({ http: {}, stdio: {}, sse: {} }), [stdio, http])
   assert.deepEqual(startup.mcpServers, [stdio, http, sse])
 })
+
+test('重载时并存的两个插件只能提交一次相同磁盘版本', async t => {
+  const { settings, open } = await fixture(t, [grok])
+  const other = await open()
+  const edit = { action: 'update', id: grok.id, revision: 0 }
+  const responses = await Promise.all([post(settings.route, { ...edit, name: 'First' }), post(other.route, { ...edit, name: 'Second' })])
+  assert.deepEqual(responses.map(response => response.status).sort(), [200, 409])
+  const saved = await get((await open()).route)
+  const { error, ...conflict } = await responses.find(response => response.status === 409).json()
+  assert.deepEqual(conflict, saved)
+})

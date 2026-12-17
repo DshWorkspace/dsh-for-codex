@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { mkdir, readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { readAcpAgents } from './acp-configuration.mjs'
 
 function json(data, status = 200) {
@@ -49,11 +48,11 @@ function patchAgent(id, previous, patch) {
 /** 打开当前 Profile 的 ACP 启动设置，成功持久化后才向运行时发布新配置。 */
 export async function openAcpSettings(profile, legacyAgents = [], warn = () => {}) {
   const path = join(profile.dir, 'dsh-codex', 'acp-settings.json')
-  const saved = await readSettings(path)
-  let current = {
+  const normalize = saved => ({
     revision: saved?.revision ?? 0,
     agents: readAcpAgents(saved?.agents ?? legacyAgents, warn).map(agent => ({ enabled: true, ...agent })),
-  }
+  })
+  let current = normalize(await readSettings(path))
   const listeners = new Set()
   let writes = Promise.resolve()
 
@@ -86,7 +85,18 @@ export async function openAcpSettings(profile, legacyAgents = [], warn = () => {
 
     const next = { revision: revision + 1, agents }
     try {
-      await writeFileAtomic(path, JSON.stringify(next) + '\n', { mode: 0o600, dirMode: 0o700 })
+      // 热更新期间两个插件可能短暂共存。锁内重读磁盘版本，拒绝旧实例的迟到编辑。
+      const { withFileLock, writeFileAtomic } = await import('@deepseek-ai/dsh-atomic-write')
+      await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+      const conflict = await withFileLock(path, async () => {
+        const saved = await readSettings(path)
+        if (saved && saved.revision !== revision) return normalize(saved)
+        await writeFileAtomic(path, JSON.stringify(next) + '\n', { mode: 0o600, dirMode: 0o700 })
+      })
+      if (conflict) {
+        current = conflict
+        return json({ ...publicSnapshot(), error: 'ACP Agent 设置已变更，请核对最新设置后重试。' }, 409)
+      }
     } catch (error) {
       warn(`无法保存 ACP Agent 设置。${error.message}`)
       return json({ error: '无法保存 ACP Agent 设置。' }, 500)
@@ -94,7 +104,7 @@ export async function openAcpSettings(profile, legacyAgents = [], warn = () => {
     current = next
     for (const listener of listeners) {
       try {
-        listener(agents)
+        await listener(agents)
       } catch {
         warn('无法向 ACP 运行时应用已保存的设置。')
       }
@@ -125,6 +135,7 @@ export async function openAcpSettings(profile, legacyAgents = [], warn = () => {
     },
   }
   return {
+    get revision() { return current.revision },
     get agents() { return current.agents },
     subscribe(listener) {
       listeners.add(listener)

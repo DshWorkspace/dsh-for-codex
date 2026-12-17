@@ -6,7 +6,7 @@ import { acpModeAgentId, webModeFor } from '../shared/web-mode.js'
 import { installCodexHost } from './codex-adapter.mjs'
 import { acpAgentMetadata } from './acp-configuration.mjs'
 import { openAcpSettings } from './acp-settings.mjs'
-import { createAcpRuntime } from './acp/routes.mjs'
+import { openAcpClient } from './acp/service-client.mjs'
 import { installHostSubscriptions } from './web-subscriptions.mjs'
 import { createAggregateWorkspacePathsRoute } from './workspace-paths.mjs'
 import { createWorkspaceMembershipRoute } from './workspace-membership.mjs'
@@ -58,27 +58,11 @@ export async function apply(ctx, { sharedWeb = false, acpAgents = [] } = {}) {
     return mode === 'aggregate' || acpModeAgentId(mode) !== undefined
   }
   if (settings) {
-    const [reference, { formatAcpMarkdown }, { formatSessionMarkdown }] = await Promise.all([
-      ctx.loader.import('@deepseek-ai/dsh-session-reference'),
-      import('../../dist/session-markdown.mjs'),
-      ctx.loader.import('@deepseek-ai/dsh-session-log-export'),
-    ])
-    const referenceTools = { ...reference,
-      render: (snapshot, agentId, context) => formatAcpMarkdown(snapshot, agentId, formatSessionMarkdown, context) }
+    acpRuntime = await openAcpClient(profile, settings, owner.signal, ctx.attachments, message => ctx.logger.warn(message))
     ctx.effect(() => ctx.connection.fetch.register(settings.route))
-    ctx.inject(['subprocess'], scope => {
-      const lifetime = new AbortController()
-      const signal = AbortSignal.any([owner.signal, lifetime.signal])
-      const runtime = createAcpRuntime(settings.agents, signal, scope.subprocess, settings.subscribe, ctx.attachments, referenceTools)
-      acpRuntime = runtime
-      scope.effect(() => () => {
-        lifetime.abort()
-        if (acpRuntime === runtime) acpRuntime = undefined
-      })
-      for (const route of runtime.routes) registerRoute({
-        ...route, fetch: request => acpAvailable() ? route.fetch(request) : new Response(null, { status: 404 }),
-      }, scope)
-    })
+    for (const route of acpRuntime.routes) registerRoute({
+      ...route, fetch: request => acpAvailable() ? route.fetch(request) : new Response(null, { status: 404 }),
+    }, ctx)
   }
   const codexAvailable = () => !state || state.preferences.coexist || ['codex', 'aggregate'].includes(unifiedMode())
   const register = (route, scope = ctx) => {

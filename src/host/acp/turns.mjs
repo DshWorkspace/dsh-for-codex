@@ -9,7 +9,11 @@ export async function promptBlocks(content, capabilities, files, agentId, sessio
     if (part?.type === 'text' && typeof part.text === 'string') {
       return { type: 'text', text: part.text }
     }
-    if (part?.type === 'file') return files.resolve(agentId, sessionId, part.receiptId)
+    if (part?.type === 'file') {
+      const link = files.resolve(agentId, sessionId, part.receiptId)
+      if (!link) throw new AcpHostError('文件回执无效或已失效，请重新添加附件。', 400)
+      return link
+    }
     const { type, data, mimeType } = part
     if ((type === 'image' || type === 'audio') && accepted[type] && typeof data === 'string'
       && typeof mimeType === 'string' && mimeType.startsWith(type + '/')) return { type, data, mimeType }
@@ -65,7 +69,7 @@ export async function sendAcpPrompt(record, entry, steer) {
     ...(failure && { error: failure.title || 'Agent 未能完成此轮任务。' }) }
 }
 
-/** 在 Host 保留尚可编辑的待发项。已经交给 Grok 的条目以其广播为准，禁止在本地再投递一遍。 */
+/** 在服务内保留尚可编辑的待发项。已经交给 Grok 的条目以其广播为准，禁止在本地再投递一遍。 */
 export class AcpQueue {
   waiting = []
   native = []

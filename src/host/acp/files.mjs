@@ -7,15 +7,15 @@ import { AcpHostError } from './transport.mjs'
 const headers = { 'Cache-Control': 'no-store' }
 
 /** ACP 上传沿用 DSH 文件仓库，回执只允许同来源的同一会话提交。 */
-export function createAcpFiles(attachments, workspace, ownerSignal, snapshot, referenceTools, agent) {
-  const owner = (agentId, sessionId) => agentId && sessionId && workspace(agentId, sessionId) && [agentId, sessionId]
+export function createAcpFiles(attachments, workspace, ownerSignal, lookup) {
+  const owner = async (agentId, sessionId) => agentId && sessionId && await workspace(agentId, sessionId) && [agentId, sessionId]
   const transfer = createFileTransfer(attachments, acpFileUploadPath, ownerSignal,
     query => owner(query.get('agentId'), query.get('sessionId')))
   const uri = file => pathToFileURL(attachments.fileHostPath(file)).href
 
   function resolve(agentId, sessionId, receiptId) {
-    const file = transfer.verifiedFile(owner(agentId, sessionId), receiptId)
-    if (!file) throw new AcpHostError('文件回执无效或已失效，请重新添加附件。', 400)
+    const file = transfer.verifiedFile([agentId, sessionId], receiptId)
+    if (!file) return
     // resource_link 是 ACP 必选能力。交给本机 Agent 的是可读文件地址，不暴露上传回执。
     return { type: 'resource_link', uri: uri(file), name: file.name, size: file.bytes,
       _meta: { 'dsh/file': { agentId, sessionId, file } } }
@@ -24,35 +24,42 @@ export function createAcpFiles(attachments, workspace, ownerSignal, snapshot, re
   const download = {
     path: '/api/acp/file-download', methods: ['GET'], requestBody: 'buffered',
     fetch(request) {
-      return transfer.download(request, () => {
+      return transfer.download(request, async () => {
         const query = new URL(request.url).searchParams
-        const agentId = query.get('agentId')
-        const sessionId = query.get('sessionId')
-        if (!owner(agentId, sessionId)) return
-        // 重启后回执密钥已释放。只允许下载会话用户输入确实引用过的仓库文件。
-        const state = snapshot(agentId, sessionId)
-        if (!state) return
-        const matches = part => {
-          const stored = part?._meta?.['dsh/file']
-          if (stored?.agentId !== agentId || stored.sessionId !== sessionId) return false
-          const { file } = stored
-          return file?.attachmentId === query.get('attachmentId') && file.name === query.get('name') && part.uri === uri(file)
-        }
-        for (const entry of state.log) {
-          const user = ['user_message_chunk', 'user_message'].includes(entry.update?.sessionUpdate)
-          const content = user ? entry.update.content : ['prompt', 'steer'].includes(entry.kind) && entry.content
-          if (!content) continue
-          const part = [content].flat().find(matches)
-          if (part) return part._meta['dsh/file'].file
-        }
-        for (const item of state.queue ?? []) {
-          const part = item.content.find(matches)
-          if (part) return part._meta['dsh/file'].file
-        }
+        const part = await lookup(query.get('agentId'), query.get('sessionId'), query.get('attachmentId'), query.get('name'))
+        const file = part?._meta?.['dsh/file']?.file
+        if (file && part.uri === uri(file)) return file
       })
     },
   }
+  return { routes: [transfer.upload, download], resolve }
+}
 
+/** 重启后回执密钥已释放。只允许下载该会话用户输入或待发队列确实引用过的仓库文件。 */
+export function findAcpFile(state, agentId, sessionId, attachmentId, name) {
+  if (!state) return
+  const matches = part => {
+    const stored = part?._meta?.['dsh/file']
+    if (stored?.agentId !== agentId || stored.sessionId !== sessionId) return false
+    const { file } = stored
+    return file?.attachmentId === attachmentId && file.name === name
+  }
+  for (const entry of state.log) {
+    const user = ['user_message_chunk', 'user_message'].includes(entry.update?.sessionUpdate)
+    const content = user ? entry.update.content : ['prompt', 'steer'].includes(entry.kind) && entry.content
+    if (!content) continue
+    const part = [content].flat().find(matches)
+    if (part) return part
+  }
+  for (const item of state.queue ?? []) {
+    const part = item.content.find(matches)
+    if (part) return part
+  }
+}
+
+/** 引用与导出留在运行时，避免把其他会话的原始快照带回插件。 */
+export function createAcpReferences(workspace, ownerSignal, snapshot, referenceTools, agent) {
+  const owner = (agentId, sessionId) => agentId && sessionId && workspace(agentId, sessionId)
   const markdown = {
     path: '/api/acp/session-export', methods: ['GET'], requestBody: 'buffered',
     fetch(request) {
@@ -148,5 +155,5 @@ export function createAcpFiles(attachments, workspace, ownerSignal, snapshot, re
     return blocks
   }
 
-  return { routes: [transfer.upload, download, candidates, markdown], resolve, references }
+  return { routes: [candidates, markdown], references }
 }

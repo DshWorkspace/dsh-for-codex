@@ -27,7 +27,7 @@ export async function installCodexHost(ctx, signal, profile, standalone, registe
   }
   const readAcpFileScope = id => resolveAcpFileScope(id, acpAvailable() ? getAcpRuntime() : undefined)
   const readWorkspace = async (threadId, operationSignal = signal) => {
-    if (threadId.startsWith(acpScopePrefix)) return readAcpFileScope(threadId)?.workspaceRoot
+    if (threadId.startsWith(acpScopePrefix)) return (await readAcpFileScope(threadId))?.workspaceRoot
     const { thread } = await readCodex('thread/read', { threadId }, process.env.DSH_CODEX_SOCKET,
       AbortSignal.any([operationSignal, signal]))
     return thread.cwd
@@ -37,7 +37,7 @@ export async function installCodexHost(ctx, signal, profile, standalone, registe
     // 独立实例通过会话头适配原生文件服务。无法解析的草稿保持无作用域，避免退回默认目录。
     ctx.provide('sessions', { get: () => undefined })
     ctx.provide('sessionPersistence', { async stat(id) {
-      const files = id.startsWith(acpScopePrefix) ? readAcpFileScope(id) : await readCodexFileScope(id)
+      const files = id.startsWith(acpScopePrefix) ? await readAcpFileScope(id) : await readCodexFileScope(id)
       if (files) return { header: { cwd: files.workspaceRoot } }
     } })
     ctx.provide('sandboxPolicy', { workspaceRoot: process.cwd() })
@@ -48,7 +48,7 @@ export async function installCodexHost(ctx, signal, profile, standalone, registe
   const terminalOwners = createSidebarTerminalOwners()
   ctx.inject(['typert', 'subprocess', 'sandboxPolicy'], scope => installCodexSidebarTerminals(scope, {
     owners: terminalOwners,
-    available: id => id.startsWith(acpScopePrefix) ? Boolean(readAcpFileScope(id)) : codexAvailable(),
+    available: async id => id.startsWith(acpScopePrefix) ? Boolean(await readAcpFileScope(id)) : codexAvailable(),
     readWorkspace,
     // 与首发共享草稿的提交顺序，两个动作可以用同一选择创建并复用 Git 检出。
     resolveDraftWorktree: (draftId, cwd, selection, signal) => submit(draftId, () => resolveWorktreeCwd(cwd, selection, signal)),

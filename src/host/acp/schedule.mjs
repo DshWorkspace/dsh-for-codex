@@ -3,7 +3,7 @@ import { acpHistoryTurns } from '../../shared/acp-history.js'
 import { promptBlocks } from './turns.mjs'
 import { AcpHostError } from './transport.mjs'
 
-// 排队成功只代表暂存在 Host。等到对应轮次收到 Agent 回应后才能写入计划的投递历史。
+// 排队成功只代表暂存在 ACP 服务。等到对应轮次收到 Agent 回应后才能写入计划的投递历史。
 function deliveryState(record, messageId) {
   const saved = record.scheduledResult?.(messageId)
   if (saved) return saved

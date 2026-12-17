@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import * as reference from '@deepseek-ai/dsh-session-reference'
 import { formatSessionMarkdown } from '@deepseek-ai/dsh-session-log-export'
-import { createAcpFiles } from '../src/host/acp/files.mjs'
+import { createAcpFiles, createAcpReferences, findAcpFile } from '../src/host/acp/files.mjs'
 import { createAcpHistory } from '../src/host/acp/history.mjs'
 import { AcpSession } from '../src/host/acp/session.mjs'
 import { AcpQueue, promptBlocks } from '../src/host/acp/turns.mjs'
@@ -35,8 +35,12 @@ function fixture(t, attachments, directory) {
   const agent = agentId => ({ info: sessionId => snapshots.get(agentId + ':' + sessionId)?.info
     ?? directory?.discovered.get(sessionId), ...directory })
   const workspace = (agentId, sessionId) => snapshot(agentId, sessionId)?.info.cwd
-  const files = createAcpFiles(attachments, workspace, t.signal, snapshot, { ...reference,
+  const transfer = createAcpFiles(attachments, workspace, t.signal, (agentId, sessionId, ...args) =>
+    findAcpFile(snapshot(agentId, sessionId), agentId, sessionId, ...args))
+  const references = createAcpReferences(workspace, t.signal, snapshot, { ...reference,
     render: (snapshot, name, context) => formatAcpMarkdown(snapshot, name, formatSessionMarkdown, context) }, agent)
+  const files = { routes: [...transfer.routes, ...references.routes], references: references.references,
+    resolve: (agentId, sessionId, receipt) => workspace(agentId, sessionId) && transfer.resolve(agentId, sessionId, receipt) }
   function fetch(input, init) {
     const request = new Request(new URL(input, origin), init)
     const route = files.routes.find(route => route.path === new URL(request.url).pathname && route.methods.includes(request.method))
@@ -79,7 +83,7 @@ test('ACP 受管附件只允许同来源同会话签收，历史和队列之外�
   assert.equal((await fetch(downloadUrl)).status, 200)
   snapshots.delete(source + ':' + id)
   assert.equal((await fetch(downloadUrl)).status, 404)
-  assert.throws(() => files.resolve(source, id, receiptId), { status: 400 })
+  await assert.rejects(promptBlocks(submitted, caps, files, source, id), { status: 400 })
 })
 
 test('ACP @ 候选和导出经过原生来源路由，内嵌会话引用剔除工具输入输出并拒绝跨来源', async t => {
