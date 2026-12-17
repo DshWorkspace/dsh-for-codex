@@ -139,6 +139,39 @@ test('目录预览保留已有项目和会话目录的草稿活动，不缓存�
   assert.equal(filtered('codex')?.lastSessionActivityAt, 30000)
 })
 
+test('归档清单补齐后，聚合工作区和刷新预览都保留已登记项目及有草稿的目录', t => {
+  mockTransport(t)
+  const saved = new Map()
+  window.localStorage = { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) }
+  const open = () => openWorkspaceCache('aggregate', ['codex'])
+  const state = {
+    projects: [{ id: 'p', name: 'Project', roots: [{ path: '/project' }] }],
+    threads: [{ id: 'draft', cwd: '/draft', blank: true, createdAt: 12, status: { type: 'idle' } }],
+  }
+  const first = projectCatalog(state)
+  const source = { id: 'codex', sessions: { list: createSnapshotStore(first.sessions) },
+    workspaces: { list: createSnapshotStore(first.workspaces) } }
+  const combined = createHarnessControllers([source], undefined, 'codex', { workspaceOrder: createSnapshotStore([]) })
+  const ctx = { effect(install) { this.dispose = install() } }
+  installWorkspacePreview(ctx, open(), [source], combined)
+  const paths = (items, list, archivedSessionIds, targets) => filterWorkspaceRows(items, list, () => true,
+    { archivedSessionIds, archivedFilter: 'default' }, ['codex'], targets).map(item => item.path).sort()
+  function live() {
+    const { items, archivedSessionIds } = combined.workspaces.list.getSnapshot()
+    return paths(items, combined.sessions.list.getSnapshot(), archivedSessionIds, combined.workspaceTargets)
+  }
+  assert.deepEqual(live(), ['/draft', '/project'])
+  const complete = projectCatalog({ ...state, workspaceCatalogReady: true, threads: [
+    ...state.threads, { id: 'one', projectId: 'p', cwd: '/project', archived: true },
+    { id: 'two', cwd: '/draft', archived: true }, { id: 'three', cwd: '/inferred', archived: true },
+  ] }, state, first)
+  source.sessions.list.set(complete.sessions)
+  source.workspaces.list.set(complete.workspaces)
+  ctx.dispose()
+  assert.deepEqual(live(), ['/draft', '/project'])
+  assert.deepEqual(paths(open().update([], new Set()), { byId: {} }, [], () => []), ['/draft', '/project'])
+})
+
 test('千条会话的已读、状态和选中变化只更新相关行，移动时保留其他工作区', t => {
   const threads = Array.from({ length: 1200 }, (_, i) => ({
     id: 't' + i, cwd: '/project-' + i % 80, updatedAt: i, name: '记录' + i, status: { type: 'idle' },

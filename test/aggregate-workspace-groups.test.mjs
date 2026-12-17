@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { aggregateDirectoryWorkspaceId, workspacePreferenceKeys, preserveAbsentSessionOrder, projectAggregateWorkspaceGroups } from '../src/client/native-dsh/aggregate-workspace-groups.js'
+import { projectCatalog } from '../src/client/native-dsh/catalog.js'
 
 const old = '2025-01-01T00:00:00.000Z'
 
@@ -151,6 +152,23 @@ test('来源晚到时保留目录 ID，非基座登记项用稳定的来源 ID �
   const codexBase = project([['codex', []], ['dsh', [workspace('native', '/repo', [], { title: 'DSH 名称' })]], grok])[0]
   assert.equal(codexBase.row.title, 'DSH 名称')
   assert.equal(codexBase.row.workspaceId, initial.row.workspaceId)
+})
+
+test('归档清单先到时，不把已有项目归属的会话重新推断为没有创建时间的目录', () => {
+  const pending = { busy: true, projects: [], threads: [
+    { id: 'saved', cwd: '/repo', projectId: 'p', archived: true },
+    { id: 'loose', cwd: '/loose', archived: true },
+  ] }
+  const initial = projectCatalog(pending)
+  const rows = ({ workspaces, sessions }) => projectAggregateWorkspaceGroups([source('codex')], [workspaces], [sessions])
+    .map(group => group.row)
+  assert.deepEqual(rows(initial).map(row => row.path), ['/loose'])
+  const ready = { ...pending, busy: false, projects: [{ id: 'p', roots: [{ path: '/repo' }], createdAt: 100 }] }
+  const [registered] = rows(projectCatalog(ready, pending, initial))
+  assert.equal(registered.createdAt, new Date(100000).toISOString())
+  assert.deepEqual(registered.sessionIds, ['codex:saved'])
+  const removed = rows(projectCatalog({ ...pending, busy: false }, pending, initial))
+  assert.deepEqual(removed.find(row => row.path === '/repo').sessionIds, ['codex:saved'])
 })
 
 test('有绝对工作目录的未归属顶层会话参加归组，并与原生登记区分', () => {

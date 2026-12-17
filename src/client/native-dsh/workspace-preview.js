@@ -19,8 +19,8 @@ function project(items, archivedSessionIds, sources, combined, cache) {
     const activity = Object.create(null)
     const draftTimes = Object.create(null)
     if (members) {
-      for (const member of members) if (member.registered) activity[member.sourceId] = { time: 0 }
-    } else if (row.workspaceId.startsWith('project:')) activity.codex = { time: 0 }
+      for (const member of members) if (member.registered) activity[member.sourceId] = { time: 0, registered: true }
+    } else if (row.workspaceId.startsWith('project:')) activity.codex = { time: 0, registered: true }
     for (const id of row.sessionIds) {
       const summary = byId[id]
       if (!summary || summary.origin === 'side' || summary.origin === 'subagent') continue
@@ -28,7 +28,7 @@ function project(items, archivedSessionIds, sources, combined, cache) {
       const hidden = archived.has(id)
       const time = sessionActivity(summary, hidden)
       if (summary.blank) {
-        draftTimes[source] = Math.max(draftTimes[source] ?? 0, time)
+        if (!hidden) draftTimes[source] = Math.max(draftTimes[source] ?? 0, time)
         continue
       }
       const facts = activity[source] ??= { time: 0 }
@@ -39,6 +39,7 @@ function project(items, archivedSessionIds, sources, combined, cache) {
     if (!Object.keys(activity).length) return activity
     for (const [source, time] of Object.entries(draftTimes)) {
       const facts = activity[source] ??= { time: 0 }
+      facts.draft = true
       facts.time = Math.max(facts.time, time)
     }
     return activity

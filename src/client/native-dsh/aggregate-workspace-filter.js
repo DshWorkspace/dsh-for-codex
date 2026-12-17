@@ -15,7 +15,7 @@ export function workspaceSessionFilter(list, matchesSource) {
   return id => id === draft || matchesSource(id)
 }
 
-/** 没有正式主会话时，登记和草稿都能标识工作区来源。草稿行仍由原生列表决定是否显示。 */
+/** 没有未归档的正式主会话时，登记和草稿都能标识工作区来源。会话行仍由原生列表决定是否显示。 */
 export function filterWorkspaceRows(rows, list, matchesSource, { archivedSessionIds, archivedFilter }, selection, workspaceTargets) {
   const draft = currentDraftId(list)
   const archived = new Set(archivedSessionIds)
@@ -26,14 +26,16 @@ export function filterWorkspaceRows(rows, list, matchesSource, { archivedSession
   }
   return rows.flatMap(row => {
     const sessionIds = row.sessionIds.filter(matchesSource)
-    // 在完整目录上判断，避免把被来源或归档筛掉的对话误当成空工作区。
-    const hasConversation = row.sessionIds.some(id => isMain(id) && !list.byId[id].blank)
-      || (row.previewActivity && Object.values(row.previewActivity).some(facts => facts.active || facts.archived))
-    const allowEmpty = archivedFilter !== 'only' && !hasConversation
+    // 先看所有来源，避免把其他来源的活动误当成空目录。归档清单补齐不应使项目消失。
+    const hasActive = row.sessionIds.some(id => !archived.has(id) && isMain(id) && !list.byId[id].blank)
+      || (row.previewActivity && Object.values(row.previewActivity).some(facts => facts.active))
+    const allowEmpty = archivedFilter !== 'only' && !hasActive
     const pending = row.previewActivity ? selection.flatMap(id => {
       const facts = row.previewActivity[id]
       if (!facts || archivedFilter === 'only') return []
-      return allowEmpty || facts.active || (facts.archived && archivedFilter === 'show') ? [facts.time] : []
+      // 仅从归档历史推断的目录不算登记。旧缓存中没有会话标记的来源只有登记或草稿。
+      const keepEmpty = allowEmpty && (!facts.archived || facts.registered || facts.draft)
+      return keepEmpty || facts.active || (facts.archived && archivedFilter === 'show') ? [facts.time] : []
     }) : []
     const matches = sessionIds.some(id => isMain(id) && acceptsArchive(id)
       && (!list.byId[id].blank || id === draft || allowEmpty))

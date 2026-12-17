@@ -23,7 +23,7 @@ const archiveIds = ['codex:archive']
 const targets = {
   registered: [{ sourceId: 'agent', registered: true }],
   'empty-registered': [{ sourceId: 'codex', registered: true }, { sourceId: 'agent', registered: false }],
-  'archive-directory': [{ sourceId: 'codex', registered: true }],
+  'archive-project': [{ sourceId: 'codex', registered: true }],
   'old-draft-directory': [{ sourceId: 'agent', registered: true }],
 }
 
@@ -65,8 +65,21 @@ test('已有正式会话时仍按可见会话筛选，仅已归档不显示空�
   assert.deepEqual(filtered(['codex', 'agent'], 'only').map(row => row.workspaceId), ['archive-directory'])
   const mixed = [{ workspaceId: 'registered', sessionIds: ['codex:a', 'agent:b'] }]
   assert.deepEqual(filtered(['agent'], 'default', mixed)[0].sessionIds, ['agent:b'])
-  const archived = [{ workspaceId: 'archive-directory', sessionIds: ['codex:archive', 'codex:old-draft'] }]
-  assert.deepEqual(filtered(['codex'], 'default', archived), [])
+})
+
+test('归档最后一条对话后按登记或草稿来源保留工作区，仅由归档会话推断的目录仍隐藏', () => {
+  const project = { workspaceId: 'archive-project', sessionIds: ['codex:archive'] }
+  const inferred = { workspaceId: 'archive-directory', sessionIds: ['codex:archive'] }
+  assert.deepEqual(filtered(['codex'], 'default', [project]), [project])
+  assert.deepEqual(filtered(['agent'], 'default', [project]), [])
+  assert.deepEqual(filtered(['codex'], 'default', [inferred]), [])
+  assert.deepEqual(filtered(['codex'], 'only', [inferred]), [inferred])
+
+  const withDraft = { ...inferred, sessionIds: [...inferred.sessionIds, 'codex:old-draft'] }
+  assert.deepEqual(filtered(['codex'], 'default', [withDraft]), [withDraft])
+  const mixed = { ...project, sessionIds: [...project.sessionIds, 'agent:b'] }
+  assert.deepEqual(filtered(['codex'], 'default', [mixed]), [])
+  assert.deepEqual(filtered(['codex'], 'show', [mixed]).map(row => row.sessionIds), [['codex:archive']])
 })
 
 test('切走后保留只有草稿的工作区，其他来源的正式会话不能借旧草稿通过筛选', () => {

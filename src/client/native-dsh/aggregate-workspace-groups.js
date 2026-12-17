@@ -50,8 +50,9 @@ function* workspaceRows(items, { ids, byId }) {
   const directories = new Map()
   for (const id of ids) {
     const summary = byId[id]
-    // 项目内会话可以在其他工作树运行，原生归属优先于会话工作目录。
-    if (assigned.has(id) || !summary?.cwd || summary.parentId != null || summary.origin === 'subagent') continue
+    // 归档清单可能先于项目清单到达。已有原生归属时不能再按工作目录推断临时分组。
+    if (assigned.has(id) || !summary?.cwd || summary.workspaceId != null
+      || summary.parentId != null || summary.origin === 'subagent') continue
     const path = summary.cwd
     if (!isAbsoluteWorkspacePath(path)) continue
     if (!directories.has(path)) directories.set(path, [])

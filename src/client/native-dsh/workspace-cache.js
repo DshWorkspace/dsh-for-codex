@@ -58,6 +58,8 @@ export function openWorkspaceCache(key, sources) {
           const prior = activity[source]
           activity[source] = previewActivity[source] = {
             time: Math.max(prior?.time ?? 0, facts.time),
+            registered: prior?.registered || facts.registered,
+            draft: prior?.draft || facts.draft,
             active: prior?.active || facts.active,
             archived: prior?.archived || facts.archived,
           }

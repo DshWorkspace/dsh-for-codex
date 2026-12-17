@@ -87,6 +87,7 @@ function projectSummary(thread, state, previous) {
   const address = subagentAddress(thread)
   const title = (address && subagentPath(thread)) || threadTitle(thread)
   const cwd = thread.cwd || undefined
+  const workspaceId = thread.projectId ? `project:${thread.projectId}` : undefined
   const path = thread.blank && state.workspacePaths?.[cwd]
   const workspacePath = path && path !== cwd ? path : undefined
   const running = thread.status?.type === 'active'
@@ -95,10 +96,11 @@ function projectSummary(thread, state, previous) {
   // Codex 读取空白线程时可能返回当前时间。草稿只在创建时计入一次活动。
   const updatedAt = blank ? unixMillis(thread.createdAt) : threadActivityTime(thread, state.activityByThread)
   if (previous && previous.title === title && previous.parentId === address?.parentSessionId
-    && previous.cwd === cwd && previous.workspacePath === workspacePath && previous.running === running
+    && previous.cwd === cwd && previous.workspaceId === workspaceId && previous.workspacePath === workspacePath && previous.running === running
     && previous.retainedBy === retainedBy && previous.blank === blank && previous.updatedAt === updatedAt) return previous
   return {
     id, title, displayTitle: title, cwd, running, retainedBy, blank, updatedAt,
+    ...(workspaceId && { workspaceId }),
     ...(workspacePath && { workspacePath }),
     // DSH 面包屑沿摘要中的直接父级逐级向上查找。
     ...(address && { origin: 'subagent', parentId: address.parentSessionId }),

@@ -93,3 +93,23 @@ test('来源未返回时按已选 Agent 预览空目录和草稿，仅使用命�
     [['both', 1000], ['dsh', 2000], ['empty', undefined], ['draft', 3000]])
   assert.deepEqual(filter('only'), [])
 })
+
+test('分批加载时预览保留同一目录的登记和草稿来源，未归档会话到达后按会话筛选', t => {
+  const { open } = fixture(t)
+  const saved = open()
+  saved.update([row('project')], new Set(sources), () => ({
+    codex: { registered: true, archived: true, time: 0 },
+    agy: { draft: true, archived: true, time: 4000 },
+  }))
+  saved.save()
+  const pending = open()
+  const visible = (dsh, source) => {
+    const items = pending.update([row('project')], new Set(['dsh']), () => ({ dsh }))
+    const list = { byId: { project: { blank: !dsh.active, retainedBy: {} } } }
+    return filterWorkspaceRows(items, list, () => false,
+      { archivedSessionIds: [], archivedFilter: 'default' }, [source], () => [])
+  }
+  assert.deepEqual(visible({ draft: true, time: 8000 }, 'codex').map(item => item.title), ['project'])
+  assert.deepEqual(visible({ draft: true, time: 8000 }, 'agy').map(item => item.lastSessionActivityAt), [4000])
+  assert.deepEqual(visible({ active: true, time: 9000 }, 'codex'), [])
+})
