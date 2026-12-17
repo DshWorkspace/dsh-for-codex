@@ -63,7 +63,8 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
   function publishInput(edit) {
     state.update(next => {
       edit?.(next)
-      next.running = hostRunning || sending !== undefined
+      // DSH 单独显示发送进度。只有 Host 已受理的轮次才能停止，追加消息仍可停止原轮次。
+      next.running = hostRunning
       next.pendingSubmissions = [...submissions.values()].filter(item => item.accepted).map(item => item.echo)
     })
   }

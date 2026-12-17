@@ -328,6 +328,22 @@ test('ACP 新建保留原生会话身份，未知发送结果一次提交', asyn
   assert.equal(calls.filter(([, body]) => body.action === 'prompt').length, 1)
 })
 
+test('ACP 首条发送等待 Host 受理时不提前显示停止，运行中追加消息仍可停止原轮次', async t => {
+  const { aggregate, emit } = await fixture(t)
+  const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })
+  t.after(() => reference.release())
+  await emit([], 'idle')
+  const { session } = await reference.ready
+  const send = text => session.prompt([{ type: 'text', text }], 'queue')
+  const first = send('开始')
+  assert.equal(session.getSnapshot().running, false)
+  assert.equal((await first).ok, true)
+  assert.equal(session.getSnapshot().running, true)
+  const second = send('追加')
+  assert.equal(session.getSnapshot().running, true)
+  assert.equal((await second).ok, true)
+})
+
 test('ACP 提交回执丢失时接纳稍晚到达的 SSE，原生普通输入仍成功', async t => {
   const { aggregate, calls, emit, failPrompt } = await fixture(t)
   const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })
@@ -338,6 +354,7 @@ test('ACP 提交回执丢失时接纳稍晚到达的 SSE，原生普通输入仍
   const result = ctx.conversation.sendSession(session, '等待回执', [], 'queue')
   const prompt = await failed
   await pause(0)
+  assert.equal(session.getSnapshot().running, false)
   await emit([{ kind: 'prompt', time: 1000, requestId: prompt.requestId, content: prompt.content }, done('end_turn')], 'idle')
   assert.deepEqual(await result, { kind: 'success' })
   assert.equal(calls.filter(([, body]) => body.action === 'prompt').length, 1)
