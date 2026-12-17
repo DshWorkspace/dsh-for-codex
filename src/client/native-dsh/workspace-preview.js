@@ -17,18 +17,27 @@ function project(items, archivedSessionIds, sources, combined, cache) {
   return cache.update(items, readyIds, row => {
     const members = combined?.workspaceTargets(row.workspaceId)
     const activity = Object.create(null)
+    const draftTimes = Object.create(null)
     if (members) {
       for (const member of members) if (member.registered) activity[member.sourceId] = { time: 0 }
     } else if (row.workspaceId.startsWith('project:')) activity.codex = { time: 0 }
     for (const id of row.sessionIds) {
       const summary = byId[id]
-      // 只存在未发送草稿的临时目录不应在下次打开时变成持久登记。
-      if (!summary || summary.blank || summary.origin === 'side' || summary.origin === 'subagent') continue
+      if (!summary || summary.origin === 'side' || summary.origin === 'subagent') continue
       const source = combined?.sessionIdentity(id).sourceId ?? 'codex'
-      const facts = activity[source] ??= { time: 0 }
       const hidden = archived.has(id)
+      const time = sessionActivity(summary, hidden)
+      if (summary.blank) {
+        draftTimes[source] = Math.max(draftTimes[source] ?? 0, time)
+        continue
+      }
+      const facts = activity[source] ??= { time: 0 }
       facts[hidden ? 'archived' : 'active'] = true
-      facts.time = Math.max(facts.time, sessionActivity(summary, hidden))
+      facts.time = Math.max(facts.time, time)
+    }
+    // 草稿只影响已有目录的排序。仅含草稿的临时目录仍不写入缓存，也不增加筛选结果。
+    for (const [source, time] of Object.entries(draftTimes)) {
+      if (activity[source]) activity[source].time = Math.max(activity[source].time, time)
     }
     return activity
   })

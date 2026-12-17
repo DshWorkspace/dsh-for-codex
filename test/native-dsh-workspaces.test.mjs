@@ -78,13 +78,17 @@ test('项目清单尚未返回时，本地项目草稿不会提前生成同路�
     ['directory:/repo'])
 })
 
-test('目录排序忽略空白草稿，保存首条消息后计入原生更新时间', () => {
+test('草稿按创建时间参加目录排序，读取不刷新，保存首条消息后计入原生更新时间', () => {
   const old = { id: 'old', cwd: '/alpha', updatedAt: 100 }
   const newer = { id: 'newer', cwd: '/beta', updatedAt: 200 }
-  const draft = { id: 'draft', cwd: '/alpha', updatedAt: 300, blank: true, status: { type: 'idle' } }
+  const draft = { id: 'draft', cwd: '/alpha', createdAt: 150, updatedAt: 300, blank: true, status: { type: 'idle' } }
   const listing = projectCatalog({ projects: [], threads: [draft, newer, old], selected: draft })
+  assert.equal(listing.sessions.byId.draft.updatedAt, 150_000)
   assert.deepEqual(listing.workspaces.items.map(item => item.path), ['/beta', '/alpha'])
   assert.deepEqual(listing.workspaces.items[1].sessionIds, [draft.id, old.id])
+  const latest = projectCatalog({ projects: [], threads: [{ ...draft, createdAt: 250 }, newer, old] })
+  assert.deepEqual(latest.workspaces.items.map(item => item.path), ['/alpha', '/beta'])
+  assert.equal(latest.workspaces.items[0].updatedAt, new Date(250_000).toISOString())
 
   const saved = { ...draft, blank: false, preview: '首条消息', updatedAt: 400 }
   const refreshed = projectCatalog({ projects: [], threads: [saved, newer, old], selected: saved })

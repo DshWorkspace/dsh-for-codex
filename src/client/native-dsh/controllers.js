@@ -14,8 +14,8 @@ const flatSessionOrderKey = '__flat_session_order__'
 const workspaceSlot = 'sidebar.workspaces'
 const localSessionKey = 'dsh.codex.local-sessions'
 
-function localThread({ id, cwd, projectId, reviewRequestId }) {
-  return { id, cwd, projectId, name: directoryTitle(cwd), localDraft: true, blank: true,
+function localThread({ id, cwd, projectId, reviewRequestId, createdAt }) {
+  return { id, cwd, projectId, createdAt, name: directoryTitle(cwd), localDraft: true, blank: true,
     ...(typeof reviewRequestId === 'string' && reviewRequestId && { reviewRequestId }),
     historyMode: 'paginated', status: { type: 'idle' } }
 }
@@ -92,10 +92,10 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
   function persistLocalSessions() {
     // 刷新后仍用同一选择 ID 复用草稿终端已创建的工作树。
     try {
-      const identities = localSessions.getSnapshot().map(({ id, cwd, projectId, reviewRequestId }) => {
+      const identities = localSessions.getSnapshot().map(({ id, cwd, projectId, reviewRequestId, createdAt }) => {
         const choice = worktreeDrafts.getSnapshot().get(id)
         const worktree = choice && { ...worktreeSelection(choice), branchLabel: choice.branchLabel, head: choice.head }
-        return { id, cwd, projectId, reviewRequestId, worktree }
+        return { id, cwd, projectId, reviewRequestId, worktree, createdAt }
       })
       globalThis.window?.sessionStorage?.setItem(localSessionKey, JSON.stringify(identities))
     } catch { /* 当前页仍然可以打开占位会话。 */ }
@@ -294,7 +294,8 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
       const current = localSessions.getSnapshot()
       const existing = current.find(thread => projectId ? thread.projectId === projectId : !thread.projectId && thread.cwd === directory)
       if (existing) return existing.id
-      const thread = localThread({ id: `web-new-${randomUUID()}`, cwd: directory, projectId })
+      // 与原生线程一样以秒保存。恢复旧占位时不能用当前时间补记。
+      const thread = localThread({ id: `web-new-${randomUUID()}`, cwd: directory, projectId, createdAt: Date.now() / 1000 })
       setLocalSessions([...current, thread])
       return thread.id
     },

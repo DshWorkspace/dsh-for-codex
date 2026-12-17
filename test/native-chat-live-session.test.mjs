@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { build, transformSync } from 'esbuild'
 import { projectCodexTurns } from '../src/client/native-chat/events.js'
 import { fileAttachmentInput } from '../src/shared/file-attachments.js'
+import { openWorkspaceCache } from '../src/client/native-dsh/workspace-cache.js'
 
 const storeModule = `data:text/javascript,${encodeURIComponent(`
   export function defineStore() { throw new Error('此测试只装配无 DOM 的 DSH 消费者') }
@@ -33,7 +34,7 @@ const hook = registerHooks({
         IconChevronUpOutlineRegular = null, IconCloseOutlineRegular = null, FileTypeIcon = null, fileSizeText = null,
         IconEditOutlineRegular = null, IconQueueOutlineRegular = null, IconSendOutlineRegular = null,
         IconTrashOutlineRegular = null, Tooltip = null`,
-      react: `export const createElement = (type, props, ...children) => ({ type, props, children });
+      react: `export const createElement = (type, props, ...children) => ({ type, props, children }), cloneElement = null, isValidElement = null;
         export const useState = value => [value, () => {}], useCallback = fn => fn, useEffect = null, useId = null, useLayoutEffect = null,
           useMemo = read => read(), useRef = value => ({ current: value }), useSyncExternalStore = null`,
       'react/jsx-runtime': 'export const Fragment = Symbol(), jsx = (type, props) => ({ type, props }), jsxs = jsx',
@@ -58,6 +59,7 @@ const { createHistoryCatalog } = await import('../src/client/catalog.js')
 const { projectCatalog } = await import('../src/client/native-dsh/catalog.js')
 const { installPermissions } = await import('../src/client/native-dsh/permissions.js')
 const { installWorkspaceLinks } = await import('../src/client/native-dsh/workspace-links.jsx')
+const { installWorkspacePreview } = await import('../src/client/native-dsh/workspace-preview.js')
 const { installComposer } = await import('../src/client/native-dsh/composer.jsx')
 const { installCodexQuestions } = await import('../src/client/native-dsh/question-ui.jsx')
 const { installCodexMcpSettings } = await import('../src/client/native-dsh/codex-mcp-settings.jsx')
@@ -93,6 +95,26 @@ test('聚合页的 Codex 目录就绪时由 DSH 导航继续恢复原会话', ()
   assert.deepEqual(opened, [])
   assert.equal(codex.sessions.list.getSnapshot().phase, 'ready')
   assert.deepEqual(codex.sessions.list.getSnapshot().ids, ['same-id'])
+})
+
+test('目录预览保留已有项目和会话目录的草稿活动，不缓存只有草稿的临时目录', t => {
+  mockTransport(t)
+  const saved = new Map()
+  window.localStorage = { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) }
+  const open = () => openWorkspaceCache('preview', ['codex'])
+  const draft = (id, cwd, createdAt) => ({ id, cwd, createdAt, blank: true, status: { type: 'idle' } })
+  const { sessions, workspaces } = projectCatalog({
+    workspaceCatalogReady: true, projects: [{ id: 'p', name: 'Project', roots: [{ path: '/project' }] }],
+    threads: [{ ...draft('project', '/project', 15), projectId: 'p' }, draft('temporary', '/temp', 30),
+      draft('new', '/existing', 20), { id: 'old', cwd: '/existing', updatedAt: 10 }],
+  })
+  const source = { id: 'codex', sessions: { list: createSnapshotStore(sessions) },
+    workspaces: { list: createSnapshotStore(workspaces) } }
+  const ctx = { effect(install) { this.dispose = install() } }
+  installWorkspacePreview(ctx, open(), [source])
+  ctx.dispose()
+  const rows = open().update([], new Set())
+  assert.deepEqual(rows.map(row => [row.path, row.lastSessionActivityAt]), [['/project', 15000], ['/existing', 20000]])
 })
 
 test('千条会话的已读、状态和选中变化只更新相关行，移动时保留其他工作区', t => {
@@ -1088,6 +1110,18 @@ function mockDraftPage(t) {
   return { source, reload, openSession: uiWorkspace.openSession, view: () => view,
     useCodexHistory: select => select(store.getSnapshot()) }
 }
+
+test('网页占位草稿只在新建时记录时间，复用和刷新保持原时间', async t => {
+  const page = mockDraftPage(t)
+  const sessions = page.reload()
+  const created = 1_800_000_000_321
+  const now = t.mock.method(Date, 'now', () => created)
+  const id = await sessions.create({ cwd: '/repo' })
+  assert.equal(sessions.list.getSnapshot().byId[id].updatedAt, created)
+  now.mock.mockImplementation(() => created + 5000)
+  assert.equal(await sessions.create({ cwd: '/repo' }), id)
+  assert.equal(page.reload().list.getSnapshot().byId[id].updatedAt, created)
+})
 
 test('Codex MCP 在网页草稿中使用全局配置，原生会话可读取自己的连接状态', async t => {
   const page = mockDraftPage(t)

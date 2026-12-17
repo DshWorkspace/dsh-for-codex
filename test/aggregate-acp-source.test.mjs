@@ -145,8 +145,13 @@ test('独立 ACP 页面登记工作目录并路由到唯一 Agent，展示身份
   const { aggregate, calls } = await fixture(t, true)
   assert.deepEqual(aggregate.sessions.list.getSnapshot().ids, [`grok:${rawId}`])
   const path = `${cwd}/independent-workspace`
+  const created = Date.now()
+  const clock = t.mock.method(Date, 'now', () => created)
   const workspace = await aggregate.workspaces.create({ path })
   assert.equal(workspace.path, path)
+  assert.equal(Date.parse(workspace.createdAt), created)
+  clock.mock.mockImplementation(() => created + 5000)
+  assert.equal((await aggregate.workspaces.create({ path })).createdAt, workspace.createdAt)
   assert.notEqual(workspace.workspaceId, path)
   const newId = await aggregate.sessions.create({ workspaceId: workspace.workspaceId })
   assert.equal(newId, 'grok:new-raw')

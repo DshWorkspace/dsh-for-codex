@@ -123,17 +123,18 @@ test('登记项按来源清单顺序，自动目录按最近可用会话时间�
     ['dsh', [workspace('first', '/z-native'), workspace('second', '/a-native')]],
     ['codex', [workspace('project:external', '/first-external'), workspace('project:shared', '/a-native'),
       workspace('directory:/a-tie', '/a-tie', ['first']), workspace('directory:/b-recent', '/b-recent', ['second']),
-      workspace('directory:/a-no-activity', '/a-no-activity', ['draft', 'saved'])],
+      workspace('directory:/draft', '/draft', ['draft']), workspace('directory:/a-no-activity', '/a-no-activity', ['saved'])],
     { first: { updatedAt: 400 }, second: { updatedAt: 300 }, draft: { updatedAt: 900, blank: true }, saved: { updatedAt: 800 } }, ['saved']],
     ['grok', [workspace('/z-tie', '/z-tie', ['tied']), workspace('/b-recent', '/b-recent', ['newer']),
       workspace('/b-no-activity', '/b-no-activity', ['invalid'])],
     { tied: { updatedAt: 400 }, newer: { updatedAt: 500 }, invalid: { updatedAt: NaN } }],
   ])
   assert.deepEqual(groups.map(({ row }) => row.path), [
-    '/z-native', '/a-native', '/first-external', '/b-recent', '/a-tie', '/z-tie', '/a-no-activity', '/b-no-activity',
+    '/z-native', '/a-native', '/first-external', '/draft', '/b-recent', '/a-tie', '/z-tie', '/a-no-activity', '/b-no-activity',
   ])
-  assert.equal(groups[3].row.updatedAt, new Date(500).toISOString())
-  assert.equal(groups[6].row.updatedAt, new Date(0).toISOString())
+  assert.equal(groups[3].row.updatedAt, new Date(900).toISOString())
+  assert.equal(groups[4].row.updatedAt, new Date(500).toISOString())
+  assert.equal(groups[7].row.updatedAt, new Date(0).toISOString())
 })
 
 test('来源晚到时保留目录 ID，非基座登记项用稳定的来源 ID 决定名称', () => {

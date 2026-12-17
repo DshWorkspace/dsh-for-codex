@@ -33,6 +33,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
 
   const preference = (key, initial) => createSnapshotStore(initial, { persist: { name: 'dsh.acp.' + agent.id + '.' + key } })
   const chosenDirectories = preference('workspace-paths', [])
+  const directoryCreatedAt = preference('workspace-created-at', {})
   // 仅保留本浏览器已提交的草稿身份。切换来源导致观察流关闭后，可从目录回读 Agent 确认。
   const submittedDrafts = preference('submitted-drafts', [])
   const titles = preference('workspace-titles', {})
@@ -79,10 +80,10 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   function publish() {
     const native = new Map((nativeWorkspaces?.list.getSnapshot().items ?? []).map(row => [row.path, row]))
     function groupFor(path, timestamp) {
-      const time = new Date(timestamp).toISOString()
+      const createdAt = directoryCreatedAt.getSnapshot()[path] ?? timestamp
       return { workspaceId: path, path, title: titles.getSnapshot()[path] ?? native.get(path)?.title ?? directoryTitle(path),
         registered: chosenDirectories.getSnapshot().includes(path),
-        createdAt: time, updatedAt: time, sessionIds: [] }
+        createdAt: new Date(createdAt).toISOString(), updatedAt: new Date(timestamp || createdAt).toISOString(), sessionIds: [] }
     }
     const rows = [...infos.values()].map(({ sessionId, cwd, title, updatedAt, blank, running, worktree, model }) => ({
       id: sessionId, cwd, ...(worktree && { worktree }), ...(model && { model }), ...(title && { title }), displayTitle: title || directoryTitle(cwd),
@@ -93,7 +94,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     for (const row of rows) {
       let group = groups.get(row.cwd)
       if (!group) {
-        group = groupFor(row.cwd, row.updatedAt)
+        group = groupFor(row.cwd, isArchived(row.id) ? 0 : row.updatedAt)
         groups.set(row.cwd, group)
       }
       group.sessionIds.push(row.id)
@@ -329,7 +330,11 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     list: workspaceList, initializeDefault: async () => undefined,
     async create({ path }) {
       if (typeof path !== 'string' || !isAbsoluteWorkspacePath(path)) throw new Error('请先选择新会话的工作目录。')
-      if (registerDirectory(path)) publish()
+      // 只记录显式添加。首发补登记和恢复旧路径均不产生新的排序时间。
+      if (registerDirectory(path)) {
+        directoryCreatedAt.update(state => { state[path] = Date.now() })
+        publish()
+      }
       return workspaceList.getSnapshot().items.find(row => row.path === path)
     },
     async rename(path, title) {
@@ -339,6 +344,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     },
     async delete(path) {
       titles.update(state => { delete state[path] })
+      directoryCreatedAt.update(state => { delete state[path] })
       toggle(chosenDirectories, path, false)
     },
     archiveSession: id => setArchived(id, true),

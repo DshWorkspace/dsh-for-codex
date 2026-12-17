@@ -34,9 +34,9 @@ function compareMembers(a, b) {
     || compareIds(a.member.nativeId, b.member.nativeId)
 }
 
-/** 聚合投影与缓存统一跳过归档、空白和无效活动。 */
+/** 草稿摘要提供创建时间。聚合投影与缓存只统计未归档的主会话。 */
 export function sessionActivity(summary, archived) {
-  if (!summary || summary.blank || archived || summary.origin === 'side' || summary.origin === 'subagent'
+  if (!summary || archived || summary.origin === 'side' || summary.origin === 'subagent'
     || !Number.isFinite(summary.updatedAt)) return 0
   return Math.max(0, new Date(summary.updatedAt).getTime() || 0)
 }

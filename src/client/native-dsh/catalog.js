@@ -59,12 +59,10 @@ function workspaceTimes(group, isProject, byId) {
   let createdAt = Infinity
   let updatedAt = 0
   for (const thread of group.threads) {
-    const created = unixMillis(thread.createdAt || thread.updatedAt)
+    if (!isProject && thread.archived) continue
+    const created = unixMillis(thread.createdAt) || byId[thread.id].updatedAt
     if (created) createdAt = Math.min(createdAt, created)
-    // Codex 读取未保存的草稿时会返回当前时间，不能把它当成对话活动。
-    if (isProject || (!thread.archived && !thread.blank)) {
-      updatedAt = Math.max(updatedAt, byId[thread.id].updatedAt)
-    }
+    updatedAt = Math.max(updatedAt, byId[thread.id].updatedAt)
   }
   return {
     createdAt: new Date(unixMillis(group.createdAt) || (Number.isFinite(createdAt) ? createdAt : 0)).toISOString(),
@@ -94,7 +92,8 @@ function projectSummary(thread, state, previous) {
   const running = thread.status?.type === 'active'
   const retainedBy = state.selected?.id === id ? mainRetention : noRetention
   const blank = Boolean(thread.blank) && thread.status?.type === 'idle'
-  const updatedAt = threadActivityTime(thread, state.activityByThread)
+  // Codex 读取空白线程时可能返回当前时间。草稿只在创建时计入一次活动。
+  const updatedAt = blank ? unixMillis(thread.createdAt) : threadActivityTime(thread, state.activityByThread)
   if (previous && previous.title === title && previous.parentId === address?.parentSessionId
     && previous.cwd === cwd && previous.workspacePath === workspacePath && previous.running === running
     && previous.retainedBy === retainedBy && previous.blank === blank && previous.updatedAt === updatedAt) return previous
