@@ -189,6 +189,64 @@ function turn(id, status, items) {
 const ask = { id: 'ask', type: 'userMessage', content: [{ type: 'text', text: 'native question' }] }
 const answer = { id: 'answer', type: 'agentMessage', text: 'native reply' }
 
+test('dsh-context 复用原生聊天序号，晚到调用与历史分页不会错配正文，重连清除时间线', async t => {
+  const source = mockTransport(t)
+  const slots = { entries: name => name === 'conversation.input.overlay' ? [{ options: { id: 'context-modal' } }] : [] }
+  const { session, events } = createCodexHistory({ slots, effect: install => t.after(install()) }, { id: 'thread' })
+  assert.equal(source().options.contextTimeline, true)
+  const send = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const view = session.projections.faceOf('contextTimeline')
+  const updates = t.mock.fn()
+  t.after(view.subscribe(updates))
+  const command = { type: 'commandExecution', id: 'c', command: 'pwd', aggregatedOutput: 'folder', status: 'completed' }
+  const old = turn('old', 'completed', [{ ...ask, id: 'first' }, { ...answer, id: 'old-answer' }])
+  await send({ type: 'snapshot', mode: 'live', page: { nextCursor: 'older', data: [
+    turn('active', 'inProgress', [ask, command, { type: 'contextCompaction', id: 'compact', completedAtMs: 105000 }]),
+  ] } })
+  const usage = { uncachedInputTokens: 50, cacheReadTokens: 200, cacheWriteTokens: 5, outputTokens: 10 }
+  const context = { system: 80, user: 40, tools: 20, assistant: 10, inject: 30, tool: 0 }
+  const previous = { index: 0, time: 1000, messageId: 'old-answer', usage, context }
+  const tools = { index: 0, time: 101000, tools: [{ id: 'c' }], usage, context }
+  await send({ type: 'rollout-facts', contextComposition: context, turnContexts: {
+    active: { turn: 2, compactions: [{ after: 1, time: 105000, retained: ['ask'] }] }, old: { turn: 1 },
+  }, turnModelCalls: { old: [previous], active: [tools] } })
+  const start = view.getSnapshot()
+  assert.equal(start.detailRev, undefined)
+  assert.equal(start.current.total, 180)
+  assert.equal(start.requests[0].turn, 1)
+  assert.ok(start.requests[0].seq < events.getSnapshot().entries[0].event.seq)
+  const seq = type => events.getSnapshot().entries.find(entry => entry.event.type === type).event.seq
+  assert.equal(start.requests[1].seq, seq('tool/call'))
+  assert.equal(start.events[0].seq, seq('compaction/end'))
+  assert.deepEqual(start.nodes.map(node => node.seq), [seq('user/message')])
+  assert.deepEqual(start.archive.map(n => [n.tool, n.seq, n.gone]), [['bash', seq('tool/result'), seq('compaction/end')]])
+  await send({ type: 'change', turn: { id: 'active' }, items: [answer] })
+  const last = { index: 1, messageId: 'answer', time: 106000, usage, context }
+  await send({ type: 'rollout-facts', turnModelCalls: { active: [last] } })
+  const next = view.getSnapshot()
+  assert.equal(next.requests.length, 3)
+  assert.equal(next.requests[2].seq, seq('assistant/message'))
+  assert.deepEqual(next.nodes.map(node => node.text), ['native question', 'native reply'])
+  assert.deepEqual(next.requests.map(r => [r.turn, r.step, r.prompt, r.cacheRead, r.output]),
+    [[1, 1, 255, 200, 10], [2, 1, 255, 200, 10], [2, 2, 255, 200, 10]])
+  globalThis.fetch = async () => Response.json({ data: [old], nextCursor: null })
+  await session.loadOlder()
+  const loaded = view.getSnapshot()
+  assert.equal(loaded.requests[0].seq, seq('assistant/message'))
+  assert.equal(loaded.requests[2].seq, next.requests[2].seq)
+  assert.equal(loaded.archive.length, 3)
+  assert.equal(loaded.counts.compactions, 1)
+  assert.equal(loaded.toolCalls, 1)
+  assert.equal(start.requests.length, 2)
+  assert.ok(updates.mock.callCount() > 0)
+  await send({ type: 'rollout-facts', turnContexts: { active: null }, turnModelCalls: { active: null } })
+  assert.equal(view.getSnapshot().requests.length, 1)
+  assert.equal(view.getSnapshot().events.length, 0)
+  await source().onopen()
+  assert.equal(view.getSnapshot().requests.length, 0)
+  assert.equal(view.getSnapshot().current.total, 0)
+})
+
 test('子会话按原生能力开启输入、插话和继续队列，保留父子地址', async t => {
   const source = mockTransport(t)
   const child = { id: 'child', parentThreadId: 'parent', status: { type: 'idle' },
@@ -564,6 +622,7 @@ test('整轮速度按已计时的输出加权，增量替换、回退和重连�
 test('上下文面板随增量明细更新，压缩缺少明细和重连时清空，聊天记录不重建', async t => {
   const source = mockTransport(t)
   const { session, events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  assert.equal(source().options.contextTimeline, false)
   const send = frame => source().onmessage({ data: JSON.stringify(frame) })
   const breakdown = () => session.projections.faceOf('contextBreakdown').getSnapshot()
   await send({ type: 'snapshot', mode: 'live', page: { data: [turn('active', 'inProgress', [ask])] } })
@@ -2255,7 +2314,7 @@ test('取消补录随条目时间移动，并在同 ID 的原生命令到达时�
 
   await change({ ...command, status: 'completed', completedAtMs: 100_100, exitCode: 0 })
   assert.deepEqual(ids(), ['codex:cancelled:unchanged', 'anchor', 'untimed', 'codex:cancelled:late', 'early'])
-  assert.equal(results().at(-1).event.data.message.content[0].text, '/workspace\n[exit code: 0]')
+  assert.equal(results().at(-1).event.data.message.content[0].text, '/workspace')
 
   let anchorProjections = 0
   const stringify = JSON.stringify

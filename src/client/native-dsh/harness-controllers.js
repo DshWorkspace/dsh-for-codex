@@ -1,3 +1,4 @@
+import { combineSnapshots } from './combine-snapshots.js'
 import { codexFileScopePrefix, standaloneExternalWorkspacePrefix } from '../../shared/dual-web-entry.js'
 import { aggregateDirectoryWorkspaceId, projectAggregateWorkspaceGroups } from './aggregate-workspace-groups.js'
 import { reuseOrder, reuseWorkspace } from '../workspaces.js'
@@ -17,43 +18,6 @@ export function harnessSessionId(sourceId, nativeId, baseId = nativeSource) {
 /** 复用原生新建会话的 preset 选择通道，来源选择不写入后端。 */
 export function harnessPresetId(sourceId) {
   return `harness:${sourceId}`
-}
-
-function combineSnapshots(stores, project) {
-  let previous
-  let snapshot
-  const listeners = new Set()
-  let stops
-  const combined = {
-    getSnapshot() {
-      const next = stores.map(store => store.getSnapshot())
-      if (!previous || next.some((value, index) => value !== previous[index])) {
-        snapshot = project(next, snapshot)
-        previous = next
-      }
-      return snapshot
-    },
-    subscribe(listener) {
-      // 每个工作区的动作和行首都在观察同一快照。每个来源只需要一份变化监听。
-      const notify = () => listener()
-      listeners.add(notify)
-      if (!stops) {
-        let current = combined.getSnapshot()
-        stops = stores.map(store => store.subscribe(() => {
-          const next = combined.getSnapshot()
-          if (next === current) return
-          current = next
-          for (const update of [...listeners]) update()
-        }))
-      }
-      return () => {
-        if (!listeners.delete(notify) || listeners.size) return
-        for (const stop of stops) stop()
-        stops = undefined
-      }
-    },
-  }
-  return combined
 }
 
 function indexWorkspaceGroups(groups) {

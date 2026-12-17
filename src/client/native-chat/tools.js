@@ -13,9 +13,9 @@ function command(item) {
     ? item.completedAtMs - item.startedAtMs : item.durationMs
   return {
     name: 'bash',
-    // RC.2 用 description 区分独立命令与持久终端，用末行标记还原退出码。
+    // DSH 默认正常退出。和原生 Bash 一样只为非零或未知退出码追加标记，否则上下文查看器会误判为失败。
     args: { command, description: command, workdir: cwd },
-    output: `${aggregatedOutput ?? ''}\n[exit code: ${exitCode ?? 'null'}]`,
+    output: exitCode === 0 ? aggregatedOutput ?? '' : `${aggregatedOutput ?? ''}\n[exit code: ${exitCode ?? 'null'}]`,
     meta: { cwd, codexStatus: item.status, ...(Number.isFinite(elapsed) && elapsed >= 0 && { codexDurationMs: elapsed }) },
     isError: item.status === 'declined' || (item.status === 'failed' && exitCode == null),
   }

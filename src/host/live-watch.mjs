@@ -90,6 +90,7 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
       const observeAccountQuota = catalog && params.get('accountRateLimits') === '1'
       const observeQueue = params.get('queue') === '1'
       const observeQuestions = !catalog && params.get('questions') === '1'
+      const contextTimeline = !catalog && params.get('contextTimeline') === '1'
       if (!catalog && !threadId) return Response.json({ error: '缺少 Codex 线程 ID。' }, { status: 400 })
       const resumeCursor = threadId && (request.headers.get('Last-Event-ID') || params.get('itemCursor'))
       const abort = new AbortController()
@@ -209,7 +210,7 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
           async function sendFacts() {
             const path = observedThread.path
             if (!path) return
-            rolloutFacts ??= createRolloutFacts(path, signal, threadId, imageViews)
+            rolloutFacts ??= createRolloutFacts(path, signal, threadId, imageViews, contextTimeline)
             const facts = await rolloutFacts?.read({ path, changesOnly: true })
             if (!facts || signal.aborted) return
             const { settingsStamp: stamp, ...projection } = facts

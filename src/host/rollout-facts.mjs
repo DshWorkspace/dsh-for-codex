@@ -9,7 +9,7 @@ import { goalCompletion } from '../shared/goal-completion.js'
 import { recordTokenUsage, recordTurnTiming } from './rollout-usage.mjs'
 import { completeModelExecution, recordModelOutput, recordModelUsage } from './rollout-model-calls.mjs'
 import { recordCompletedTool, updateExecutions } from './rollout-efficiency.mjs'
-import { recordContextItem } from './rollout-context.mjs'
+import { contextBreakdown, contextComposition, matchUserMessage, recordContextItem, retainedMessages } from './rollout-context.mjs'
 import { indexGeneratedImage, indexImageViews, recordImageView } from './rollout-images.mjs'
 
 const statuses = new Set(['pending', 'in_progress', 'completed'])
@@ -45,7 +45,7 @@ function displayPermission(recorded, turn) {
 }
 
 /** 仅消费 Codex 原生 rollout 中已落盘的结构化事实。后续读取从上次字节位置继续。 */
-export function createRolloutFacts(path, signal, threadId, images) {
+export function createRolloutFacts(path, signal, threadId, images, contextTimeline = false) {
   if (!path || !isAbsolute(path)) return undefined
   const pendingPlans = new Map()
   const pendingToolCalls = new Map()
@@ -53,6 +53,7 @@ export function createRolloutFacts(path, signal, threadId, images) {
   const turnDirectories = new Map()
   const turnStats = new Map()
   const turnModelCalls = new Map()
+  const turnContexts = new Map()
   const turnImageViews = new Map()
   let rebuildTurns = false
   let turns = []
@@ -87,6 +88,13 @@ export function createRolloutFacts(path, signal, threadId, images) {
     return turns.at(-1)
   }
 
+  function startTimeline(turn) {
+    if (!contextTimeline || !turn.id || turn.timeline) return
+    // 旧记录可能在首轮之前单独保存基础指令，不为它分配用户轮次。
+    turn.timeline = { turn: turns.length - (turns[0].id ? 0 : 1) }
+    pendingTurns.set(turn.id, turn)
+  }
+
   function recordPermission(settings) {
     const permission = permissionOf(settings, 'saved')
     if (permission) return { sequence: ++permissionSequence, permission, cwd: settings.cwd, profile: settings.permission_profile }
@@ -99,7 +107,7 @@ export function createRolloutFacts(path, signal, threadId, images) {
     const value = record.payload
     if (record.type === 'token_usage_record') {
       const turn = turns.findLast(turn => turn.id === value?.turn_id)
-      if (recordModelUsage(turn, value)) pendingTurns.set(turn.id, turn)
+      if (recordModelUsage(turn, value, record.timestamp)) pendingTurns.set(turn.id, turn)
       return
     }
     if (record.type === 'compacted') {
@@ -108,8 +116,15 @@ export function createRolloutFacts(path, signal, threadId, images) {
       turn.pendingResponse = undefined
       turn.lastModelInput = undefined
       turn.context = {}
-      if (Array.isArray(value?.replacement_history)) {
-        for (const item of value.replacement_history) recordContextItem(turn.context, item)
+      const history = Array.isArray(value?.replacement_history) ? value.replacement_history : []
+      for (const item of history) recordContextItem(turn.context, item)
+      if (turn.timeline) {
+        const retained = retainedMessages(turns, history)
+        const time = Date.parse(record.timestamp)
+        const event = { after: turn.modelCalls?.length ?? 0, retained, ...(Number.isFinite(time) && { time }) }
+        turn.timeline = { ...turn.timeline, compactions: [...(turn.timeline.compactions ?? []), event] }
+        pendingTurns.set(turn.id, turn)
+        pending.add('contextComposition')
       }
       pending.add('contextBreakdown')
       return
@@ -125,7 +140,10 @@ export function createRolloutFacts(path, signal, threadId, images) {
         pending.add('permission').add('turnPermission')
       }
       if (owner && typeof value?.cwd === 'string' && isAbsolute(value.cwd)) {
-        owner.id ??= turnId
+        if (!owner.id && turnId) {
+          owner.id = turnId
+          startTimeline(owner)
+        }
         owner.cwd = value.cwd
         if (owner.id) pendingTurns.set(owner.id, owner)
       }
@@ -146,8 +164,9 @@ export function createRolloutFacts(path, signal, threadId, images) {
       }
       if (value?.type === 'task_started' || value?.type === 'turn_started') {
         if (!value.turn_id || turns.at(-1)?.id !== value.turn_id) {
-          // 只复制三项计数。回退删除后续轮次即可恢复当时的活跃窗口。
+          // 每轮只继承分类计数。回退删除后续轮次即可恢复当时的活跃窗口。
           turns.push({ id: value.turn_id, context: { ...turns.at(-1)?.context } })
+          startTimeline(currentTurn())
           pending.add('turnPermission')
         }
         if (value.turn_id && value.turn_attribution?.turn_trigger === 'goal' && pendingGoalInput) {
@@ -183,9 +202,11 @@ export function createRolloutFacts(path, signal, threadId, images) {
       } else if (images && value?.type === 'item_completed' && value.item?.type === 'ImageView') {
         if (value.turn_id === currentTurn().id) recordImageView(pendingToolCalls, value.item.id)
       } else if (value?.type === 'item_completed' && value.item?.type === 'UserMessage') {
-        const objective = goalCommandObjective(value.item.content)
         const turn = turns.findLast(turn => turn.id === value.turn_id)
-        if (!objective || !turn || !value.item.id) return
+        if (!turn || !value.item.id) return
+        if (turn.timeline) matchUserMessage(turn, value.item)
+        const objective = goalCommandObjective(value.item.content)
+        if (!objective) return
         const input = { objective, messageId: value.item.id }
         turn.goalMessage = input
         // 记录桌面端气泡的身份，使同一条消息既能高亮，也不会在自动续跑时重复出现。
@@ -230,8 +251,16 @@ export function createRolloutFacts(path, signal, threadId, images) {
       return
     }
     if (record.type !== 'response_item') return
-    recordContextItem(currentTurn().context, value)
-    const response = recordModelOutput(currentTurn(), value, record.timestamp)
+    const owner = currentTurn()
+    const response = recordModelOutput(owner, value, record.timestamp)
+    if (contextTimeline) {
+      owner.lastUserInput = value?.type === 'message' && value.role === 'user' && value.id && Array.isArray(value.content)
+        ? { id: value.id, parts: value.content.filter(part => part.type === 'input_text') } : undefined
+      // 一次响应可同时产生文字和多条工具调用。只在首个输出写入之前取一次快照。
+      if (owner.pendingResponse) owner.pendingResponse.context ??= contextComposition(owner.context)
+      pending.add('contextComposition')
+    }
+    recordContextItem(owner.context, value)
     pending.add('contextBreakdown')
     if (!value?.call_id) return
     const goalCall = value.type === 'function_call' && !value.namespace && ['create_goal', 'update_goal'].includes(value.name)
@@ -304,11 +333,8 @@ export function createRolloutFacts(path, signal, threadId, images) {
     todos: () => turns.findLast(turn => turn.todos !== undefined)?.todos,
     tokenUsage: () => turns.findLast(turn => turn.totalUsage)?.totalUsage,
     contextPressure: () => turns.findLast(turn => turn.contextPressure !== undefined)?.contextPressure,
-    contextBreakdown() {
-      const context = turns.at(-1)?.context
-      // 旧记录可能只有消息。缺失的指令和工具定义不能显示为零。
-      if (context?.systemTokens && context.toolsTokens != null && context.messageTokens != null) return { ...context }
-    },
+    contextBreakdown: () => contextBreakdown(turns.at(-1)?.context),
+    contextComposition: () => contextTimeline && turns.length ? contextComposition(turns.at(-1).context) : undefined,
     settingsStamp: () => settingsChanges ? `${generation}:${settingsChanges}` : undefined,
     permission() {
       const turn = turns.findLast(turn => turn.permission)?.permission
@@ -339,6 +365,7 @@ export function createRolloutFacts(path, signal, threadId, images) {
       for (const id of turnDirectories.keys()) pendingTurns.set(id, null)
       for (const id of turnStats.keys()) pendingTurns.set(id, null)
       for (const id of turnModelCalls.keys()) pendingTurns.set(id, null)
+      for (const id of turnContexts.keys()) pendingTurns.set(id, null)
       for (const id of turnImageViews.keys()) pendingTurns.set(id, null)
       for (const turn of turns) if (turn.id) pendingTurns.set(turn.id, turn)
     }
@@ -360,7 +387,7 @@ export function createRolloutFacts(path, signal, threadId, images) {
     rebuildTurns = false
     // 常规追加只核对涉及的轮次。回退和换文件时才重建，向客户端显式发送已删除的键。
     for (const [key, field, saved] of [['turnWorkingDirectories', 'cwd', turnDirectories], ['turnStats', 'stats', turnStats],
-      ['turnImageViews', 'imageViews', turnImageViews]]) {
+      ['turnImageViews', 'imageViews', turnImageViews], ['turnContexts', 'timeline', turnContexts]]) {
       const updates = []
       for (const [id, turn] of pendingTurns) {
         const value = turn?.[field]
@@ -429,6 +456,7 @@ export function createRolloutFacts(path, signal, threadId, images) {
         ...previous, ...(turnDirectories.size && { turnWorkingDirectories: Object.fromEntries(turnDirectories) }),
         ...(turnStats.size && { turnStats: Object.fromEntries(turnStats) }),
         ...(turnModelCalls.size && { turnModelCalls: structuredClone(Object.fromEntries(turnModelCalls)) }),
+        ...(turnContexts.size && { turnContexts: Object.fromEntries(turnContexts) }),
         ...(turnImageViews.size && { turnImageViews: Object.fromEntries(turnImageViews) }),
       }
     } finally {

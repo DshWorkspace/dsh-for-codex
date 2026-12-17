@@ -39,6 +39,7 @@ test('慢投影期间不处理后续帧或检查点，重连使用已应用游�
   const modes = []
   const { requests, advance } = watch(t, {
     itemCursor: 'previous',
+    contextTimeline: true,
     async receive(frame) {
       applied.push(frame.text)
       if (frame.text === '正文') await gate.promise
@@ -67,6 +68,7 @@ test('慢投影期间不处理后续帧或检查点，重连使用已应用游�
   assert.deepEqual(modes, ['connecting', 'disconnected'])
   await advance(3_000)
   assert.equal(requests[1].url.searchParams.get('itemCursor'), 'applied')
+  assert.equal(requests[1].url.searchParams.get('contextTimeline'), '1')
 })
 
 test('归档切换后立即从已应用的游标重连，后续意外断开仍报告中断', async t => {

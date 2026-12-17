@@ -1,5 +1,6 @@
 import { tokenUsage } from './rollout-usage.mjs'
 import { recordToolResult } from './rollout-efficiency.mjs'
+import { contextComposition } from './rollout-context.mjs'
 
 /** 模型输出先于用量记录到达。只保留关联原生条目所需的标识和外层执行时间。 */
 export function recordModelOutput(turn, item, timestamp) {
@@ -23,7 +24,7 @@ export function recordModelOutput(turn, item, timestamp) {
 }
 
 /** 仅有原生响应 ID 的记录可以编号。重复用量通知不能领走下一次响应的请求。 */
-export function recordModelUsage(turn, value) {
+export function recordModelUsage(turn, value, timestamp) {
   if (!turn?.id) return
   const id = value.response_id
   if (!id) {
@@ -42,8 +43,13 @@ export function recordModelUsage(turn, value) {
   if (usage) {
     const { uncachedInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens } = usage
     response.usage = { uncachedInputTokens, cacheReadTokens, outputTokens, ...(cacheWriteTokens && { cacheWriteTokens }) }
+    if (turn.timeline) {
+      response.context ??= contextComposition(turn.context)
+      const time = Date.parse(timestamp)
+      if (Number.isFinite(time)) response.time = time
+    }
     if (turn.lastModelInput != null) response.inputDelta = value.usage.input_tokens - turn.lastModelInput
-  }
+  } else delete response.context
   turn.lastModelInput = usage && value.usage.input_tokens
   const calls = turn.modelCalls ??= []
   response.index = calls.length

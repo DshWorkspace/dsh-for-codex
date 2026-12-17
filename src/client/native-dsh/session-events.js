@@ -15,6 +15,7 @@ import { permissionOf } from '../../shared/permissions.js'
 import { planModeOf } from '../../shared/plan-mode.js'
 import { createHistoryNavigation } from './history-navigation.js'
 import { createRolloutProjection, updateCodexStats } from './rollout-projection.js'
+import { contextOverlay, createContextTimeline, hasContextViewer } from './context-timeline.js'
 import { createSessionQueue } from './session-queue.js'
 import { projectAsyncQuestions, projectNativeQuestions } from './native-questions.js'
 
@@ -77,6 +78,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   const codexStats = createSnapshotStore(undefined)
   const modelCallHeaders = createSnapshotStore(new Map())
   const modelCalls = createSnapshotStore(new Map())
+  const timeline = createContextTimeline(events, modelCalls, modelCallHeaders)
   const { queueStore, inbox, publishQueue, captureQueueView, queuedImageUrl } =
     createSessionQueue(thread.id, signal, enqueue, publishQuestions)
   const codexQuestions = createSnapshotStore([])
@@ -102,7 +104,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     ['modelSelection', modelSelection], ['inbox', inbox], ['codexQuestions', codexQuestions], ['userQuestions', userQuestions],
     ['codexApprovals', codexApprovals], ['codexMcpRequests', codexMcpRequests], ['permissions', permissions],
     ['historyDetails', historyDetails], ['titleHistory', titleHistory], ['codexModelCalls', modelCallHeaders],
-    ['codexCallDetails', modelCalls]])
+    ['codexCallDetails', modelCalls], ['contextTimeline', timeline.projection]])
   const partialTurns = new Map()
   const rows = []
   const rowsById = new Map()
@@ -610,6 +612,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
         if ('tokenUsage' in frame) tokenUsage.set(frame.tokenUsage ?? undefined)
         if (frame.turnStats) codexStats.set(updateCodexStats(codexStats.getSnapshot(), frame.turnStats))
         rollout.update(frame)
+        timeline.update(frame)
         if ('turnPermission' in frame) {
           recordedTurnPermission = frame.turnPermission ?? undefined
           publishState()
@@ -679,6 +682,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
         tokenUsage.set(undefined)
         codexStats.set(undefined)
         rollout.reset()
+        timeline.reset()
         recordedTurnPermission = undefined
         lastSavedPlanMode = undefined
         planRevisionAtConnect = state.getSnapshot().planRevision
@@ -1035,6 +1039,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   const visibleCatalog = catalog?.store
   let catalogCapability = thread.canAcceptDirectInput ?? null
   let watch
+  let watchingContext = false
   function syncWatch() {
     if (signal.aborted) return
     const snapshot = visibleCatalog?.getSnapshot()
@@ -1047,7 +1052,9 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     }
     const connected = !retention || Boolean(retention.getSnapshot().connectionCount)
     const selected = connected && (!visibleCatalog || snapshot?.selected?.id === thread.id)
-    if (Boolean(watch) === connected && selected === watchingInteractions) return
+    const withContext = connected && hasContextViewer(ctx.slots)
+    if (Boolean(watch) === connected && selected === watchingInteractions && withContext === watchingContext) return
+    watchingContext = withContext
     // 最近会话继续保留已发布的窗口，最后一个连接引用释放时取消尚未发布的请求。
     if (connected) historyView ??= new AbortController()
     else {
@@ -1079,7 +1086,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     if (!selected) publishQuestions()
     const lifetime = AbortSignal.any([signal, nextWatch.signal])
     openLiveWatch(thread.id, {
-      receive, changeMode, queue: true, questions: selected, itemCursor,
+      receive, changeMode, queue: true, questions: selected, contextTimeline: withContext, itemCursor,
       // 队列可能在等其他操作。只有当前连接的检查点可以推进会话游标。
       checkpoint: (cursor, connection) => enqueue(() => { itemCursor = cursor }, connection),
     }, lifetime, open)
@@ -1101,8 +1108,9 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     ctx.effect(() => {
       const stopCatalog = visibleCatalog?.subscribe(syncWatch)
       const stopRetention = retention?.subscribe(syncWatch)
+      const stopContext = ctx.slots?.subscribe(contextOverlay, syncWatch)
       queueMicrotask(syncWatch)
-      return () => { stopCatalog?.(); stopRetention?.(); watch?.abort() }
+      return () => { stopCatalog?.(); stopRetention?.(); stopContext?.(); watch?.abort() }
     })
   } else syncWatch()
   return {

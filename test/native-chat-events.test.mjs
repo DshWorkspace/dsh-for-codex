@@ -206,6 +206,11 @@ test('projects command output and parsed or raw file changes into DSH tool entri
   assert.equal(commandResult.time, 102_001)
   assert.equal(commandResult.data.message.source.callId, 'command-id')
   assert.equal(commandResult.data.message.content[0].text, 'native output\n\n[exit code: 7]')
+  const unknown = projectCodexTurns([{ id: 'unknown', status: 'completed', items: [{
+    id: 'no-code', type: 'commandExecution', command: 'pwd', status: 'failed', exitCode: null, aggregatedOutput: 'stopped',
+  }] }]).find(({ event }) => event.type === 'tool/result').event.data.message
+  assert.equal(unknown.content[0].text, 'stopped\n[exit code: null]')
+  assert.equal(unknown.isError, true)
   assert.equal(commandResult.data.message.isError, false)
   assert.equal(commandResult.data.meta.cwd, '/work')
   assert.equal(parsed.data.name, 'edit')

@@ -6,6 +6,60 @@ import { setImmediate } from 'node:timers/promises'
 import { estimateMessage, estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import { createRolloutFacts } from '../src/host/rollout-facts.mjs'
 
+test('上下文订阅按请求前的输入留存分类，重复回执、压缩和回退保持原生用量', async t => {
+  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'context-calls-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'native.jsonl')
+  const facts = createRolloutFacts(path, t.signal, 'thread', undefined, true)
+  const line = (type, payload) => JSON.stringify({ timestamp: new Date(1000).toISOString(), type, payload }) + '\n'
+  const event = (type, fields) => line('event_msg', { type, ...fields })
+  const item = payload => line('response_item', payload)
+  const usage = response_id => line('token_usage_record', { turn_id: 'a', response_id, usage: {
+    input_tokens: 500, cached_input_tokens: 200, output_tokens: 50, reasoning_output_tokens: 10,
+  } })
+  const user = { type: 'message', role: 'user', id: 'u', content: [{ type: 'input_text', text: '问题' }] }
+  const tools = { type: 'additional_tools', tools: [{ name: 'read', description: '私有定义' }] }
+  const reply = id => item({ type: 'message', role: 'assistant', id, content: '已完成' })
+  await writeFile(path, event('task_started', { turn_id: 'a' }) + item(user) + item(tools)
+    + item({ type: 'message', role: 'developer', content: '私有指令' })
+    + reply('note') + item({ type: 'function_call', name: 'read', arguments: '{}', call_id: 'c' }) + usage('r1'))
+  const first = await facts.read()
+  const call = first.turnModelCalls.a[0]
+  assert.equal(call.time, 1000)
+  assert.equal(call.context.assistant, 0)
+  assert.equal(call.context.user, estimateMessage({ role: 'user', content: [{ type: 'text', text: '问题' }] }))
+  assert.equal(call.context.tools, estimateToolsTokens(tools))
+  assert.equal(call.context.system, first.contextBreakdown.systemTokens)
+  assert.ok(first.contextComposition.assistant > first.contextComposition.assistantCallTokens)
+  assert.doesNotMatch(JSON.stringify(first), /私有|已完成|问题/)
+  const plain = await createRolloutFacts(path, t.signal, 'thread').read()
+  assert.equal(plain.turnContexts, undefined)
+  assert.equal(plain.contextComposition, undefined)
+  assert.equal(plain.turnModelCalls.a[0].context, undefined)
+  assert.deepEqual(plain.contextBreakdown, first.contextBreakdown)
+
+  const read = () => facts.read({ changesOnly: true })
+  await appendFile(path, item({ type: 'function_call_output', call_id: 'c', output: '返回值' })
+    + reply('answer') + usage('r1') + usage('r2'))
+  const second = await read()
+  assert.equal(second.turnModelCalls.a.length, 1)
+  assert.equal(second.turnModelCalls.a[0].context.assistant, first.contextComposition.assistant)
+  assert.ok(second.turnModelCalls.a[0].context.tool > 0)
+  assert.equal(second.turnContexts, undefined)
+  const late = { ...user, id: 'other' }
+  await appendFile(path, event('task_started', { turn_id: 'b' }) + item(late)
+    + event('item_completed', { turn_id: 'b', item: { type: 'UserMessage', id: 'chat-u', content: [{ type: 'text', text: '问题' }] } })
+    + line('compacted', { replacement_history: [user, late, { type: 'compaction', encrypted_content: 'x'.repeat(121) }] }))
+  const compact = await read()
+  assert.equal(compact.contextComposition.inject, 11)
+  assert.equal(compact.contextComposition.tool, 0)
+  assert.deepEqual(compact.turnContexts.b, { turn: 2, compactions: [{ time: 1000, after: 0, retained: ['u', 'chat-u'] }] })
+  await appendFile(path, event('thread_rolled_back', { num_turns: 1 }))
+  const back = await read()
+  assert.deepEqual(back.contextComposition, second.contextComposition)
+  assert.deepEqual(back.turnContexts, { b: null })
+})
+
 test('模型响应以原生 ID 去重，嵌套执行按外层请求闭合，只补发变化后缀', async t => {
   const dir = await mkdtemp(join(process.cwd(), '.runtime', 'model-calls-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
