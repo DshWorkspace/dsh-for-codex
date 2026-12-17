@@ -141,7 +141,8 @@ function planItems(steps) {
 /** 计划提交成功后再替换清单。后台命令的启动回执与任务退出分别落盘。 */
 function projectTool(row, state, sessionId, emit) {
   const { toolCallId, title, rawInput } = state.calls.shift()
-  const status = row.status === 'DONE' ? 'completed' : row.status === 'RUNNING' ? 'in_progress' : 'failed'
+  const status = row.status === 'DONE' ? 'completed' : row.status === 'RUNNING' ? 'in_progress'
+    : row.status === 'CANCELED' ? 'cancelled' : 'failed'
   const result = { sessionUpdate: 'tool_call_update', toolCallId, status, rawOutput: row.content ?? row.error }
   if (title === 'update_steps' && status === 'completed') {
     const todos = planItems(rawInput?.steps)
@@ -165,8 +166,22 @@ function projectTool(row, state, sessionId, emit) {
 
 /** 只转换可展示的步骤。原生 USER_INPUT 的环境附录、系统提示和工具内嵌指令不作为用户消息。 */
 function projectStep(row, state, entries, sessionId) {
-  const { step_index: index, type, created_at: time, content, model } = row
+  const { step_index: index, type, content, model } = row
   const { calls, background } = state
+  let time = row.created_at
+  if (type === 'USER_INPUT' || type === 'PLANNER_RESPONSE') {
+    // 下一条输入确认上一轮已结束。同轮模型继续回复则说明只是个别步骤取消。
+    if (type === 'USER_INPUT' && state.cancelled) entries.push(state.cancelled)
+    state.cancelled = undefined
+  }
+  if (row.status === 'CANCELED' && (type === 'GENERIC' || type === 'PLANNER_RESPONSE')) {
+    // agy 的 created_at 是步骤开始时间。只读原生工具回执头，不能从命令输出推断取消。
+    if (type === 'GENERIC') {
+      const completed = /^Created At: \S+\r?\nCompleted At: (\S+)/.exec(content)?.[1]
+      if (Number.isFinite(Date.parse(completed))) time = completed
+    }
+    state.cancelled = replayEntry({ sessionUpdate: 'turn_completed', stopReason: 'cancelled' }, time)
+  }
   const emit = update => entries.push(replayEntry(update, time))
   function text(sessionUpdate, value) {
     if (typeof value === 'string' && value) emit({ sessionUpdate, content: { type: 'text', text: value },
@@ -213,9 +228,12 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
   // 其他 agy 进程可能把同一步数的摘要改写成完全空闲。原生后台任务的生命周期优先。
   if (!next?.stepCount || next.background.size) return next
   const idle = idleSummary(home, sessionId, next.stepCount)
-  if (idle == null) return next
-  const status = idle ? 'idle' : 'running'
-  return status === next.status ? next : { ...next, status }
+  const status = idle == null ? next.status : idle ? 'idle' : 'running'
+  if (next === previous && status === next.status) return next
+  // 摘要可被后来的运行信号纠正。临时补出的结束事件不写入下一次增量解析的前缀。
+  const openLog = next.openLog ?? next.log
+  if (status === 'idle' && next.cancelled) return { ...next, status, openLog, log: openLog.concat(next.cancelled) }
+  return status === next.status ? next : { ...next, status, log: openLog }
 }
 
 /** agy 会原地重写已落盘步骤，即使 inode 不变且文件变长也不能只看尾行。
@@ -239,7 +257,8 @@ async function readSteps(home, sessionId, previous, signal) {
   if (!append) hash = createHash('sha256')
   const extra = data.subarray(append ? offset : 0, end)
   const state = append ? { calls: previous.calls.slice(), background: new Map(previous.background),
-    awaitingReply: previous.awaitingReply, hasPlan: previous.hasPlan } : { calls: [], background: new Map() }
+    awaitingReply: previous.awaitingReply, hasPlan: previous.hasPlan, cancelled: previous.cancelled }
+    : { calls: [], background: new Map() }
   const entries = []
   let stepCount
   for (const line of extra.toString('utf8').split('\n')) {
@@ -248,7 +267,8 @@ async function readSteps(home, sessionId, previous, signal) {
     stepCount = row.step_index + 1
     projectStep(row, state, entries, sessionId)
   }
-  const log = append ? entries.length ? previous.log.concat(entries) : previous.log : entries
+  const prefix = previous?.openLog ?? previous?.log
+  const log = append ? entries.length ? prefix.concat(entries) : prefix : entries
   const tasks = Array.from(state.background, ([id, { command }]) => ({ kind: 'task', id, command, canStop: false }))
   const status = state.awaitingReply || tasks.length ? 'running' : 'idle'
   return { ...state, offset: end, digest: hash.update(extra).digest(), log, tasks, status, stepCount,

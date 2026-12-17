@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { appendFile, mkdir, mkdtemp, open, rename, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
@@ -189,6 +189,78 @@ test('agy 过期的空闲摘要不能结束新轮次，同步到当前步骤的�
   await appendFile(f.file, step(6, 'PLANNER_RESPONSE', 'finished'))
   await untilLog(f.record, () => f.record.snapshot.status === 'idle')
   assert.equal(f.record.snapshot.log.at(-1).update.content.text, 'finished')
+})
+
+test('agy 并行步骤被中断时按取消时间结束，续聊和重放保留原轮次的停止状态', async t => {
+  const f = await terminal(t)
+  using db = new DatabaseSync(join(f.transport.antigravityHome, 'conversation_summaries.db'))
+  db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, step_count INTEGER, status TEXT)')
+  const save = db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?)')
+  const created = '2026-12-17T23:13:45+08:00'
+  const stopped = '2026-12-17T23:15:34+08:00'
+  const cancelled = index => step(index, 'GENERIC', `Created At: ${created}\nCompleted At: ${stopped}\nStep was canceled`,
+    { status: 'CANCELED', created_at: created })
+  const project = createAcpEventProjector('agy', cwd)
+  let offset = 0
+  async function read(extra = '') {
+    if (extra) await appendFile(f.full, extra)
+    await f.history.read(f.record, t.signal)
+    const { log, status } = f.record.snapshot
+    const events = project(log, offset, status, new Map(), acpHistoryTurns(log))
+    offset = log.length
+    assert.deepEqual(events, projectAcpEvents(log, status, 'agy'))
+    return events.map(row => row.event)
+  }
+  save.run(sessionId, 4, 'CASCADE_RUN_STATUS_RUNNING')
+  const start = '2026-12-17T23:13:26+08:00'
+  const open = await read(step(0, 'USER_INPUT', 'go', { created_at: start })
+    + step(1, 'PLANNER_RESPONSE', undefined, { created_at: start,
+      tool_calls: [{ name: 'read_file' }, { name: 'run_command' }, { name: 'run_command' }] })
+    + step(2, 'GENERIC', 'ok', { created_at: created }) + cancelled(3))
+  assert.ok(!open.some(event => event.type === 'turn/end'))
+  save.run(sessionId, 5, 'CASCADE_RUN_STATUS_IDLE')
+  const closed = await read(cancelled(4))
+  const ends = events => events.filter(event => event.type === 'turn/end')
+    .map(event => [event.data.turn, event.data.reason.kind, event.time])
+  const expected = [[1, 'aborted', Date.parse(stopped)]]
+  assert.deepEqual(ends(closed), expected)
+  assert.deepEqual(closed.filter(event => event.type === 'tool/result' && event.data.message.isError)
+    .map(event => event.time), [Date.parse(stopped), Date.parse(stopped)])
+  const next = await read(step(5, 'USER_INPUT', 'continue', { created_at: '2026-12-17T23:17:55+08:00' }))
+  assert.deepEqual(ends(next), expected)
+  assert.equal(f.record.snapshot.status, 'running')
+  const fresh = await terminal(t)
+  await writeFile(fresh.full, await readFile(f.full))
+  await fresh.history.read(fresh.record, t.signal)
+  const { log, status } = fresh.record.snapshot
+  assert.deepEqual(projectAcpEvents(log, status, 'agy').map(row => row.event), next)
+})
+
+test('agy 单个工具取消后运行摘要和模型回复可撤销临时停止状态', async t => {
+  const f = await terminal(t)
+  using db = new DatabaseSync(join(f.transport.antigravityHome, 'conversation_summaries.db'))
+  db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, step_count INTEGER, status TEXT)')
+  const save = db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, 3, ?)')
+  const reasons = () => {
+    const { log, status } = f.record.snapshot
+    return projectAcpEvents(log, status, 'agy').filter(row => row.event.type === 'turn/end')
+      .map(row => row.event.data.reason.kind)
+  }
+  await writeFile(f.file, input(0, 'go') + step(1, 'PLANNER_RESPONSE', undefined, { tool_calls: [{ name: 'run_command' }] })
+    + step(2, 'GENERIC', 'Step was canceled', { status: 'CANCELED' }))
+  await f.history.read(f.record, t.signal)
+  assert.equal(f.record.snapshot.log.at(-1).update.status, 'cancelled')
+  assert.deepEqual(reasons(), [])
+  save.run(sessionId, 'CASCADE_RUN_STATUS_IDLE')
+  await f.history.read(f.record, t.signal)
+  assert.deepEqual(reasons(), ['aborted'])
+  assert.equal(f.record.snapshot.log.at(-1).time, 1700000002000)
+  save.run(sessionId, 'CASCADE_RUN_STATUS_RUNNING')
+  await f.history.read(f.record, t.signal)
+  assert.deepEqual(reasons(), [])
+  await appendFile(f.file, step(3, 'PLANNER_RESPONSE', 'done'))
+  await f.history.read(f.record, t.signal)
+  assert.deepEqual(reasons(), ['completed'])
 })
 
 test('agy 只把成功写入的步骤交给计划面板，保留并行进度，下一轮清空', async t => {
