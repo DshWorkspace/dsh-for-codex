@@ -22,10 +22,6 @@ import { projectAsyncQuestions, projectNativeQuestions } from './native-question
 const emptyProjection = { getSnapshot: () => undefined, subscribe: () => () => {} }
 const emptyTrajectory = trajectoryCoordinates([])
 
-function questionItem(item) {
-  return item?.type === 'userMessage' || (item?.type === 'agentMessage' && item.questions?.length)
-}
-
 function pageBounds(entry) {
   return entry && { beforeSeq: entry.event.seq, beforeTurn: entry.event.data.turn }
 }
@@ -111,6 +107,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   const liveTurns = new Map()
   const rollout = createRolloutProjection(rowsById, transcript, renderTurn, publish, modelCallHeaders, modelCalls)
   const pendingQuestionReplies = new Map()
+  let publishedReplies = transcript.questionHistory
   let windowEntries = []
   let appendedEntries = []
   let rebuildWindow = false
@@ -139,6 +136,20 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
 
   function publish(prepended) {
     scheduleHistoryDetails()
+    const replies = transcript.questionHistory
+    if (publishedReplies !== replies) {
+      // 原题可能在更早的分页或轮内详情里。只重放选项发生变化的已发布答复轮次。
+      const refresh = new Set()
+      const settled = []
+      for (const [item, reply] of replies) {
+        const previous = publishedReplies.get(item)
+        if (previous && JSON.stringify(previous.questions) !== JSON.stringify(reply.questions)) refresh.add(reply.turnId)
+        settled.push({ callId: item.id, answers: reply.answers })
+      }
+      for (const id of refresh) renderTurn(transcript.getTurn(id))
+      publishedReplies = replies
+      userQuestions.set({ active: userQuestions.getSnapshot().active, settled })
+    }
     const previous = events.getSnapshot()
     const hasMore = Boolean(nextCursor)
     if (!rebuildWindow && !appendedEntries.length && !prepended?.length && previous.hasMore === hasMore) return
@@ -270,7 +281,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
 
   function projectionOptions(bounds) {
     return { provider: thread.modelProvider, createdAt: thread.createdAt, attachments,
-      ...rollout.options, liveTurns, fileThreadId: thread.id, ...bounds }
+      ...rollout.options, liveTurns, questionHistory: transcript.questionHistory, fileThreadId: thread.id, ...bounds }
   }
 
   function addOlderPage(page, images) {
@@ -317,7 +328,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   async function updateTurn(turn, updates = turn.items ?? [], prefixIds, lifetime = signal) {
     const merged = transcript.reconcile(turn, withQuestionReplies(turn.id, updates), prefixIds)
     if (!merged) return
-    const { turn: next, firstChanged, changes, rollback } = merged
+    const { turn: next, firstChanged, changes, questionsChanged, rollback } = merged
     let rollbackAttachments
     try {
       const items = changes.flatMap(({ item }) => item.type === 'userMessage' ? [item] : [])
@@ -336,9 +347,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       throw error
     }
     pendingQuestionReplies.delete(next.id)
-    if (asyncQuestionInputs?.turnId === next.id && changes.some(({ item, previous }) => questionItem(item) || questionItem(previous))) {
-      asyncQuestionInputs = undefined
-    }
+    if (asyncQuestionInputs?.turnId === next.id && questionsChanged) asyncQuestionInputs = undefined
   }
 
   function receiveText(frame) {
@@ -564,7 +573,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     const requests = [...liveQuestions, ...asyncQuestions]
     if (JSON.stringify(requests) === JSON.stringify(codexQuestions.getSnapshot())) return
     codexQuestions.set(requests)
-    userQuestions.set(projectNativeQuestions(requests))
+    userQuestions.set(projectNativeQuestions(requests, userQuestions.getSnapshot().settled))
   }
 
   function publishThreadSummary(summary) {

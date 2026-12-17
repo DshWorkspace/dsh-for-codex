@@ -27,9 +27,11 @@ const hook = registerHooks({
   resolve(specifier, context, next) {
     if (specifier === '@deepseek-ai/dsh-client-store') return { shortCircuit: true, url: storeModule }
     if (specifier === './live-watch.js' || specifier === '../live-watch.js') return { shortCircuit: true, url: liveWatchModule }
+    if (specifier === '../components/ToolRow.tsx') return { shortCircuit: true, url: 'data:text/javascript,export const ToolRow = null' }
     const source = {
       '@deepseek-ai/dsh-client-ui-primitives': `export const Button = null, DisclosureRow = null, IconApiOutlineMedium = null,
         IconChevronDownOutlineRegular = null, IconQuestionOutlineRegular = null, IconRefreshOutlineRegular = null,
+        InspectButton = null, TextShimmer = null,
         InlineEditor = null, Modal = null, Tag = null, Toast = null, IconCheckOutlineRegular = null,
         IconChevronUpOutlineRegular = null, IconCloseOutlineRegular = null, FileTypeIcon = null, fileSizeText = null,
         IconEditOutlineRegular = null, IconQueueOutlineRegular = null, IconSendOutlineRegular = null,
@@ -62,6 +64,8 @@ const { installWorkspaceLinks } = await import('../src/client/native-dsh/workspa
 const { installWorkspacePreview } = await import('../src/client/native-dsh/workspace-preview.js')
 const { installComposer } = await import('../src/client/native-dsh/composer.jsx')
 const { installCodexQuestions } = await import('../src/client/native-dsh/question-ui.jsx')
+const { AskQuestionRow } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/toolviews/ask-question-row.tsx')
+const { toolDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/tool.ts')
 const { installCodexMcpSettings } = await import('../src/client/native-dsh/codex-mcp-settings.jsx')
 const { SubagentReadOnlyComposer } = await import('@deepseek-ai/dsh-client-ui-subagent/src/client/SubagentReadOnlyComposer.tsx')
 const { zh: subagentCopy } = await import('@deepseek-ai/dsh-client-ui-subagent/src/client/locales.ts')
@@ -1578,6 +1582,45 @@ test('异步问答随当前轮次的原生条目弹出，即使没有等待状�
   assert.deepEqual(displayed(), [])
 })
 
+test('补页读到原题后更新已显示的答复和只读面板，回退后不残留已答记录', async t => {
+  const source = mockTransport(t)
+  const history = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const emit = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const snapshot = () => history.events.getSnapshot()
+  const settled = () => history.session.projections.faceOf('userQuestions').getSnapshot().settled
+  const reply = { questionItemId: '["request_user_input_async","source",0]', question: '部署到哪里？', answer: '测试' }
+  const text = `<send_user_message_question_reply>${JSON.stringify(reply)}</send_user_message_question_reply>`
+  const saved = turn('later', 'completed', [{ type: 'userMessage', id: 'reply', content: [{ type: 'text', text }] }])
+  const original = turn('earlier', 'completed', [{ type: 'agentMessage', id: 'source',
+    questions: [{ title: reply.question, options: ['测试', '生产'] }] }])
+  await emit({ type: 'snapshot', page: { data: [saved], nextCursor: 'older' }, mode: 'history' })
+  const call = () => snapshot().entries.find(({ event }) => event.type === 'tool/call').event
+  const before = call()
+  assert.equal(JSON.parse(before.data.arguments).questions[0].options, undefined)
+  globalThis.fetch = async () => Response.json({ data: [original], nextCursor: null })
+  await history.session.loadOlder()
+  assert.equal(call().seq, before.seq)
+  assert.deepEqual(JSON.parse(call().data.arguments).questions[0].options, [{ label: '测试' }, { label: '生产' }])
+  assert.equal(snapshot().change.kind, 'replace')
+  assert.deepEqual(settled(), [{ callId: 'reply', answers: [{ id: '0', selected: ['测试'] }] }])
+
+  // 原生工具行只为能配对的已答记录提供「查看回答」。检查面板实际收到的选项和选中值。
+  const result = snapshot().entries.find(({ event }) => event.type === 'tool/result').event
+  const state = toolDefinition.start({}, { event: call() })
+  const { root } = toolDefinition.update({ state }, { event: result })
+  let record
+  const row = AskQuestionRow({ callId: root.callId, toolName: root.name, block: root, t: key => key,
+    useProjection: (key, select) => select(history.session.projections.faceOf(key).getSnapshot()),
+    reviewPanel(id, data) { assert.equal(id, 'reply'); record = data; return true },
+  })
+  assert.equal(row.props.panelLabel, 'ask.review')
+  row.props.openPanel()
+  assert.deepEqual(record.questions[0].options, [{ label: '测试' }, { label: '生产' }])
+  assert.deepEqual(record.answers, settled()[0].answers)
+  await emit({ type: 'snapshot', page: { data: [original] }, replace: true, mode: 'history' })
+  assert.deepEqual(settled(), [])
+})
+
 test('问答面板提交后立即显示答案，原生异步历史接手，实时答复保留遮罩', async t => {
   const source = mockTransport(t)
   const ctx = { effect: install => t.after(install()) }
@@ -1632,6 +1675,9 @@ test('问答面板提交后立即显示答案，原生异步历史接手，实�
   assert.deepEqual(echoes(), [])
   const answers = () => history.events.getSnapshot().entries.filter(({ event }) => event.type === 'tool/result' && event.data.meta?.codexQuestionReply)
   assert.equal(answers().length, 1)
+  const review = session.projections.faceOf('userQuestions').getSnapshot().settled
+  assert.deepEqual(review, [{ callId: 'saved-answer', answers: [{ id: '0', selected: ['测试环境'] }] }])
+  assert.deepEqual(JSON.parse(answers()[0].event.data.message.content[0].text).answers, review[0].answers)
 
   await emit({ type: 'questions', requests: [{ requestId: 1, itemId: 'native', turnId: 'current',
     questions: [{ id: 'token', question: '输入令牌', isSecret: true }] }] })

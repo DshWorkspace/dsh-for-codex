@@ -1,9 +1,9 @@
 import { inlineAttachmentId } from './attachments.js'
-import { cancelledToolId, projectQuestionReply, projectTool, questionReplyContent } from './tools.js'
+import { cancelledToolId, projectQuestionReply, projectTool } from './tools.js'
+import { projectQuestionHistory, questionReplyContent, turnQuestions } from './questions.js'
 import { projectFileLinks } from './file-links.js'
 import { projectVisualizeReferences } from './visualize.js'
 import { subagentActivityEvent, subagentActivityKinds } from './subagent-activity.js'
-import { questionReplies } from '../../shared/question-replies.js'
 import { goalCommandObjective } from '../../shared/user-input.js'
 import { fileAttachmentOf, splitFileAttachmentInput } from '../../shared/file-attachments.js'
 import { displayThreadReferenceText } from '../../shared/thread-references.js'
@@ -183,6 +183,7 @@ function mergeCancelledToolCalls(items, cancelled, firstChanged, previous) {
 function turnEvents(turn, number, {
   provider = 'codex', model = '', createdAt, attachments, cancelledToolCalls, turnWorkingDirectories, turnImageViews,
   goalInputs, goalCompletions, renderMarkdown = renderChatMarkdown, liveTurns, fileThreadId, previews,
+  questionHistory = projectQuestionHistory([turnQuestions(turn)]),
 }, firstChanged = 0) {
   const source = { kind: 'model', provider, model }
   const cancelled = cancelledToolCalls?.get(turn.id)
@@ -268,7 +269,7 @@ function turnEvents(turn, number, {
     const isSubagentActivity = item.type === 'subAgentActivity'
     if (isSubagentActivity && !subagentActivityKinds.includes(item.kind)) return
     const isUser = item.type === 'userMessage'
-    const replies = isUser ? questionReplies(item.content) : undefined
+    const replies = isUser ? questionHistory.get(item) : undefined
     const reviewPhase = item.type === 'enteredReviewMode' ? 'commentary' : item.type === 'exitedReviewMode' ? 'final_answer' : undefined
     const isAssistant = item.type === 'agentMessage' || item.type === 'reasoning' || item.type === 'plan' || reviewPhase != null
     const block = isAssistant ? assistantBlock(item, cwd, renderMarkdown) : undefined
@@ -415,6 +416,7 @@ export function projectCodexTurns(turns, {
   ...options
 } = {}) {
   const firstTurn = beforeTurn - turns.length
+  options.questionHistory ??= projectQuestionHistory(turns.map(turnQuestions))
   const events = turns.flatMap((turn, index) => turnEvents(turn, firstTurn + index, options).events)
   return eventEntries(events, firstSeq ?? beforeSeq - events.length)
 }

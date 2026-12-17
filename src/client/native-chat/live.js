@@ -1,3 +1,5 @@
+import { projectQuestionHistory, questionItem, turnQuestions } from './questions.js'
+
 function isSettled(status) {
   return status === 'completed' || status === 'failed' || status === 'interrupted' || status === 'declined'
 }
@@ -17,6 +19,7 @@ function itemIsOlder(previous, item) {
 export function createLiveTranscript() {
   const byId = new Map()
   const previews = new Map()
+  let questionHistory
 
   /** 文字可能先于轮首记录到达。只缓存预览，直到历史确认轮次后才允许投影和交互。 */
   function receiveText({ turnId, itemId, startedAtMs, text, delta }) {
@@ -73,6 +76,7 @@ export function createLiveTranscript() {
       if (pending) previews.set(turn.id, pending)
       if (record) byId.set(turn.id, record)
       else byId.delete(turn.id)
+      questionHistory = undefined
     }
 
     let firstChanged = Infinity
@@ -105,8 +109,18 @@ export function createLiveTranscript() {
         if (remaining?.size) previews.set(turn.id, remaining)
         else previews.delete(turn.id)
       }
-      byId.set(turn.id, { turn: merged, ids: orderedIds })
-      return { turn: merged, firstChanged, changes: [...changes].map(([index, previous]) => ({ item: items[index], previous })), rollback }
+      const changed = [...changes].map(([index, previous]) => ({ item: items[index], previous }))
+      let questions = record?.questions
+      const questionsChanged = changed.some(({ item, previous }) => questionItem(item) || questionItem(previous))
+      if (questionsChanged) {
+        const records = turnQuestions(merged)
+        if (questions || records.length) {
+          questions = records.length ? records : undefined
+          questionHistory = undefined
+        }
+      }
+      byId.set(turn.id, { turn: merged, ids: orderedIds, questions })
+      return { turn: merged, firstChanged, changes: changed, questionsChanged, rollback }
     } catch (error) {
       rollback()
       throw error
@@ -116,9 +130,13 @@ export function createLiveTranscript() {
   return {
     reconcile,
     getTurn: id => byId.get(id)?.turn,
+    get questionHistory() {
+      return questionHistory ??= projectQuestionHistory([...byId.values()].map(record => record.questions).filter(Boolean))
+    },
     receiveText, clearPreviews,
     previewsFor: id => previews.get(id)?.values(),
     forgetTurn(id) {
+      if (byId.get(id)?.questions) questionHistory = undefined
       previews.delete(id)
       byId.delete(id)
     },

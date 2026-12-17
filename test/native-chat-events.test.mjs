@@ -167,11 +167,34 @@ test('将 Codex 原生提问与后续问答交给 DSH 渲染，保留普通输�
   assert.equal(result.data.meta.codexQuestionReply, true)
   const { questions } = JSON.parse(call.data.arguments)
   assert.deepEqual(questions.map(question => question.question), [reply.question, second.question])
+  assert.deepEqual(questions[0].options, [{ label: '测试环境' }, { label: '正式环境' }])
+  assert.equal(questions[1].options, undefined)
   assert.deepEqual(JSON.parse(result.data.message.content[0].text), { answers: [
-    { id: questions[0].id, selected: [], custom: reply.answer },
+    { id: questions[0].id, selected: [reply.answer] },
     { id: questions[1].id, selected: [], custom: second.answer },
   ] })
   assert.deepEqual(types(entries, 'user/message').map(({ data }) => data.id), ['ordinary-user'])
+})
+
+test('部分答复按原题序号关联选项，同名题目、自由输入和旧版条目 ID 各自保留', () => {
+  const entries = projectCodexTurns([turn('partial', [
+    { id: 'set', type: 'agentMessage', questions: [
+      { title: '环境？', options: ['本地'] }, { title: '环境？', options: ['测试', '生产'] },
+    ] },
+    { id: 'legacy', type: 'agentMessage', questions: [{ title: '环境？', options: ['本地'] }] },
+    { id: 'reply', type: 'userMessage', content: [{ type: 'text', text: replyEnvelope([
+      { questionItemId: '["request_user_input_async","set",1]', question: '环境？', answer: '本地' },
+      { questionItemId: 'legacy', question: '环境？', answer: '本地' },
+      { questionItemId: 'missing', question: '环境？', answer: '测试' },
+    ]) }] },
+  ])])
+  const { questions } = JSON.parse(types(entries, 'tool/call')[0].data.arguments)
+  assert.deepEqual(questions.map(item => item.options), [
+    [{ label: '测试' }, { label: '生产' }], [{ label: '本地' }], undefined,
+  ])
+  assert.deepEqual(JSON.parse(types(entries, 'tool/result')[0].data.message.content[0].text).answers, [
+    { id: '0', selected: [], custom: '本地' }, { id: '1', selected: ['本地'] }, { id: '2', selected: [], custom: '测试' },
+  ])
 })
 
 test('单条旧版问答可独立显示，问题没有附带自然语言正文时仍会显示', () => {

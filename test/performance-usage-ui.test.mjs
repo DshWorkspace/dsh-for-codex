@@ -153,6 +153,20 @@ test('统计表逐次归属并行和跨响应的工具，整轮与会话合计�
   assert.doesNotMatch(legacy.slice(2).join(' '), /模型调用 #/)
 })
 
+test('统计明细的工具参数保留全部预设回答，工具结果只记录实际答复', () => {
+  const reply = { questionItemId: '["request_user_input_async","source",0]', question: '环境？', answer: '其他环境' }
+  const text = `<send_user_message_question_reply>${JSON.stringify(reply)}</send_user_message_question_reply>`
+  const entries = projectCodexTurns([{ id: 't', status: 'completed', items: [
+    { id: 'source', type: 'agentMessage', questions: [{ title: reply.question, options: ['测试', '生产'] }] },
+    { id: 'reply', type: 'userMessage', content: [{ type: 'text', text }] },
+  ] }])
+  const [row] = createStatsRows()({ entries }, { turns: [] }).turns
+  const [call] = row.steps.flatMap(step => step.calls)
+  assert.equal(call.name, 'ask_user_question')
+  assert.deepEqual(JSON.parse(call.args).questions[0].options, [{ label: '测试' }, { label: '生产' }])
+  assert.deepEqual(JSON.parse(call.text).answers, [{ id: '0', selected: [], custom: reply.answer }])
+})
+
 test('迟到的工具归属与计时只更新所属轮，缺失和倒置的区间不能计为零', () => {
   const project = createStatsRows()
   const entries = projectCodexTurns([

@@ -1,10 +1,11 @@
-import { answeredAsyncQuestions, asyncQuestionItemId } from '../../shared/question-replies.js'
+import { answeredAsyncQuestions } from '../../shared/question-replies.js'
+import { asyncQuestionItems } from '../native-chat/questions.js'
 
 const empty = { active: [], settled: [] }
 const otherLabel = 'None of the above'
 
 /** 仅把 Codex 此刻仍可回答的请求交给 DSH 的原生问答卡。 */
-export function projectNativeQuestions(requests) {
+export function projectNativeQuestions(requests, settled = []) {
   const active = requests.filter(({ questions }) => questions.length > 0).map(({ itemId, questions }) => ({
     callId: itemId,
     // RC2 的远程应答通道从 continued 投影创建卡片。等待文案使用原生请求的实际状态。
@@ -13,7 +14,7 @@ export function projectNativeQuestions(requests) {
       id, ...(header && { header }), question, ...(options?.length && { options }),
     })),
   }))
-  return active.length ? { active, settled: [] } : empty
+  return active.length || settled.length ? { active, settled } : empty
 }
 
 /** 异步问题随原生消息落盘。即使后面还有工具或正文，仍属于同一轮的待回答问题。 */
@@ -27,10 +28,7 @@ export function projectAsyncQuestions(turn, queued) {
   for (const item of items) {
     if (item.type !== 'agentMessage' || !item.questions?.length || answered.has(item.id)) continue
     // 较旧的桌面客户端使用条目 ID。较新的答复分别包含每道题目的 ID。
-    const questions = item.questions.flatMap(({ title, options }, index) => {
-      const id = asyncQuestionItemId(item.id, index)
-      return answered.has(id) ? [] : [{ id, index, question: title, options: options?.map(label => ({ label })) }]
-    })
+    const questions = asyncQuestionItems(item).filter(({ id }) => !answered.has(id))
     if (questions.length) requests.push({ kind: 'async', itemId: item.id, turnId: turn.id, questions })
   }
   return requests
