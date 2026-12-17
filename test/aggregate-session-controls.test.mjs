@@ -28,7 +28,7 @@ const hook = registerHooks({
       'react/jsx-runtime': 'export const Fragment = Symbol(), jsx = (type, props) => ({ type, props }), jsxs = jsx',
       'react-dom': 'export const createPortal = null',
       '@deepseek-ai/dsh-client-ui-primitives': 'export const Toast = null, Button = null, IconChevronDownOutlineRegular = null, Menu = null',
-      './source-brand.jsx': 'export const SourceMark = null',
+      './source-brand.jsx': 'export const SourceMark = null, sourceArtwork = () => undefined',
       './stats-view.jsx': 'export const statsLabels = {}; export function CodexStats() {}',
       './model-default-settings.jsx': 'export function installModelDefaultSettings() {}',
       './codex-settings.jsx': "export const codexSettingsItem = 'settings.codex.item'",
@@ -48,12 +48,59 @@ const { installModelPicker } = await import('../src/client/native-dsh/model-pick
 const { installPermissions } = await import('../src/client/native-dsh/permissions.js')
 const { installAcpPermissionPicker } = await import('../src/client/native-acp/permissions.jsx')
 const { installTurnViews } = await import('../src/client/native-dsh/turn-views.jsx')
-const { withWorkspaceSourceMenu } = await import('../src/client/native-dsh/harness-picker.jsx')
+const { syncSessionSourceMarks, withWorkspaceSourceMenu } = await import('../src/client/native-dsh/harness-picker.jsx')
 hook.deregister()
 const { createSnapshotStore } = await import(storeModule)
 
 const rawId = 'same'
 const displayId = 'codex:same'
+
+function sessionRow(group, id, source) {
+  const attrs = new Map()
+  const mark = source && {
+    dataset: { harnessSource: source },
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: name => attrs.delete(name),
+    hasAttribute: name => attrs.has(name),
+  }
+  return {
+    dataset: { rowKey: 'session:' + id },
+    // 原生 HoverCard 为每个会话生成独立的包裹元素。
+    parentElement: { parentElement: group },
+    querySelector: () => mark,
+    visible: () => mark && attrs.get('display') !== 'none',
+  }
+}
+
+test('角标按工作区内当前可见的连续来源去重，筛选和拖动后恢复新的段首', () => {
+  const a = sessionRow('one', 'codex:a', 'codex')
+  const b = sessionRow('one', 'codex:b', 'codex')
+  const c = sessionRow('one', 'c', 'dsh')
+  const d = sessionRow('one', 'codex:d', 'codex')
+  const e = sessionRow('two', 'codex:e', 'codex')
+  function visible(...rows) {
+    syncSessionSourceMarks(rows)
+    return rows.filter(row => row.visible()).map(row => row.dataset.rowKey)
+  }
+  assert.deepEqual(visible(a, b, c, d, e), ['session:codex:a', 'session:c', 'session:codex:d', 'session:codex:e'])
+  assert.deepEqual(visible(a, b, d, e), ['session:codex:a', 'session:codex:e'])
+  assert.deepEqual(visible(b, a, c, d, e), ['session:codex:b', 'session:c', 'session:codex:d', 'session:codex:e'])
+})
+
+test('首行状态占位时顺延角标，中间不同来源的状态行仍分段，草稿切换后重新判定', () => {
+  const draft = sessionRow('flat', 'draft', 'codex')
+  const busy = sessionRow('flat', 'codex:running')
+  const first = sessionRow('flat', 'codex:first', 'codex')
+  const clock = sessionRow('flat', 'agent:clock')
+  const last = sessionRow('flat', 'codex:last', 'codex')
+  const sources = new Map([['codex:running', { id: 'codex' }], ['agent:clock', { id: 'agent' }]])
+  const sync = () => syncSessionSourceMarks([draft, busy, first, clock, last], id => sources.get(id))
+  sync()
+  assert.deepEqual([draft.visible(), first.visible(), last.visible()], [true, false, true])
+  draft.querySelector().dataset.harnessSource = 'agent'
+  sync()
+  assert.deepEqual([draft.visible(), first.visible(), last.visible()], [true, true, true])
+})
 
 test('工作区新建菜单保持触发行的操作区可见，关闭后仍跟随原生菜单', () => {
   const Browser = withWorkspaceSourceMenu('workspace', { getSnapshot: () => null })

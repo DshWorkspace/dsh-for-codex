@@ -5,10 +5,13 @@ import { Button, IconChevronDownOutlineRegular, Menu } from '@deepseek-ai/dsh-cl
 import { selectSessionScheduleFacts } from '../../../forks/dsh-schedule-for-codex/client/session-schedule-state.ts'
 import { createAggregateDraftPicker, installDraftWorkspaceNavigation } from './aggregate-draft-picker.js'
 import { adaptChildren } from './element-tree.js'
-import { SourceMark } from './source-brand.jsx'
+import { SourceMark, sourceArtwork } from './source-brand.jsx'
 
 const newSession = 'sidebar.session.action'
 const rowSource = 'sidebar.session.row.leading'
+const rowHover = 'sidebar.session.row.hover'
+const sessionRow = '[data-row-key^="session:"]'
+const sourceMark = '[data-harness-source]'
 const heroSource = 'conversation.hero.agentPreset'
 const heroMark = 'conversation.hero.brand.mark'
 const contextIcon = 'contextMenu.icon'
@@ -63,6 +66,17 @@ function DraftSourceSeat({ sessionId, useSessionRetainInfo, picker, choose, t })
     open={open} onClose={() => setOpen(false)} anchor={anchor} />
 }
 
+/** 原生行首居中放置图稿。只移动 SVG，标题和状态点仍使用原生坐标。 */
+function RowSourceMark({ source }) {
+  const asset = sourceArtwork(source)?.icon
+  return <svg width={12} height={12} transform="translate(6 -6)" role="img" aria-label={source.name}>
+    <title>{source.name}</title>
+    <g data-harness-source={source.id} aria-hidden="true">
+      {asset ? <image href={asset} width={12} height={12} /> : <SourceMark source={source} size={12} />}
+    </g>
+  </svg>
+}
+
 function HarnessSourceIcon({ picker, sessionId, useClockCatalog }) {
   const clock = useClockCatalog(catalog => catalog)
   const hasClock = useSyncExternalStore(clock.subscribe, () => {
@@ -70,33 +84,71 @@ function HarnessSourceIcon({ picker, sessionId, useClockCatalog }) {
     return snapshot !== null && selectSessionScheduleFacts(snapshot, sessionId).hasActive
   })
   const source = useSyncExternalStore(picker.subscribe, () => picker.sourceForSession(sessionId))
-  return !hasClock && source ? <SourceMark source={source} size={16} /> : null
+  return !hasClock && source ? <RowSourceMark source={source} /> : null
 }
 
-function DraftRowMark({ picker, boundary }) {
+function SourceHover({ picker, sessionId }) {
+  const source = useSyncExternalStore(picker.subscribe, () => picker.sourceForSession(sessionId))
+  return source && <span>{source.name}</span>
+}
+
+/** 按 DSH 最终显示顺序去重，避免重做筛选、置顶、拖动和嵌套工作区的排序。 */
+export function syncSessionSourceMarks(rows, sourceForSession) {
+  let group, previous
+  let marked = false
+  for (const row of rows) {
+    const mark = row.querySelector(sourceMark)
+    // 状态占位的行也能切换来源，但不会消耗本段的第一个可用位置。
+    const source = mark?.dataset.harnessSource ?? sourceForSession(row.dataset.rowKey.slice('session:'.length))?.id
+    // 每行都有独立的 HoverCard，外层才是该工作区的分区或平铺列表。
+    const section = row.parentElement.parentElement
+    if (group !== section || previous !== source) {
+      group = section
+      previous = source
+      marked = false
+    }
+    if (!mark) continue
+    // 仅省略图稿，保留每行的无障碍来源名称。
+    if (!marked) mark.removeAttribute('display')
+    else if (!mark.hasAttribute('display')) mark.setAttribute('display', 'none')
+    marked = true
+  }
+}
+
+// 悬停操作区和标题内容的变化不影响来源顺序，避免反复遍历整个侧栏。
+function affectsRowMarks(record) {
+  const selector = `${sessionRow},${sourceMark}`
+  const matches = node => node.nodeType === 1 && (node.matches(selector) || node.querySelector(selector))
+  return record.type === 'attributes' || Array.prototype.some.call(record.addedNodes, matches)
+    || Array.prototype.some.call(record.removedNodes, matches)
+}
+
+function WorkspaceRowMarks({ picker, boundary }) {
   const sessionId = useSyncExternalStore(picker.subscribe, picker.getBlankSessionId)
   const source = useSyncExternalStore(picker.subscribe, picker.getSnapshot)
   const [slot, setSlot] = useState(null)
   useLayoutEffect(() => {
     const sidebar = boundary.current?.parentElement
-    if (!sidebar || !sessionId) return
+    if (!sidebar) return
     // 原生空草稿行保留图标位，却不调用行首插槽。把预览挂在这个空位上。
-    const selector = `[data-row-key="${CSS.escape(`session:${sessionId}`)}"] > span:first-child`
+    const selector = sessionId && `[data-row-key="${CSS.escape(`session:${sessionId}`)}"] > span:first-child`
     let previousCell
     function sync() {
+      syncSessionSourceMarks(sidebar.querySelectorAll(sessionRow), picker.sourceForSession)
+      if (!selector) return
       const cell = sidebar.querySelector(selector)
       // Portal 的插入本身也会触发观察者。只在原生行的图标位发生替换时更新。
       if (cell === previousCell) return
       previousCell = cell
       setSlot(cell?.childElementCount === 0 ? { sessionId, cell } : null)
     }
-    const observer = new MutationObserver(sync)
-    observer.observe(sidebar, { childList: true, subtree: true })
+    const observer = new MutationObserver(records => { if (records.some(affectsRowMarks)) sync() })
+    observer.observe(sidebar, { childList: true, subtree: true, attributeFilter: ['data-harness-source'] })
     sync()
     return () => observer.disconnect()
-  }, [boundary, sessionId])
+  }, [boundary, picker, sessionId])
   return source && slot && slot.sessionId === sessionId
-    ? createPortal(<SourceMark source={source} size={16} />, slot.cell) : null
+    ? createPortal(<RowSourceMark source={source} />, slot.cell) : null
 }
 
 /** 从工作区行原生动作的捕获阶段打开菜单，沿用该行布局和菜单打开状态。 */
@@ -165,7 +217,7 @@ export function withWorkspaceSourceMenu(Native, picker) {
           props.actions.setGroupExpanded(workspaceId, true)
           picker.start(props, id, workspaceId)
         }} />
-      <DraftRowMark picker={picker} boundary={boundary} />
+      <WorkspaceRowMarks picker={picker} boundary={boundary} />
     </>
   }
 }
@@ -240,5 +292,8 @@ export function installHarnessPicker(ctx, sources, combined) {
     id: 'harness-session-source-icon',
     inject: () => ({ picker, hooks: { clockCatalog } }),
   }, HarnessSourceIcon))
+  ctx.slots.inject(rowHover, () => ctx.slots.register({
+    name: rowHover, id: 'harness-session-source-name', inject: () => ({ picker }),
+  }, SourceHover))
   return picker
 }
