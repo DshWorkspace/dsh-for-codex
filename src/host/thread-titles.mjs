@@ -1,9 +1,9 @@
-import { EventEmitter, once } from 'node:events'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { defaultTitleEffort, defaultTitleModel } from '../shared/thread-title-settings.js'
 import { codexSqliteHome, CodexRpcError, openCodexReader, withCodexReader } from './app-server.mjs'
 import { createCodexCapabilityRoute, invalidCapabilityRequest, requiredValue } from './codex-capability-route.mjs'
+import { runEphemeralStructured } from './codex-ephemeral.mjs'
 import { createDefaultPreference } from './default-preference.mjs'
 import { watchNativeHistory } from './history-watch.mjs'
 import { readLatestTurn } from './live-history.mjs'
@@ -12,28 +12,12 @@ import { watchConversationQueue } from './queue-watch.mjs'
 import { createThreadTitleHistory } from './thread-title-history.mjs'
 import { createThreadTitleUpdates, readFirstTitleMessage, readTitleContext, readTitleEvidence } from './thread-title-updates.mjs'
 
-const readOnly = ':read-only'
 const booleanSettings = ['useDshTitleService', 'follow', 'showHistory', 'restoreOnFork', 'restoreManualOnFork']
 const titleLength = 36
 const titleProperty = { type: 'string', minLength: 1, maxLength: titleLength }
 const titleSchema = {
   type: 'object', properties: { title: titleProperty },
   required: ['title'], additionalProperties: false,
-}
-// 与 Codex TUI 的临时标题会话一致。首条消息属于不可信文本，生成轮次无需访问工具或工作区。
-const disabledFeatures = [
-  'apps', 'code_mode', 'code_mode_only', 'context_management', 'current_time_reminder', 'deferred_executor',
-  'enable_fanout', 'goals', 'hooks', 'image_generation', 'memories', 'multi_agent', 'multi_agent_v2', 'plugins',
-  'request_permissions_tool', 'shell_snapshot', 'shell_tool', 'standalone_web_search', 'token_budget',
-  'tool_suggest', 'unified_exec', 'view_image',
-]
-const disabledConfig = {
-  ...Object.fromEntries(disabledFeatures.map(name => [`features.${name}`, false])),
-  'cloud.skills.enabled': false,
-  'skills.include_instructions': false,
-  'tools.experimental_request_user_input.enabled': false,
-  'tools.update_plan.enabled': false,
-  web_search: 'disabled',
 }
 
 function supportsTitle(thread) {
@@ -174,59 +158,21 @@ function normalizeTitle(title) {
 }
 
 async function generateTitle(socketPath, thread, selection, prompt, ownerSignal, beforeRequest) {
-  const events = new EventEmitter()
-  let threadId, turnId, completed, answer
-  // 保留连接到清理完成。即使 Host 停止，也要尝试中断独立轮次并解除订阅。
-  const connection = await openCodexReader(socketPath, AbortSignal.timeout(90_000), ({ id, method, params }) => {
-    if (id !== undefined || !threadId || params?.threadId !== threadId) return
-    if (method === 'item/completed' && params.item.type === 'agentMessage' && params.item.phase !== 'commentary') {
-      answer = params.item.text
-    } else if (method === 'turn/completed') {
-      completed = params.turn
-      events.emit('completed', completed)
-    }
-  })
-  const request = connection.request
-  try {
-    const chosen = await chooseTitleModel(request, thread, selection)
-    if (!chosen) return
-    const { model, provider, reasoningEffort } = chosen
-    const { config } = await request('config/read', { cwd: thread.cwd, includeLayers: false })
-    ownerSignal?.throwIfAborted()
-    if (!config) return
-    const mcp_servers = Object.fromEntries(Object.keys(config.mcp_servers ?? {}).map(name => [name, { enabled: false }]))
-    const started = await request('thread/start', {
-      cwd: thread.cwd, model, modelProvider: provider, ephemeral: true, threadSource: 'thread_title',
-      permissions: readOnly, approvalPolicy: 'never', runtimeWorkspaceRoots: [], environments: [], dynamicTools: [],
-      selectedCapabilityRoots: [], config: { ...disabledConfig, mcp_servers },
-    })
-    threadId = started.thread.id
-    if (!started.thread.ephemeral || started.sandbox?.type !== 'readOnly' || started.approvalPolicy !== 'never') return
-    if ((started.model && started.model !== model) || (started.modelProvider && started.modelProvider !== provider)) return
-    ownerSignal?.throwIfAborted()
-    if (beforeRequest) await beforeRequest()
-    ownerSignal?.throwIfAborted()
-    const { turn } = await request('turn/start', {
-      threadId, input: [{ type: 'text', text: prompt, text_elements: [] }],
-      permissions: readOnly, runtimeWorkspaceRoots: [], outputSchema: beforeRequest
-        ? { ...titleSchema, properties: { title: { anyOf: [titleProperty, { type: 'null' }] } } } : titleSchema,
-      ...(reasoningEffort !== undefined && { effort: reasoningEffort }),
-    })
-    turnId = turn.id
-    const timeout = AbortSignal.timeout(30_000)
-    const signal = ownerSignal ? AbortSignal.any([timeout, ownerSignal]) : timeout
-    if (!completed) await Promise.race([once(events, 'completed', { signal }), connection.closed])
-    if (completed?.id !== turnId || completed.status !== 'completed' || typeof answer !== 'string' || answer.length > 8192) return
-    const { title } = JSON.parse(answer)
-    const normalized = normalizeTitle(title)
-    // 后续检查允许模型保留原标题，即使模型将 JSON 的 null 表达成了字符串。
-    if (beforeRequest && (title === null || normalized === 'null')) return null
-    return normalized
-  } finally {
-    if (turnId && !completed) await request('turn/interrupt', { threadId, turnId }).catch(() => {})
-    if (threadId) await request('thread/unsubscribe', { threadId }).catch(() => {})
-    connection.close()
-  }
+  const chosen = await withCodexReader(socketPath, ownerSignal, request => chooseTitleModel(request, thread, selection))
+  if (!chosen) return
+  const { model, provider, reasoningEffort } = chosen
+  const outputSchema = beforeRequest
+    ? { ...titleSchema, properties: { title: { anyOf: [titleProperty, { type: 'null' }] } } } : titleSchema
+  const result = await runEphemeralStructured(socketPath, {
+    cwd: thread.cwd, provider, model, reasoningEffort, prompt, outputSchema,
+    threadSource: 'thread_title', timeoutMs: 30_000, maxOutputChars: 8192, beforeRequest,
+  }, ownerSignal)
+  if (!result || typeof result !== 'object') return
+  const { title } = result
+  const normalized = normalizeTitle(title)
+  // 后续检查允许模型保留原标题，即使模型将 JSON 的 null 表达成了字符串。
+  if (beforeRequest && (title === null || normalized === 'null')) return null
+  return normalized
 }
 
 /** 首次拟标题、后续更新和手动改名共用一份 Profile 偏好及自动标题记录。 */

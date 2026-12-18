@@ -27,6 +27,7 @@ import { readThreadReferenceCandidates } from './thread-references.mjs'
 import { createModelPreferences } from './model-preferences.mjs'
 import { withModelDefault } from '../shared/model-selection.js'
 import { createThreadTitles } from './thread-titles.mjs'
+import { createAuxiliaryStructuredRoute } from './codex-ephemeral.mjs'
 import { createHistoryPreferences } from './history-preferences.mjs'
 import { createOlderHistoryRoute, readOpeningFallback, readTurnDetails } from './history-pages.mjs'
 
@@ -115,6 +116,7 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
     createModelDefaultRoute(socketPath, ownerSignal, models),
     titles.route,
     titles.modelsRoute,
+    createAuxiliaryStructuredRoute(socketPath, ownerSignal),
     historyPreferences.route,
     createThreadActionRoute(socketPath, ownerSignal, submit, backgroundTerminals, permissions, titles, models),
     createCommandActionRoute(socketPath, ownerSignal, submit, permissions, submitFirst, models),
