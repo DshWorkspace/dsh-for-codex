@@ -54,7 +54,8 @@ function installAggregatePage(ctx, signal, mode, open, native) {
   }
   const paths = createAggregateWorkspacePaths(signal, directories, workspaceCacheKey(mode, 'workspace-paths'))
   const workspaceOrder = createAggregateWorkspaceOrder()
-  const combined = createHarnessControllers(sources, restore, native ? 'dsh' : 'codex', { paths, workspaceOrder })
+  const workspaceAgents = createSnapshotStore(null, { persist: { name: 'dsh.aggregate.workspace-agents.v1' } })
+  const combined = createHarnessControllers(sources, restore, native ? 'dsh' : 'codex', { paths, workspaceOrder, workspaceAgents })
   const { sourceId, nativeId } = combined.sessionIdentity(displayId)
   const selectedSource = sources.find(source => source.id === sourceId)
   if (!selectedSource?.loadSession) restore?.set(true)

@@ -1,4 +1,5 @@
 import { combineSnapshots } from './combine-snapshots.js'
+import { filterWorkspaceRows } from './aggregate-workspace-filter.js'
 import { codexFileScopePrefix, standaloneExternalWorkspacePrefix } from '../../shared/dual-web-entry.js'
 import { aggregateDirectoryWorkspaceId, projectAggregateWorkspaceGroups } from './aggregate-workspace-groups.js'
 import { reuseOrder, reuseWorkspace } from '../workspaces.js'
@@ -111,7 +112,7 @@ function projectBindings(sourceId, baseId) {
 
 /** 给 DSH 界面提供一个目录和导航契约，引用和写操作由各来源自己持有。 */
 export function createHarnessControllers(sources, restore, baseId,
-  { paths = noPaths, workspaceOrder: order, namespaceBase = false }) {
+  { paths = noPaths, workspaceOrder: order, workspaceAgents, namespaceBase = false }) {
   baseId ??= nativeSource
   const rawBase = namespaceBase ? null : baseId
   const owners = new Map(sources.map(source => [source.id, { ...source,
@@ -462,6 +463,17 @@ export function createHarnessControllers(sources, restore, baseId,
     unpinSession: id => mutateSession(id, 'unpinSession'),
   }
 
-  return { sessions, workspaces, sessionIdentity, workspaceIdentity, workspaceTargets, manageWorkspace, archiveWorkspaceTarget,
+  // 折叠计数与侧栏共用来源判断，导航、拖动和历史恢复仍读取完整目录。
+  if (workspaceAgents) {
+    workspaces.sidebarFilter = combineSnapshots([workspaceAgents], ([selection]) => {
+      const sourceIds = selection === null ? undefined : new Set(selection)
+      const includesSource = id => !sourceIds || sourceIds.has(sessionIdentity(id).sourceId)
+      const filterRows = (rows, list, rowState) => selection === null ? rows
+        : filterWorkspaceRows(rows, list, includesSource, rowState, selection, workspaceTargets)
+      return { selection, sourceIds, includesSource, filterRows }
+    })
+  }
+
+  return { sessions, workspaces, workspaceAgents, sessionIdentity, workspaceIdentity, workspaceTargets, manageWorkspace, archiveWorkspaceTarget,
     workspaceAliases: () => workspaceProjection.getSnapshot().index }
 }

@@ -1,7 +1,7 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { IconAgentPresetOutlineRegular, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
 import { cloneElement, createElement, isValidElement, useCallback, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react'
-import { filterWorkspaceRows, toggleWorkspaceAgent, workspaceSessionFilter } from './aggregate-workspace-filter.js'
+import { toggleWorkspaceAgent, workspaceSessionFilter } from './aggregate-workspace-filter.js'
 import { preserveAbsentSessionOrder } from './aggregate-workspace-groups.js'
 import { adaptChildren } from './element-tree.js'
 import { SourceMark } from './source-brand.jsx'
@@ -33,7 +33,7 @@ function AgentViewOptions({ Native, native, sources, selection, setSelection, t 
   })
 }
 
-function withFilteredSessionRows(element, includesSource, selection, workspaceTargets) {
+function withFilteredSessionRows(element, { includesSource, selection, filterRows }) {
   const { props } = element
   const { list, rowState, workspaces, sessionIds, ungroupedSessionIds, setSessionOrder } = props
   // 原生浏览器仍保存完整目录和顺序。把拖动后的可见成员放回完整排列中的原位置。
@@ -48,23 +48,23 @@ function withFilteredSessionRows(element, includesSource, selection, workspaceTa
   return cloneElement(element, {
     ...common,
     list: { ...list, ids: list.ids.filter(includesSource) },
-    workspaces: filterWorkspaceRows(workspaces, list, includesSource, rowState, selection, workspaceTargets),
+    workspaces: filterRows(workspaces, list, rowState),
     ungroupedSessionIds: ungroupedSessionIds.filter(includesSource),
   })
 }
 
-function renderWorkspaceAgentFilter(tree, filter, sources, t, includesSource, useSearchSessions, workspaceTargets) {
-  const selection = filter.getSnapshot()
+function renderWorkspaceAgentFilter(tree, filter, sources, t, setSelection, useSearchSessions) {
+  const { selection, includesSource } = filter
   return adaptChildren(tree, element => {
     const { type: Native, props } = element
     if (typeof Native !== 'function') return element
     if (typeof props.onGroupPick === 'function' && typeof props.onArchivedFilterPick === 'function') {
       return <AgentViewOptions key={element.key} Native={Native} native={props} sources={sources} selection={selection}
-        setSelection={value => filter.set(value)} t={t} />
+        setSelection={setSelection} t={t} />
     }
     if (selection === null) return element
     if (props.rowState && typeof props.setSessionOrder === 'function' && props.list) {
-      return withFilteredSessionRows(element, includesSource, selection, workspaceTargets)
+      return withFilteredSessionRows(element, filter)
     }
     if (props.remote && typeof props.useSessions === 'function' && typeof props.onUnarchive === 'function') {
       const { remote } = props
@@ -85,17 +85,17 @@ export function createAggregateWorkspaceOrder() {
 
 /** 复用原生浏览器，续接稳定目录偏好并在其列表子视图应用来源筛选。 */
 export function withAggregateWorkspaceView(Native, combined, sources, t) {
-  const { sessions, workspaces, workspaceAliases, workspaceTargets, manageWorkspace, sessionIdentity } = combined
-  const filter = createSnapshotStore(null, { persist: { name: 'dsh.aggregate.workspace-agents.v1' } })
+  const { sessions, workspaces, workspaceAliases, workspaceAgents, manageWorkspace } = combined
+  const { sidebarFilter } = workspaces
+  const setSelection = value => workspaceAgents.set(value)
   return function AggregateWorkspaceBrowser(props) {
     const { actions, useStore } = props
     const snapshot = useSyncExternalStore(workspaces.list.subscribe, workspaces.list.getSnapshot)
-    const selection = useSyncExternalStore(filter.subscribe, filter.getSnapshot)
+    const filter = useSyncExternalStore(sidebarFilter.subscribe, sidebarFilter.getSnapshot)
+    const { sourceIds, includesSource } = filter
     const view = useStore(state => state)
     const priorView = useRef(view)
     const targets = useRef(new WeakMap())
-    const sourceIds = useMemo(() => selection === null ? undefined : new Set(selection), [selection])
-    const includesSource = useCallback(id => sourceIds === undefined || sourceIds.has(sessionIdentity(id).sourceId), [sourceIds])
     const useSearchSessions = useCallback(select => {
       const list = props.useSessions(state => state)
       const visible = useMemo(() => ({ ...list, ids: list.ids.filter(includesSource) }), [list, includesSource])
@@ -152,7 +152,7 @@ export function withAggregateWorkspaceView(Native, combined, sources, t) {
 
     const browser = { ...props, actions: aggregateActions, searchSessions, useWorkspaceActionRequest }
     return typeof Native === 'function'
-      ? renderWorkspaceAgentFilter(Native(browser), filter, sources, t, includesSource, useSearchSessions, workspaceTargets)
+      ? renderWorkspaceAgentFilter(Native(browser), filter, sources, t, setSelection, useSearchSessions)
       : createElement(Native, browser)
   }
 }

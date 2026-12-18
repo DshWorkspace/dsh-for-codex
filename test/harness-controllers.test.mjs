@@ -126,6 +126,31 @@ function source(id, phase = 'ready') {
   return { id, sessions, workspaces, calls, workspace }
 }
 
+test('侧栏来源筛选与工作区计数共享可见成员，切换来源不改写完整目录', () => {
+  for (const base of ['dsh', 'codex']) {
+    const workspaceAgents = observable(null)
+    const sources = [source(base), source('grok')]
+    const { workspaces, sessions } = createHarnessControllers(sources, undefined, base, { workspaceAgents })
+    const catalog = workspaces.list.getSnapshot()
+    const state = { ...catalog, archivedFilter: 'default' }
+    const list = sessions.list.getSnapshot()
+    const { sidebarFilter } = workspaces
+    const rows = () => sidebarFilter.getSnapshot().filterRows(catalog.items, list, state)
+    const visible = []
+    const stop = sidebarFilter.subscribe(() => visible.push(rows().flatMap(row => row.sessionIds)))
+    assert.strictEqual(rows(), catalog.items)
+    workspaceAgents.set([base])
+    workspaceAgents.set(['grok'])
+    workspaceAgents.set([])
+    workspaceAgents.set(null)
+    assert.deepEqual(visible, [['same', 'blank'], ['grok:same', 'grok:blank'], [], catalog.items[0].sessionIds])
+    assert.strictEqual(workspaces.list.getSnapshot(), catalog)
+    stop()
+    workspaceAgents.set([])
+    assert.equal(visible.length, 4)
+  }
+})
+
 test('整组归档只交给具有批量接口的唯一工作区，目录归组变化后不会误操作主来源', async () => {
   const dsh = source('dsh')
   const codex = source('codex')
