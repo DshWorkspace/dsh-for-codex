@@ -1,3 +1,4 @@
+import { installDelegation } from './codex-delegation.mjs'
 import { join } from 'node:path'
 import { createHistoryRoutes } from './history.mjs'
 import { readCodex } from './app-server.mjs'
@@ -44,6 +45,7 @@ export async function installCodexHost(ctx, signal, profile, standalone, registe
   }
   const submit = createThreadSubmissionQueue()
   const models = createModelPreferences(cacheDirectory)
+  installDelegation(ctx, models, submit, codexAvailable)
   installCodexSchedule(ctx, register, submit, signal, getAcpRuntime, acp => acp ? acpAvailable() : codexAvailable(), models)
   const terminalOwners = createSidebarTerminalOwners()
   ctx.inject(['typert', 'subprocess', 'sandboxPolicy'], scope => installCodexSidebarTerminals(scope, {

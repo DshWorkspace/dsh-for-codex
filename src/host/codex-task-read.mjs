@@ -324,7 +324,7 @@ export async function waitTasks(socketPath, signal, callerId, { targets, timeout
   }
 }
 
-const compressibleFields = new Set(['text', 'title', 'summary', 'message'])
+const compressibleFields = new Set(['text', 'title', 'summary', 'message', 'description', 'note'])
 
 function shortenContent(value, limit) {
   if (Array.isArray(value)) return value.map(child => shortenContent(child, limit))

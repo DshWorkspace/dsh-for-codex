@@ -29,7 +29,7 @@ async function permissionProfiles(request, cwd) {
     .map(({ id, description }) => ({ id, ...(description && { description }) }))
 }
 
-async function requireProfile(request, cwd, profileId) {
+export async function requireProfile(request, cwd, profileId) {
   if (!(await permissionProfiles(request, cwd)).some(profile => profile.id === profileId)) {
     throw invalid('当前工作目录不允许这个 Codex 权限预设。')
   }

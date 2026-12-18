@@ -26,7 +26,7 @@ async function launch(profile, id) {
   return child
 }
 
-async function dial(path, psk, signal) {
+export async function dial(path, psk, signal) {
   const socket = secureConnect({ ...transportOptions, path,
     pskCallback: () => ({ identity, psk }),
     // PSK 没有证书上的主机名。密钥验证由 TLS 握手完成，不允许回退至证书套件。

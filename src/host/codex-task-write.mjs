@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util'
+import { requireProfile } from './permissions.mjs'
 import { delegatedPrompt, historyPaginationUnsupported, readTaskTurnPage, taskErrorMessage } from './codex-task-read.mjs'
 import { canonicalThreadId, waitForThreadActivity } from './thread-runtime.mjs'
 import { threadModelOptions } from './model-preferences.mjs'
@@ -10,10 +12,10 @@ function requireTitle(title) {
   if (!title.trim()) throw new Error('title must not be empty')
 }
 
-function delegationInput(callerId, prompt) {
+function delegationInput(callerId, prompt, extended) {
   if (!prompt.trim()) throw new Error('prompt must not be empty')
   const wrapped = delegatedPrompt(callerId, prompt)
-  if (Buffer.byteLength(prompt) > 1000 || Buffer.byteLength(wrapped) > 1256) {
+  if (!extended && (Buffer.byteLength(prompt) > 1000 || Buffer.byteLength(wrapped) > 1256)) {
     throw new Error('prompt exceeded the maximum context budget')
   }
   return wrapped
@@ -44,27 +46,54 @@ async function startDelegatedTurn(request, threadId, name, output, selection, sa
     model: selection?.model, effort: selection?.reasoningEffort, sandboxPolicy,
   })
   if (turn?.status === 'inProgress') await waitForThreadActivity(request, threadId, signal)
+  return turn
 }
 
 /** 独立任务继承工作区和审批设置，用户指定的模型优先于 Profile 和调用者模型。 */
-export async function createTask(request, { prompt, title, model }, caller, config, signal, models) {
-  const output = delegationInput(caller.threadId, prompt)
+export async function createTask(request, { prompt, title, model }, caller, config, signal, models, delegation) {
+  const output = delegationInput(caller.threadId, prompt, delegation)
   if (title !== undefined) requireTitle(title)
-  const { thread: source } = await request('thread/read', { threadId: caller.threadId })
+  const source = delegation?.source ?? (await request('thread/read', { threadId: caller.threadId })).thread
   if (source.ephemeral) throw new Error('ephemeral tasks cannot create inspectable background tasks')
   const effective = await resumeSettings(request, source)
   const { activePermissionProfile, sandbox: sandboxPolicy, serviceTier, runtimeWorkspaceRoots, approvalPolicy, approvalsReviewer } = effective
   const permissions = activePermissionProfile?.id
   const sandbox = permissions ? undefined : sandboxModes.get(sandboxPolicy?.type)
   if (!permissions && !sandbox) throw new Error('Cannot inherit the source sandbox without a permission profile')
-  const selection = model ? { model } : await models?.get()
-  const { thread } = await withHistoryFallback(request, 'thread/start', {
+  const cwd = delegation?.cwd ?? source.cwd
+  const moved = cwd !== source.cwd
+  const actualCwd = effective.cwd ?? effective.thread?.cwd
+  if (delegation && actualCwd && actualCwd !== source.cwd) throw new Error('调用会话目录已变化，请重新派发。')
+  if (moved && permissions) await requireProfile(request, cwd, permissions)
+  if (moved && !permissions && sandboxPolicy?.writableRoots?.length) {
+    throw new Error('源沙箱包含路径专属写入授权，无法在其他目录等价继承。')
+  }
+  const selection = delegation ? await delegation.select(effective) : model ? { model } : await models?.get()
+  delegation?.starting()
+  const started = await withHistoryFallback(request, 'thread/start', {
     model: effective.model, modelProvider: source.modelProvider, ...threadModelOptions(selection, config),
-    cwd: source.cwd, projectId: source.projectId ?? undefined,
+    cwd, projectId: moved && !delegation.worktree ? undefined : source.projectId ?? undefined,
     ephemeral: false, historyMode: source.historyMode === 'paginated' ? 'paginated' : undefined,
-    serviceTier, runtimeWorkspaceRoots, approvalPolicy, approvalsReviewer, permissions, sandbox,
+    serviceTier, runtimeWorkspaceRoots: moved ? undefined : runtimeWorkspaceRoots, approvalPolicy, approvalsReviewer, permissions, sandbox,
   }, 'historyMode', undefined)
-  if (model) await models?.remember(thread.id)
+  const { thread } = started
+  if (delegation) {
+    delegation.created('codex:' + thread.id, {
+      cwd, model: selection.model, provider: selection.provider, effort: selection.reasoningEffort,
+      permission: permissions ?? sandbox, approvalPolicy, approvalsReviewer,
+    })
+    // 预设可能被项目配置或托管策略重写。空线程可供核对，但不能继续投递到错误的环境。
+    if (thread.cwd !== cwd || thread.ephemeral || (started.model ?? thread.model) !== selection.model
+      || thread.modelProvider !== selection.provider
+      || (selection.reasoningEffort && (started.reasoningEffort ?? thread.reasoningEffort) !== selection.reasoningEffort)
+      || !isDeepStrictEqual(started.approvalPolicy, approvalPolicy)
+      || !isDeepStrictEqual(started.approvalsReviewer, approvalsReviewer)
+      || (permissions && started.activePermissionProfile?.id !== permissions)
+      || (sandboxPolicy?.type && started.sandbox?.type !== sandboxPolicy.type)) {
+      throw new Error('原生目录、模型、权限或审批设置与请求不符，已停止首次投递。')
+    }
+  }
+  if (model || delegation) await models?.remember(thread.id)
   if (title !== undefined) {
     try {
       await request('thread/name/set', { threadId: thread.id, name: title.trim() })
@@ -72,8 +101,10 @@ export async function createTask(request, { prompt, title, model }, caller, conf
       console.error(`Could not set background task title (${thread.id}): ${taskErrorMessage(error)}`)
     }
   }
-  await startDelegatedTurn(request, thread.id, 'create_thread', output, undefined, permissions ? undefined : sandboxPolicy, signal)
-  return { threadId: thread.id }
+  delegation?.submitting()
+  const turn = await startDelegatedTurn(request, thread.id, 'create_thread', output, undefined, permissions ? undefined : sandboxPolicy, signal)
+  if (delegation && (!turn?.id || ['failed', 'interrupted'].includes(turn.status))) throw new Error('Codex 尚未确认启动委派轮次。')
+  return { threadId: thread.id, ...(delegation && { turnId: turn.id }) }
 }
 
 /** 原生 fork 的排除边界指向调用者这次工具所在的轮次，其他活跃任务使用当前进行中轮次。 */
@@ -97,18 +128,20 @@ export async function forkTask(request, args, caller, config, _signal, models) {
 }
 
 /** 目标会话加载后由 App Server 自行决定启动新轮次或接纳到当前轮次。 */
-export async function sendToTask(request, { threadId, prompt, model }, caller, config, signal, models) {
-  const output = delegationInput(caller.threadId, prompt)
+export async function sendToTask(request, { threadId, prompt, model }, caller, config, signal, models, delegation) {
+  const output = delegationInput(caller.threadId, prompt, delegation)
   const { thread } = await request('thread/read', { threadId })
-  const selection = model ? { model } : await models?.get(thread)
+  const selection = delegation ? await delegation.select(thread) : model ? { model } : await models?.get(thread)
   // 已加载的空会话尚无 rollout，直接使用当前运行时。检查期间由其他客户端恢复的会话同样如此。
   if (thread.status?.type === 'notLoaded') {
     const { thread: current } = await request('thread/read', { threadId })
     if (current.status?.type === 'notLoaded') await resumeSettings(request, current, config, selection)
   }
-  await startDelegatedTurn(request, threadId, 'send_message_to_thread', output, selection, undefined, signal)
-  if (model) await models?.remember(thread.id)
-  return { threadId }
+  if (delegation) await delegation.beforeSend()
+  const turn = await startDelegatedTurn(request, threadId, 'send_message_to_thread', output, selection, undefined, signal)
+  if (model || (selection && delegation)) await models?.remember(thread.id)
+  if (delegation && (!turn?.id || ['failed', 'interrupted'].includes(turn.status))) throw new Error('Codex 未确认接收新消息。')
+  return { threadId, ...(delegation && { turnId: turn.id }) }
 }
 
 export async function renameTask(request, { threadId, title }, caller) {

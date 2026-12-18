@@ -1,3 +1,4 @@
+import { delegationDestination } from '../src/host/codex-delegation.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -274,4 +275,20 @@ test('投递结果始终无法确认时保留可打开的原生会话，重试�
   assert.equal(result.worktreeRecovery.thread.id, 'unconfirmed-native')
   assert.equal(result.worktreeRecovery.thread.cwd, existing)
   assert.equal(calls.filter(call => call.method === 'thread/queue/add').length, 1)
+})
+
+test('委派保留调用者子目录，指定路径和工作树分支相互独立', async t => {
+  const { repo, git, existing } = await fixture(t)
+  const cwd = join(repo, 'component')
+  const destination = args => delegationDestination({ cwd }, args, new AbortController().signal)
+  assert.equal(await destination({}), cwd)
+  assert.equal(await destination({ cwd: '..' }), repo)
+  assert.equal(await destination({ worktree: { path: join(existing, 'component') } }), join(existing, 'component'))
+  git('worktree', 'add', '-b', 'feature/peer', join(repo, 'peer'))
+  assert.equal(await destination({ worktree: { branch: 'feature/peer' } }), join(repo, 'peer', 'component'))
+  await assert.rejects(destination({ worktree: { branch: 'missing' } }), /无法唯一/)
+  await assert.rejects(destination({ cwd: repo, worktree: { branch: 'main' } }), /分别指定/)
+  await assert.rejects(destination({ cwd: 'no-such-directory' }), /不可用/)
+  const created = await destination({ worktree: { baseRef: 'refs/heads/main' } })
+  assert.equal(git('-C', created, 'rev-parse', '--show-prefix'), 'component/')
 })

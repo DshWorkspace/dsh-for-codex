@@ -1,13 +1,10 @@
+import { createTask } from '../src/host/codex-task-write.mjs'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { once } from 'node:events'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { createServer } from 'node:http'
+import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { createInterface } from 'node:readline'
 import { test } from 'node:test'
-import { WebSocket, WebSocketServer } from 'ws'
-import { codexTaskToolsConfig, codexTaskToolsServerName } from '../src/host/codex-task-tools-config.mjs'
+import { setTimeout as delay } from 'node:timers/promises'
+import { taskMcp } from './support/task-mcp.mjs'
 
 const callerId = 'a0b1c2d3-e4f5-4789-a012-345678901234'
 const targetId = 'b0b1c2d3-e4f5-4789-a012-345678901234'
@@ -21,97 +18,7 @@ const thread = (id, fields = {}) => ({
 })
 const agentMessage = (id, text) => ({ type: 'agentMessage', id, phase: 'final_answer', text })
 const completed = (id, items = []) => ({ id, status: 'completed', items })
-const unknownMethod = { code: -32601, message: 'Method not found' }
-
-async function standalone(t, handler, { initializeDelay = 0 } = {}) {
-  await mkdir('.runtime', { recursive: true })
-  const directory = await mkdtemp(join(process.cwd(), '.runtime', 'task-mcp-'))
-  const socketPath = join(directory, 'app.sock')
-  const http = createServer()
-  const ws = new WebSocketServer({ server: http })
-  const calls = []
-  ws.on('connection', client => {
-    client.on('message', bytes => {
-      const { id, method, params } = JSON.parse(bytes)
-      if (method === 'initialize') {
-        const reply = () => client.send(JSON.stringify({ id, result: { userAgent: 'test' } }))
-        if (initializeDelay) {
-          const timer = setTimeout(reply, initializeDelay)
-          client.once('close', () => clearTimeout(timer))
-        } else reply()
-      } else if (method !== 'initialized') {
-        calls.push([method, params])
-        const reply = handler(method, params)
-        if (reply !== false && client.readyState === WebSocket.OPEN) {
-          client.send(JSON.stringify({ id, ...(reply ?? { error: unknownMethod }) }))
-        }
-      }
-    })
-  })
-  http.listen(socketPath)
-  await once(http, 'listening')
-  const { command, args } = codexTaskToolsConfig(socketPath, directory)['mcp_servers.' + codexTaskToolsServerName]
-  const child = spawn(command, args)
-  const childClosed = once(child, 'exit')
-  let stderr = ''
-  child.stderr.on('data', bytes => { stderr += bytes })
-  const pending = new Map()
-  const output = createInterface({ input: child.stdout })
-  output.on('line', line => {
-    const frame = JSON.parse(line)
-    pending.get(frame.id)?.resolve(frame)
-    pending.delete(frame.id)
-  })
-  void childClosed.then(([exitCode, signal]) => {
-    for (const { reject } of pending.values()) {
-      reject(new Error(`Task MCP exited (${exitCode ?? signal}): ${stderr}`))
-    }
-  })
-  t.after(async () => {
-    child.stdin.end()
-    child.kill()
-    await childClosed
-    for (const client of ws.clients) client.terminate()
-    ws.close()
-    const closed = once(http, 'close')
-    http.close()
-    await closed
-    await rm(directory, { recursive: true, force: true })
-  })
-  let id = 0
-  const send = frame => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...frame })}\n`)
-  function request(method, params) {
-    const { promise, resolve, reject } = Promise.withResolvers()
-    pending.set(++id, { resolve, reject })
-    send({ id, method, params })
-    return promise
-  }
-  const initialized = await request('initialize', {
-    protocolVersion: '2025-11-25', clientInfo: { name: 'test', version: '1' }, capabilities: {},
-  })
-  assert.equal(initialized.result?.protocolVersion, '2025-11-25')
-  send({ method: 'notifications/initialized' })
-  const invoke = (name, args, meta = caller) => request('tools/call', { name, arguments: args, _meta: meta })
-  return {
-    calls, request, invoke, directory,
-    notifyAppServer(method, params) {
-      for (const client of ws.clients) {
-        if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ method, params }))
-      }
-    },
-    async call(...args) {
-      const response = await invoke(...args)
-      assert.ok(response.result, JSON.stringify(response.error))
-      assert.equal(response.result.isError ?? false, false, JSON.stringify(response.result.content))
-      return JSON.parse(response.result.content[0].text)
-    },
-    async fail(name, args, error, meta) {
-      const response = await invoke(name, args, meta)
-      assert.ok(response.error || response.result?.isError, JSON.stringify(response.result))
-      assert.match(response.error?.message ?? response.result.content[0].text, error)
-    },
-  }
-}
+const standalone = (t, handler, options) => taskMcp(t, handler, { caller, ...options })
 
 test('标准输入输出注册九项原生任务工具，列表保留原生顺序和归档游标', { timeout: 8_000 }, async t => {
   const mcp = await standalone(t, (method, params) => {
@@ -383,4 +290,42 @@ test('改名默认使用调用者，归档禁止调用者自身，恢复仅提�
     ['thread/name/set', { threadId: callerId, name: 'Name' }], ['thread/archive', { threadId: targetId }],
     ['thread/unarchive', { threadId: targetId }],
   ])
+})
+
+test('跨目录的原生委派先核对目标权限再投递，配置不符时保留已取得的会话身份', async () => {
+  const source = thread(callerId, { cwd: '/src/sub' })
+  const effective = { thread: source, model: 'original', reasoningEffort: 'high',
+    runtimeWorkspaceRoots: ['/src/sub', '/explicit'], approvalPolicy: 'never', approvalsReviewer: 'user',
+    activePermissionProfile: { id: ':danger-full-access' }, sandbox: { type: 'dangerFullAccess' } }
+  const calls = []
+  let allowed = false
+  let approvalPolicy = 'on-request'
+  const request = async (method, params) => {
+    calls.push([method, params])
+    if (method === 'thread/resume') return effective
+    if (method === 'permissionProfile/list') return { data: [{ id: ':danger-full-access', allowed }] }
+    if (method === 'thread/start') return { ...effective, approvalPolicy, thread: thread(targetId, { cwd: params.cwd }) }
+    if (method === 'turn/start') return { turn: completed('actual') }
+    throw new Error(method)
+  }
+  const seen = []
+  const create = worktree => createTask(request, { prompt: '只审查' }, caller, {}, undefined, undefined, {
+    source, cwd: '/other/sub', worktree, starting() {}, submitting() { seen.push('submitting') },
+    created(key) { seen.push(key) },
+    select: async () => ({ model: 'original', provider: 'openai', reasoningEffort: 'high' }),
+  })
+  await assert.rejects(create(), /不允许/)
+  assert.equal(calls.some(([m]) => m === 'thread/start'), false)
+  allowed = true
+  await assert.rejects(create(), /停止首次投递/)
+  assert.deepEqual(seen, ['codex:' + targetId])
+  assert.equal(calls.some(([m]) => m === 'turn/start'), false)
+  approvalPolicy = 'never'
+  const receipt = await create({ branch: 'alternate' })
+  assert.equal(receipt.turnId, 'actual')
+  const starts = calls.filter(([m]) => m === 'thread/start').map(([, p]) => p)
+  assert.deepEqual(starts.map(p => p.projectId), [undefined, 'project'])
+  assert.ok(starts.every(p => !p.runtimeWorkspaceRoots && p.cwd === '/other/sub' && p.permissions === ':danger-full-access'
+    && p.approvalPolicy === 'never' && p.approvalsReviewer === 'user' && p.config.model_reasoning_effort === 'high'))
+  assert.equal(calls.at(-1)[1].toolOutput.name, 'create_thread')
 })
