@@ -1,9 +1,16 @@
 import { goalCompletion } from '../../shared/goal-completion.js'
 import { modelCallHeaders } from '../native-chat/model-calls.js'
+import { weeklyTurn } from '../native-chat/weekly-usage.js'
 
 function countTurn(stats, turn, sign) {
   if (!turn) return
   stats.calls += sign * (turn.calls ?? 0)
+  if (turn.weekly != null) {
+    stats.weeklySum += sign * turn.weekly
+    stats.weeklyTokens += sign * turn.usage.totalTokens
+    stats.weeklyCached += sign * turn.usage.cacheReadTokens
+    stats.weeklyOutput += sign * turn.usage.outputTokens
+  } else if (turn.calls || turn.usage?.totalTokens) stats.weeklyMissing += sign
   stats.durationMs += sign * (turn.durationMs ?? 0)
   if (turn.durationMs != null) stats.timedTurns += sign
   if (turn.ttftMs != null) {
@@ -20,7 +27,8 @@ function countTurn(stats, turn, sign) {
 /** 从全会话的增量记录维护统计，翻页和聊天窗口裁剪不改变合计。 */
 export function updateCodexStats(previous, updates) {
   const stats = previous ? { ...previous, byTurn: new Map(previous.byTurn) }
-    : { byTurn: new Map(), calls: 0, durationMs: 0, timedTurns: 0, ttftMs: 0, ttftTurns: 0, timedMs: 0, timedTokens: 0 }
+    : { byTurn: new Map(), calls: 0, durationMs: 0, timedTurns: 0, ttftMs: 0, ttftTurns: 0, timedMs: 0, timedTokens: 0,
+      weeklySum: 0, weeklyTokens: 0, weeklyCached: 0, weeklyOutput: 0, weeklyMissing: 0 }
   for (const [id, turn] of Object.entries(updates)) {
     countTurn(stats, stats.byTurn.get(id), -1)
     if (turn === null) stats.byTurn.delete(id)
@@ -28,6 +36,23 @@ export function updateCodexStats(previous, updates) {
     countTurn(stats, turn, 1)
   }
   return stats.byTurn.size ? stats : undefined
+}
+
+/** 快照、调用后缀与校准结果可分批抵达。仅在更换系数时重新换算所有轮次。 */
+export function applyUsageFrame(previous, frame, calls) {
+  const rates = 'weeklyRates' in frame ? frame.weeklyRates ?? undefined : previous?.weeklyRates
+  if (!rates && !previous?.weeklyRates) return frame.turnStats ? updateCodexStats(previous, frame.turnStats) : previous
+  const updates = { ...frame.turnStats }
+  const changed = rates !== previous?.weeklyRates ? previous?.byTurn.keys() ?? [] : Object.keys(frame.turnModelCalls ?? {})
+  for (const id of changed) {
+    if (!Object.hasOwn(updates, id) && previous?.byTurn.has(id)) updates[id] = previous.byTurn.get(id)
+  }
+  for (const [id, turn] of Object.entries(updates)) {
+    if (turn) updates[id] = { ...turn, weekly: weeklyTurn(turn, calls.get(id), rates) }
+  }
+  const stats = updateCodexStats(previous, updates)
+  if (stats) stats.weeklyRates = rates
+  return stats
 }
 
 /** 整轮均速包含工具与等待。无耗时或无输出用量时没有可展示的速度。 */

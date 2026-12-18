@@ -11,12 +11,14 @@ import dialog from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/stat-dialog.
 import dock from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/StatsPills.module.css'
 import pill from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnUsagePanel.module.css'
 import { equivalentTokens, minimumRun, reasoningLimit, summarizeEfficiency } from '../native-chat/efficiency.js'
+import { formatWeekly, weeklyCall, weeklyTotal } from '../native-chat/weekly-usage.js'
 
 export const efficiencyLabels = {
   zh: {
     efficiency: '效率诊断', session: '会话效率诊断', turn: '本轮效率诊断', all: '全部模型调用', callCount: '{count} 次调用', back: '返回摘要', help: '统计说明',
     cached: '缓存输入', fresh: '未缓存输入', write: '缓存写入', output: '输出', thought: '其中推理',
     equivalent: '等价消耗（估算）', share: '缓存消耗占比', delta: '上下文变化', requests: '工具请求', executed: '已识别的工具执行',
+    weekly: '周额度', weeklyValue: '周额度 {value}', weeklyHelp: '按同账号、同套餐的本机记录估算占整周额度的比例。其他设备和 ChatGPT 用量会影响精度。',
     polls: '空轮询', pollInput: '空轮询缓存输入', truncated: '工具输出截断', reads: '重复读取', single: '连续低推理单工具',
     series: '{runs} 段 · {calls} 次', measured: '有用量记录的调用', callId: '模型调用 #{number}', turnId: '第 {number} 轮',
     previousPage: '上一页', nextPage: '下一页', backToList: '返回调用列表', previousRead: '上次 #{number}', unknown: '未知',
@@ -27,6 +29,7 @@ export const efficiencyLabels = {
     efficiency: 'Efficiency', session: 'Session efficiency', turn: 'Turn efficiency', all: 'All model calls', callCount: '{count} calls', back: 'Back to summary', help: 'About these figures',
     cached: 'Cached input', fresh: 'Uncached input', write: 'Cache writes', output: 'Output', thought: 'Of which reasoning',
     equivalent: 'Est. equivalent tokens', share: 'Cache cost share', delta: 'Context change', requests: 'Tool requests', executed: 'Observed executions',
+    weekly: 'Weekly quota', weeklyValue: 'Weekly quota {value}', weeklyHelp: 'Estimated share of the weekly allowance based on local records for the same account and plan. Other devices and ChatGPT usage can affect accuracy.',
     polls: 'Empty polls', pollInput: 'Cached input for polls', truncated: 'Truncated tool output', reads: 'Repeated reads', single: 'Low reasoning, one tool',
     series: '{runs} runs · {calls} calls', measured: 'Calls with usage', callId: 'Model call #{number}', turnId: 'Turn {number}',
     previousPage: 'Previous page', nextPage: 'Next page', backToList: 'Back to calls', previousRead: 'Previous #{number}', unknown: 'Unknown',
@@ -35,7 +38,7 @@ export const efficiencyLabels = {
   },
 }
 
-function Usage({ usage, reasoningTokens, label, t }) {
+function Usage({ usage, reasoningTokens, weekly, label, t }) {
   const count = value => formatExactTokens(value, t)
   const share = formatCacheHitPercent(usage.cacheReadTokens, Math.round(equivalentTokens(usage) * 20), 1)
   return <>
@@ -45,13 +48,15 @@ function Usage({ usage, reasoningTokens, label, t }) {
     <dt>{label('output')}</dt><dd>{count(usage.outputTokens)}</dd>
     {reasoningTokens != null && <><dt>{label('thought')}</dt><dd>{count(reasoningTokens)}</dd></>}
     <dt>{label('equivalent')}</dt><dd title={label('weights')}>{count(Math.round(equivalentTokens(usage)))}</dd>
+    {weekly != null && <><dt>{label('weekly')}</dt><dd title={label('weeklyHelp')}>{formatWeekly(weekly)}</dd></>}
     {share != null && <><dt>{label('share')}</dt><dd>{share}%</dd></>}
   </>
 }
 
-function CallUsage({ call, label, t }) {
+function CallUsage({ call, label, t, useProjection }) {
+  const weekly = useProjection('codexStats', stats => weeklyCall(call, stats?.weeklyRates))
   return <dl className={dialog.details}>
-    {call.usage && <Usage usage={call.usage} reasoningTokens={call.reasoningTokens} label={label} t={t} />}
+    {call.usage && <Usage usage={call.usage} reasoningTokens={call.reasoningTokens} weekly={weekly} label={label} t={t} />}
     {call.inputDelta != null && <><dt>{label('delta')}</dt>
       <dd>{call.inputDelta < 0 ? '−' : '+'}{formatExactTokens(Math.abs(call.inputDelta), t)}</dd></>}
     <dt>{label('requests')}</dt><dd>{call.tools?.length ?? 0}</dd>
@@ -133,19 +138,20 @@ function Heading({ icon, title, help, label, children }) {
 }
 
 /** 过程区保留调用标题，查看明细不改变消息高度。 */
-export function CallDetails({ call, title, label, t }) {
+export function CallDetails({ call, title, label, t, useProjection }) {
   const icon = <IconSparkleRegular />
   if (!call) return <DisclosureRow icon={icon} title={title} open={false} expandable={false} />
   return <EfficiencyPill title={title} text={title} icon={icon}>
-    <Heading icon={icon} title={label('callId', { number: call.index + 1 })} help={label('weights')} label={label} />
-    <CallUsage {...{ call, label, t }} />
+    <Heading icon={icon} title={label('callId', { number: call.index + 1 })} help={label('weights') + '\n' + label('weeklyHelp')} label={label} />
+    <CallUsage {...{ call, label, t, useProjection }} />
   </EfficiencyPill>
 }
 
 const batchSize = 10
 
 /** 摘要、分类和单次调用共用一张卡。按页取当前记录，补发或回退后不显示旧调用的值。 */
-function CallGroup({ group, rows, back, session, label, t }) {
+function CallGroup({ group, rows, back, session, label, t, useProjection }) {
+  const rates = useProjection('codexStats', stats => stats?.weeklyRates)
   const [page, setPage] = useState(0)
   const [selected, setSelected] = useState()
   const start = Math.min(page, Math.floor((rows.length - 1) / batchSize)) * batchSize
@@ -154,6 +160,7 @@ function CallGroup({ group, rows, back, session, label, t }) {
   const name = ({ turn, call }) => (session ? label('turnId', { number: turn }) + ' · ' : '')
     + label('callId', { number: call.index + 1 })
   const metric = group === 'single' ? 'thought' : group === 'polls' ? 'cached' : 'equivalent'
+  const showWeekly = visible.some(row => weeklyCall(row.call, rates) != null)
   function value(call) {
     if (metric === 'thought') return call.reasoningTokens
     if (!call.usage) return undefined
@@ -164,9 +171,9 @@ function CallGroup({ group, rows, back, session, label, t }) {
       onClick={item ? () => setSelected(undefined) : back}>
       <IconChevronLeftOutlineMedium />{item ? name(item) : label(group)}
     </button>}>
-      {!item && label(metric)}
+      {!item && (showWeekly ? label(metric) + ' · ' + label('weekly') : label(metric))}
     </Heading>
-    {item ? <CallUsage call={item.call} label={label} t={t} /> : <dl className={dialog.details}>
+    {item ? <CallUsage call={item.call} label={label} t={t} useProjection={useProjection} /> : <dl className={dialog.details}>
       {visible.map(row => {
         const tokens = value(row.call)
         return <Fragment key={row.turn + '/' + row.call.index}>
@@ -174,7 +181,8 @@ function CallGroup({ group, rows, back, session, label, t }) {
             onClick={() => setSelected({ turn: row.turn, index: row.call.index })}>
             {name(row)}<IconChevronRightOutlineRegular />
           </button></dt>
-          <dd>{tokens == null ? label('unknown') : formatExactTokens(tokens, t)}</dd>
+          <dd>{tokens == null ? label('unknown') : formatExactTokens(tokens, t)}
+            {showWeekly && ' · ' + (formatWeekly(weeklyCall(row.call, rates)) ?? '—')}</dd>
         </Fragment>
       })}
       {rows.length > batchSize && <>
@@ -192,11 +200,13 @@ function CallGroup({ group, rows, back, session, label, t }) {
 
 function EfficiencyReport({ title, turnId, useProjection, label, t }) {
   const calls = useProjection('codexCallDetails', turns => turnId ? turns.get(turnId) : turns)
+  const usage = useProjection('tokenUsage', value => turnId ? undefined : value)
+  const weekly = useProjection('codexStats', stats => turnId ? stats?.byTurn.get(turnId)?.weekly : usage && weeklyTotal(stats, usage))
   const report = useMemo(() => summarizeEfficiency(turnId ? [calls ?? []] : calls.values()), [calls, turnId])
   const { totals, measured, pollInput, runs, all } = report
   const [group, setGroup] = useState()
   if (group && report[group].length) return <CallGroup group={group} rows={report[group]}
-    back={() => setGroup(undefined)} session={!turnId} label={label} t={t} />
+    back={() => setGroup(undefined)} session={!turnId} label={label} t={t} useProjection={useProjection} />
 
   function drillDown(key, text) {
     if (!report[key].length) return text
@@ -204,14 +214,14 @@ function EfficiencyReport({ title, turnId, useProjection, label, t }) {
       {text}<IconChevronRightOutlineRegular />
     </button>
   }
-  const help = label('weights') + '\n' + label('note', { length: minimumRun, limit: reasoningLimit })
+  const help = [label('weights'), label('weeklyHelp'), label('note', { length: minimumRun, limit: reasoningLimit })].join('\n')
   return <>
     <Heading icon={<IconInspectOutlineRegular />} title={title} help={help} label={label}>
       {drillDown('all', label('callCount', { count: formatExactTokens(all.length, t) }))}
     </Heading>
     <dl className={dialog.details}>
       {measured !== all.length && <><dt>{label('measured')}</dt><dd>{measured}/{all.length}</dd></>}
-      {!!measured && <Usage usage={totals} label={label} t={t} />}
+      {!!measured && <Usage usage={totals} weekly={weekly} label={label} t={t} />}
       <dt>{drillDown('polls', label('polls'))}</dt><dd>{report.polls.length}</dd>
       <dt>{label('pollInput')}</dt><dd>{pollInput == null ? label('unknown') : formatExactTokens(pollInput, t)}</dd>
       <dt>{drillDown('truncated', label('truncated'))}</dt><dd>{report.truncated.length}</dd>

@@ -4,6 +4,7 @@ import { cacheHitRate } from '@deepseek-ai/dsh-experimental-client-ui-stats/src/
 import { billedInputTokens } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/StatsPills.tsx'
 import { modelToolOwners } from '../../shared/model-call-tools.js'
 import { cancelledToolId } from '../native-chat/tools.js'
+import { formatWeekly, weeklyCall, weeklyTotal } from '../native-chat/weekly-usage.js'
 import { turnRate, updateCodexStats } from './rollout-projection.js'
 
 function stepUsage(usage) {
@@ -32,7 +33,7 @@ function responseOwners(calls, events, running) {
 }
 
 /** 只重组统计表中的明细。工具参数、结果裁剪和回答预览仍由 DSH 的统计折叠器处理。 */
-function responseSteps(turn, events, calls, running) {
+function responseSteps(turn, events, calls, running, rates) {
   const owners = responseOwners(calls, events, running)
   const groups = new Map(calls.map(call => [call.index + 1, newState(turn, call.index + 1)]))
   const times = new Map()
@@ -80,22 +81,23 @@ function responseSteps(turn, events, calls, running) {
     executions.push(...state.calls.values())
     const step = stepMetrics(state)
     steps.push({ ...step, aborted: false, toolPending: state.toolOpen,
+      weekly: formatWeekly(weeklyCall(call, rates)),
       codexKind: call ? 'call' : calls.length ? 'pending' : 'chat',
       eventTime: call?.time ?? times.get(key), recordedAt: call?.time, inputDelta: call?.inputDelta })
   }
   return { steps, toolWall: toolSpanUnion(executions) }
 }
 
-function projectTurn(events, calls, stats) {
+function projectTurn(events, calls, stats, rates) {
   const start = events[0]
   const end = events.at(-1)
   const running = end.type !== 'turn/end'
-  const { steps, toolWall } = responseSteps(start.data.turn, events, calls, running)
+  const { steps, toolWall } = responseSteps(start.data.turn, events, calls, running, rates)
   const metrics = aggregateTurn(start.data.turn, steps)
   const duration = stats?.durationMs ?? end.data.codexDurationMs
   const usage = stats?.usage
   return {
-    ...metrics, ...usageCells(usage), toolWall, running, startTime: start.time,
+    ...metrics, ...usageCells(usage), toolWall, running, startTime: start.time, weekly: formatWeekly(stats?.weekly),
     interrupted: !running && end.data.reason.kind === 'aborted',
     aborted: !running && end.data.reason.kind === 'error',
     context: steps[calls.length - 1]?.context ?? null,
@@ -153,13 +155,14 @@ export function createStatsRows() {
       stepCount += readings?.calls ?? details?.length ?? 0
       const unchanged = old && old.details === details && old.readings === readings
         && (old.events === events || old.events.length === events.length && old.events.every((event, index) => event === events[index]))
-      const metrics = unchanged ? old.metrics : projectTurn(events, details ?? [], readings)
+      const metrics = unchanged ? old.metrics : projectTurn(events, details ?? [], readings, stats?.weeklyRates)
       const result = unchanged && old.row === row ? old.result : withNativeEvents(metrics, row)
       cache.set(start, { events, details, readings, row, metrics, result })
       turns.push(result)
     }
     const sessionTotals = stats && usage && {
       turnCount: stats.byTurn.size, stepCount: stats.calls, context: billedInputTokens(usage), ...usageCells(usage),
+      weekly: formatWeekly(weeklyTotal(stats, usage)),
       ...timingCells(stats), wall: stats.timedTurns ? stats.durationMs : null,
       tool: null, toolWall: null, toolPending: 0,
     }
@@ -174,7 +177,8 @@ export function createStatsRows() {
           if (stats?.byTurn.has(id)) selected[id] = stats.byTurn.get(id)
         }
         const subset = updateCodexStats(undefined, selected)
-        return { ...totals, context: totals.cacheContext, stepCount, ...(subset && timingCells(subset)) }
+        return { ...totals, context: totals.cacheContext, stepCount, ...(subset && timingCells(subset)),
+          weekly: subset?.byTurn.size === turns.length ? formatWeekly(weeklyTotal(subset)) : undefined }
       },
     }
   }

@@ -12,6 +12,7 @@ import { recordCompletedTool, updateExecutions } from './rollout-efficiency.mjs'
 import { contextBreakdown, contextComposition, matchUserMessage, recordContextItem, retainedMessages } from './rollout-context.mjs'
 import { indexGeneratedImage, indexImageViews, recordImageView } from './rollout-images.mjs'
 import { recordAgentMessage } from './rollout-agents.mjs'
+import { createWeeklyReader } from './weekly-usage.mjs'
 
 const statuses = new Set(['pending', 'in_progress', 'completed'])
 const userCancelled = /^(?:aborted by user(?: after \d[\d.msµnh ]*)?\.?|Wall time: \d+(?:\.\d+)? seconds\r?\naborted by user)\s*$/i
@@ -46,7 +47,7 @@ function displayPermission(recorded, turn) {
 }
 
 /** 仅消费 Codex 原生 rollout 中已落盘的结构化事实。后续读取从上次字节位置继续。 */
-export function createRolloutFacts(path, signal, threadId, images, contextTimeline = false) {
+export function createRolloutFacts(path, signal, threadId, images, contextTimeline = false, readRates) {
   if (!path || !isAbsolute(path)) return undefined
   const pendingPlans = new Map()
   const pendingToolCalls = new Map()
@@ -57,6 +58,8 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
   const turnContexts = new Map()
   const turnImageViews = new Map()
   const turnAgentMessages = new Map()
+  const plans = new Map()
+  let weeklyReader
   let rebuildTurns = false
   let turns = []
   let offset = 0
@@ -102,20 +105,34 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
     if (permission) return { sequence: ++permissionSequence, permission, cwd: settings.cwd, profile: settings.permission_profile }
   }
 
+  // 将套餐和模型系列映射到本会话内的系数下标。后台校准完成后只补发系数，不重发调用历史。
+  function attachWeight(row, turn) {
+    if (!turn || !row.plan || !(row.weight > 0)) return
+    const key = JSON.stringify([row.account, row.plan])
+    const index = plans.get(key)?.index ?? plans.size * 2
+    plans.set(key, { index, row })
+    const call = turn.modelCalls.at(-1)
+    call.weekly = [index + row.family, row.weight]
+    turn.callsFrom = Math.min(turn.callsFrom ?? Infinity, call.index)
+    pendingTurns.set(turn.id, turn)
+  }
+
   function consume(text, location) {
-    if (!/"(?:task_started|turn_started|task_complete|turn_complete|turn_aborted|thread_rolled_back|thread_goal_(?:updated|cleared)|item_completed|plan_update|token_count|token_usage_record|thread_settings_applied|turn_context|response_item|compacted)"/.test(text)) return
+    if (!/"(?:session_meta|task_started|turn_started|task_complete|turn_complete|turn_aborted|thread_rolled_back|thread_goal_(?:updated|cleared)|item_completed|user_message|plan_update|token_count|token_usage_record|thread_settings_applied|turn_context|response_item|compacted|context_compacted)"/.test(text)) return
     let record
     try { record = JSON.parse(text) } catch { return }
     const value = record.payload
     if (record.type === 'token_usage_record') {
       const turn = turns.findLast(turn => turn.id === value?.turn_id)
       if (recordModelUsage(turn, value, record.timestamp)) {
+        weeklyReader?.(record, turn)
         recordResponseUsage(turn, value)
         pending.add('tokenUsage')
         pendingTurns.set(turn.id, turn)
       }
       return
     }
+    weeklyReader?.(record)
     if (record.type === 'compacted') {
       // 压缩替换整个窗口。缺少替换历史时也必须丢弃旧窗口的估算。
       const turn = currentTurn()
@@ -190,6 +207,8 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
         }
       } else if (value?.type === 'thread_rolled_back' && Number.isSafeInteger(value.num_turns) && value.num_turns > 0) {
         forgetImages(turns.splice(Math.max(0, turns.length - value.num_turns)))
+        // 客户端最后一轮移除时释放统计，下一次调用需要重新下发系数。
+        if (!turns.some(turn => turn.modelCalls)) plans.clear()
         pendingPlans.clear()
         pendingToolCalls.clear()
         pendingGoalInput = undefined
@@ -341,6 +360,14 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
   }
 
   const project = {
+    weeklyRates() {
+      const result = []
+      for (const { row } of plans.values()) {
+        const pair = readRates(row)?.get(row.plan)
+        result.push(pair?.[0], pair?.[1])
+      }
+      if (result.some(Boolean)) return result
+    },
     todos: () => turns.findLast(turn => turn.todos !== undefined)?.todos,
     tokenUsage() {
       const latest = turns.findLast(turn => turn.threadUsage || turn.totalUsage)
@@ -429,6 +456,8 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
         if (identity !== undefined) invalidateProjection()
         identity = current
         generation++
+        plans.clear()
+        weeklyReader = readRates && createWeeklyReader(attachWeight)
         settingsChanges = 0
         ownedPermission = legacyPermission = undefined
         savedPlanMode = undefined
@@ -458,6 +487,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
       }
       // 每种记录只标记自己影响的字段。上下文用量变动时无需遍历旧轮次或序列化其元数据。
       const changes = {}
+      if (plans.size) pending.add('weeklyRates')
       for (const key of pending) {
         const value = project[key]()
         if (isDeepStrictEqual(value, previous[key])) continue

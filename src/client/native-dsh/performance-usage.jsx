@@ -7,6 +7,7 @@ import pill from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnUsagePanel
 import actionStyles from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/MessageIconActions.module.css'
 import { adaptSlot } from './slot-adapter.js'
 import { turnRate } from './rollout-projection.js'
+import { formatWeekly, weeklyTotal } from '../native-chat/weekly-usage.js'
 import { Efficiency, efficiencyLabels } from './efficiency.jsx'
 
 const locale = 'codex.performance'
@@ -53,9 +54,15 @@ function SessionActivity({ Native, label, useProjection, t, ...props }) {
   </>
 }
 
-function SessionUsage({ Native, t, ...props }) {
-  const reasoning = props.useProjection('tokenUsage', usage => usage?.reasoningTokens)
+function SessionUsage({ Native, label, t, ...props }) {
+  const detailed = props.usePerformanceUsage(mode => mode === 'detailed')
+  const usage = props.useProjection('tokenUsage')
+  const weekly = props.useProjection('codexStats', stats => detailed && usage ? weeklyTotal(stats, usage) : undefined)
+  const reasoning = usage?.reasoningTokens
   function usageText(key, values) {
+    if (weekly != null && (key === 'stats.cacheHit' || key === 'stats.dialog.usageTitle')) {
+      return t(key, values) + ' · ' + label('weeklyValue', { value: formatWeekly(weekly) })
+    }
     if (key !== 'message.turnUsage.output' || reasoning == null) return t(key, values)
     const tokens = t('message.turnUsage.count', { count: formatExactTokens(reasoning, t) })
     return t(key) + t('message.turnUsage.reasoning', { tokens })
@@ -90,6 +97,11 @@ function TurnPerformance({ Native, label, node, renderSlot, ...props }) {
   if (!detailed) return <Native {...props} node={node} renderSlot={renderSlot} />
   // 轮次用量没有可靠的逐消息归属。直接交给原生轮尾面板，不伪造助手消息或流片段。
   const usage = stats?.usage
+  function usageText(key, values) {
+    const text = props.t(key, values)
+    if (stats?.weekly == null || key !== 'message.turnUsage.consumed' && key !== 'message.turnUsage.title') return text
+    return text + ' · ' + label('weeklyValue', { value: formatWeekly(stats.weekly) })
+  }
   const inActions = !!node.data.closing?.finalNode.messageId
   const view = inActions && usage ? { ...node, data: { ...node.data, tokenUsage: usage } } : node
   const slot = inActions ? 'conversation.chat.assistant-actions' : 'conversation.chat.turnTail'
@@ -104,13 +116,13 @@ function TurnPerformance({ Native, label, node, renderSlot, ...props }) {
     if (name !== slot || !(timed || showUsage || hasCalls)) return children
     const metrics = <>
       {timed && <TurnTiming durationMs={durationMs} ttftMs={stats?.ttftMs} usage={usage} label={label} t={props.t} />}
-      {showUsage && <TurnUsagePanel usage={usage} t={props.t} />}
+      {showUsage && <TurnUsagePanel usage={usage} t={usageText} />}
       {hasCalls && <Efficiency turnId={turnId} useProjection={props.useProjection} label={label} t={props.t} />}
     </>
     // turnTail 纵向排列各插件。统计控件单独复用消息操作行，其他插件仍保留原有位置。
     return <>{children}{inActions ? metrics : <div className={actionStyles.actions}>{metrics}</div>}</>
   }
-  return <Native {...props} node={view} renderSlot={renderWithTiming} />
+  return <Native {...props} node={view} t={usageText} renderSlot={renderWithTiming} />
 }
 
 /** 只改 Codex 会话的底栏和轮次尾部。两处共用 DSH 的「性能与用量」偏好。 */

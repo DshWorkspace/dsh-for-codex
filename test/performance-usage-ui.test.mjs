@@ -9,7 +9,7 @@ import { transformSync } from 'esbuild'
 import { patchedDshSource } from '../scripts/patched-dsh-source.mjs'
 import { projectCodexTurns } from '../src/client/native-chat/events.js'
 import { trajectoryCoordinates } from '../src/client/native-chat/trajectory.js'
-import { updateCodexStats } from '../src/client/native-dsh/rollout-projection.js'
+import { applyUsageFrame, updateCodexStats } from '../src/client/native-dsh/rollout-projection.js'
 
 // 用实际 DSH 底栏与轮尾组件验证数据契约。仅替换依赖浏览器的基础控件。
 const primitives = `
@@ -151,6 +151,25 @@ test('统计表逐次归属并行和跨响应的工具，整轮与会话合计�
   assert.match(legacy[2], /聊天步骤/)
   assert.match(legacy.at(-1), /本窗口合计/)
   assert.doesNotMatch(legacy.slice(2).join(' '), /模型调用 #/)
+})
+
+test('统计页按逐次模型汇总周额度，分支缺少继承明细时全量合计不冒用本窗口估算', () => {
+  const table = statsTable()
+  const entries = projectCodexTurns([{ id: 't', status: 'completed',
+    items: [{ id: 'answer', type: 'agentMessage', text: '回答' }] }])
+  const turns = [aggregateTurn(entries[0].event.data.turn, [])]
+  const usage = { uncachedInputTokens: 20, cacheReadTokens: 70, cacheWriteTokens: 0, outputTokens: 10, totalTokens: 100 }
+  const total = { ...usage, uncachedInputTokens: 40, cacheReadTokens: 140, outputTokens: 20, totalTokens: 200 }
+  const codexCallDetails = new Map([['t', [
+    { index: 0, usage, weekly: [0, 0.37] }, { index: 1, usage, weekly: [1, 0.01], messageId: 'answer' },
+  ]]])
+  const codexStats = applyUsageFrame(undefined, { weeklyRates: [0.1, 0.2], turnStats: { t: { calls: 2, usage: total } } }, codexCallDetails)
+  const weekly = tokenUsage => [...table(entries, turns, { projections: { codexCallDetails, codexStats, tokenUsage } })
+    .matchAll(/周额度 ≈([\d.]+)%/g)].map(match => match[1])
+  const rows = ['0.039', '0.037', '0.002']
+  assert.deepEqual(weekly(total), [...rows, '0.039'])
+  assert.deepEqual(weekly(undefined), [...rows, '0.039'])
+  assert.deepEqual(weekly({ ...total, totalTokens: 500, outputTokens: 320 }), rows)
 })
 
 test('统计明细的工具参数保留全部预设回答，工具结果只记录实际答复', () => {
@@ -295,6 +314,13 @@ test('DSH 简洁与详细模式显示各自的读数，其他来源保留原生�
   assert.match(render(usage, 'compact'), /缓存命中 70%/)
   assert.match(render(usage, 'detailed'), /140 tok/)
   assert.match(render(tail, 'detailed'), /首 Token 250毫秒.*整轮均速 10 tok\/s.*用量 140 tok/)
+  projections.codexStats = updateCodexStats(projections.codexStats, {
+    answer: { ...projections.codexStats.byTurn.get('answer'), weekly: 0.0369 },
+  })
+  for (const entry of [usage, tail]) {
+    assert.match(render(entry, 'detailed'), /周额度 ≈0.037%/)
+    assert.doesNotMatch(render(entry, 'compact') + render(entry, 'detailed', 'native'), /周额度/)
+  }
   assert.doesNotMatch(render(tail, 'compact'), /首 Token|用量/)
   assert.match(render(activity, 'compact', 'native'), /99 tok\/s/)
   assert.doesNotMatch(render(tail, 'detailed', 'native'), /首 Token|用量/)

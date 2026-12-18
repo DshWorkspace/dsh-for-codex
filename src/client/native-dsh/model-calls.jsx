@@ -15,7 +15,7 @@ function ModelCallHeader({ turnId, itemId, useProjection, label, t }) {
   const title = [label('callId', { number: call.number })]
   if (call.reasoningTokens != null) title.push(label('reasoning', { count: formatExactTokens(call.reasoningTokens, t) }))
   if (call.mode) title.push(label(call.mode))
-  return <CallDetails call={call.detail} title={title.join(' · ')} label={label} t={t} />
+  return <CallDetails call={call.detail} title={title.join(' · ')} label={label} t={t} useProjection={useProjection} />
 }
 
 /** 复用原生节点本身的折叠和定位。标题晚到时保持工具与正文的组件身份。 */

@@ -14,7 +14,7 @@ import { modelSelectionOf, withModelDefault } from '../../shared/model-selection
 import { permissionOf } from '../../shared/permissions.js'
 import { planModeOf } from '../../shared/plan-mode.js'
 import { createHistoryNavigation } from './history-navigation.js'
-import { createRolloutProjection, updateCodexStats } from './rollout-projection.js'
+import { applyUsageFrame, createRolloutProjection } from './rollout-projection.js'
 import { contextOverlay, createContextTimeline, hasContextViewer } from './context-timeline.js'
 import { createSessionQueue } from './session-queue.js'
 import { projectAsyncQuestions, projectNativeQuestions } from './native-questions.js'
@@ -619,8 +619,10 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
         if ('contextPressure' in frame) contextPressure.set(frame.contextPressure ?? undefined)
         if ('contextBreakdown' in frame) contextBreakdown.set(frame.contextBreakdown ?? undefined)
         if ('tokenUsage' in frame) tokenUsage.set(frame.tokenUsage ?? undefined)
-        if (frame.turnStats) codexStats.set(updateCodexStats(codexStats.getSnapshot(), frame.turnStats))
         rollout.update(frame)
+        if (frame.turnStats || frame.turnModelCalls || 'weeklyRates' in frame) {
+          codexStats.set(applyUsageFrame(codexStats.getSnapshot(), frame, modelCalls.getSnapshot()))
+        }
         timeline.update(frame)
         if ('turnPermission' in frame) {
           recordedTurnPermission = frame.turnPermission ?? undefined

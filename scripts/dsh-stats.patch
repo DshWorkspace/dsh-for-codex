@@ -11,14 +11,26 @@
    if (view.showContextDelta) {
 --- a/client/StatsTable.tsx
 +++ b/client/StatsTable.tsx
-@@ -924,5 +924,5 @@
+@@ -185,4 +185,5 @@
+ /** Fields the scope markers read from a turn or step row. */
+ interface ScopeState {
++  readonly weekly?: string
+   readonly running: boolean
+   readonly interrupted: boolean
+@@ -659,4 +660,5 @@
+   return (
+     <Fragment>
++      {value.weekly && <div className={css.stepGap}>{t('weeklyValue', { value: value.weekly })}</div>}
+       {value.running ? <span className={css.stateRunning}>{t('state.running')}</span> : null}
+       {!value.running && value.interrupted
+@@ -924,5 +926,5 @@
  function TimeCell({ value, scale, gap, className, trackClass, now, t }: TimeCellProps): ReactElement {
    const total = totalSpan(value, now)
 -  if (total === null || total <= 0) {
 +  if (total === null || total < 0) {
      return (
        <td className={className} data-column="time" data-label={t('column.time')} title={t('unknown')}>
-@@ -954,7 +954,7 @@
+@@ -954,7 +956,7 @@
    }
    const parts = [
 -    t('bar.ttft', { value: formatMs(ttft) }),
@@ -29,21 +41,27 @@
 +    ...isNumber(toolSpan) ? [t('bar.tool', { value: formatMs(tool) })] : [],
      t('bar.rest', { value: formatMs(rest) }),
      t('bar.wall', { value: formatMs(total) }),
-@@ -996,5 +996,5 @@
+@@ -996,5 +998,5 @@
      startTime: null,
      wall: totals.wall,
 -    ttft: totals.ttft,
 +    ttft: totals.ttftSum ?? totals.ttft,
      model: totals.model,
      tool: totals.tool,
-@@ -1257,5 +1257,5 @@
+@@ -1006,4 +1008,5 @@
+         <span className={css.totalsTitle}>{full ? t('totals.full') : t('totals.window')}</span>
+         <span className={css.totalsMeta}>{` · ${t('summary', { turns: totals.turnCount, steps: totals.stepCount })}`}</span>
++        {totals.weekly && <div className={css.totalsMeta}>{t('weeklyValue', { value: totals.weekly })}</div>}
+       </td>
+       <td className={css.turnMetric} />
+@@ -1257,5 +1260,5 @@
    }
    if (step.tools.length === 0) {
 -    const label = step.running ? t('did.working') : step.aborted ? t('did.aborted') : t('did.answer')
 +    const label = step.running ? t('did.working') : step.aborted ? t('did.aborted') : step.answer === null ? DASH : t('did.answer')
      nodes.push(<span key="text">{label}</span>)
      nodes.push(<Fragment key="answer">{answerPreview(step.answer)}</Fragment>)
-@@ -1787,10 +1787,11 @@
+@@ -1787,10 +1790,11 @@
    }
    for (const step of shown) {
 -    emitCompactionsUntil(step.startTime)
@@ -57,14 +75,14 @@
 +    const recordedAt = step.recordedAt ?? step.startTime
      const hasAnswer = step.answerBody !== null
      const hasDetail = step.calls.length > 0 || hasAnswer
-@@ -1812,5 +1813,5 @@
+@@ -1812,5 +1816,5 @@
                  className={css.rowToggle}
                  aria-expanded={expanded}
 -                aria-label={t('step.toggle.aria', { step: step.step })}
 +                aria-label={t('step.toggle.aria', { step: step.step, kind: step.codexKind })}
                  title={t('detail.title')}
                  onClick={(event) => {
-@@ -1819,10 +1820,10 @@
+@@ -1819,10 +1823,10 @@
                  }}
                >
 -                {t('step.label', { step: step.step })}
@@ -78,7 +96,7 @@
 +          {step.codexKind || isNumber(step.startTime)
              ? null
              : (
-@@ -1839,7 +1840,7 @@
+@@ -1839,7 +1843,7 @@
          <td
            className={css.promptCell}
 -          title={isNumber(step.startTime)
@@ -88,7 +106,7 @@
 +              t('step.started.title', { time: formatDateTimeMs(recordedAt) }),
                ...visibleGap === undefined ? [] : [t('bar.gap', { value: formatMs(visibleGap) })],
              ].join('\n')
-@@ -1847,8 +1848,8 @@
+@@ -1847,8 +1851,8 @@
          >
            <span className={css.stepWhen}>
 -            {isNumber(step.startTime)
@@ -99,7 +117,7 @@
 +                  <span className={css.stepClock}>{formatStepClock(recordedAt)}</span>
                    {visibleGap === undefined
                      ? null
-@@ -1867,5 +1868,5 @@
+@@ -1867,5 +1871,5 @@
            value={step.context}
            className={css.stepMetric}
 -          delta={deltas === null ? null : deltas.get(step.step) ?? null}
@@ -108,22 +126,24 @@
          />
 --- a/client/stats-contract.ts
 +++ b/client/stats-contract.ts
-@@ -102,4 +102,8 @@
+@@ -102,4 +102,9 @@
  /** Measured metrics of one step. */
  export interface StatsStepMetrics {
++  readonly weekly?: string
 +  readonly codexKind?: string
 +  readonly eventTime?: number
 +  readonly recordedAt?: number
 +  readonly inputDelta?: number
    readonly turn: number
    readonly step: number
-@@ -144,4 +148,5 @@
+@@ -144,4 +149,6 @@
  /** Aggregate of one turn. */
  export interface StatsTurnMetrics {
++  readonly weekly?: string
 +  readonly cumulativeInput?: number | null
    readonly turn: number
    readonly steps: readonly StatsStepMetrics[]
-@@ -309,4 +314,6 @@
+@@ -309,4 +316,6 @@
  /** Snapshot published to the view component. */
  export interface StatsSnapshot {
 +  readonly sessionTotals?: import('./stats-aggregate.ts').StatsTotals
@@ -132,13 +152,14 @@
    readonly stepCount: number
 --- a/client/stats-aggregate.ts
 +++ b/client/stats-aggregate.ts
-@@ -356,4 +356,5 @@
+@@ -356,4 +356,6 @@
  /** Totals over the turns loaded in the current window. */
  export interface StatsTotals {
++  readonly weekly?: string
 +  readonly ttftSum?: number
    readonly turnCount: number
    readonly stepCount: number
-@@ -383,4 +384,5 @@
+@@ -383,4 +385,5 @@
  export function turnContext(turn: StatsTurnMetrics, mode: ContextMode): number | null {
    if (mode === 'latest') return turn.context
 +  if (turn.cumulativeInput !== undefined) return turn.cumulativeInput

@@ -5,6 +5,7 @@ import { createCatalogActivityMonitor } from './catalog-activity.mjs'
 import { watchNativeHistory } from './history-watch.mjs'
 import { createHistoryTail, readItemTail, readThreadTurns } from './live-history.mjs'
 import { createRolloutFacts } from './rollout-facts.mjs'
+import { createWeeklyCalibration } from './weekly-calibration.mjs'
 import { createNativeUnreadMonitor } from './unread-watch.mjs'
 import { watchConversationQueue } from './queue-watch.mjs'
 import { readThreadModels } from './model-preferences.mjs'
@@ -77,6 +78,7 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
   watchTitleHistory, models, imageViews) {
   const watchNativeUnread = createNativeUnreadMonitor()
   const watchCatalogActivity = createCatalogActivityMonitor()
+  const weeklyCalibration = createWeeklyCalibration(ownerSignal)
   return {
     path: subscriptionPaths.codex,
     methods: ['GET'],
@@ -210,7 +212,8 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
           async function sendFacts() {
             const path = observedThread.path
             if (!path) return
-            rolloutFacts ??= createRolloutFacts(path, signal, threadId, imageViews, contextTimeline)
+            rolloutFacts ??= createRolloutFacts(path, signal, threadId, imageViews, contextTimeline,
+              weeklyCalibration(connection.initialize.codexHome, signal, wakeFacts))
             const facts = await rolloutFacts?.read({ path, changesOnly: true })
             if (!facts || signal.aborted) return
             const { settingsStamp: stamp, ...projection } = facts
