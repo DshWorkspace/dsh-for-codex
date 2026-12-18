@@ -1,5 +1,5 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import { IconAgentPresetOutlineRegular, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IconAgentPresetOutlineRegular, IconCodeOutlineRegular, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
 import { cloneElement, createElement, isValidElement, useCallback, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react'
 import { toggleWorkspaceAgent, workspaceSessionFilter } from './aggregate-workspace-filter.js'
 import { preserveAbsentSessionOrder } from './aggregate-workspace-groups.js'
@@ -8,32 +8,39 @@ import { SourceMark } from './source-brand.jsx'
 
 const allAgents = 'aggregate/agents-all'
 const sourceOption = 'aggregate/agent/'
+const execOption = 'codex/show-exec'
 
-function AgentViewOptions({ Native, native, sources, selection, setSelection, t }) {
+function SessionViewOptions({ Native, native, sources, selection, workspaceAgents, showExec, t }) {
   const menu = Native(native)
   if (!isValidElement(menu) || menu.type !== Menu) return menu
   const { items, selectedIds, onSelect } = menu.props
   const sourceIds = sources.map(source => source.id)
   return cloneElement(menu, {
-    items: [...items,
-      { type: 'separator', id: 'aggregate/agents-separator' },
-      { type: 'label', id: 'aggregate/agents-label', text: t('agents') },
-      { id: allAgents, label: t('allAgents'), icon: <IconAgentPresetOutlineRegular /> },
-      ...sources.map(source => ({ id: sourceOption + source.id, label: source.name, icon: <SourceMark source={source} size={16} /> })),
+    items: [
+      ...items.flatMap(item => item.id === 'only-archived'
+        ? [item, { id: execOption, label: t('showExec'), icon: <IconCodeOutlineRegular /> }] : [item]),
+      ...(workspaceAgents ? [
+        { type: 'separator', id: 'aggregate/agents-separator' },
+        { type: 'label', id: 'aggregate/agents-label', text: t('agents') },
+        { id: allAgents, label: t('allAgents'), icon: <IconAgentPresetOutlineRegular /> },
+        ...sources.map(source => ({ id: sourceOption + source.id, label: source.name, icon: <SourceMark source={source} size={16} /> })),
+      ] : []),
     ],
     selectedIds: [...selectedIds,
-      ...(selection === null ? [allAgents] : []),
-      ...(selection ?? sourceIds).map(id => sourceOption + id),
+      ...(showExec.getSnapshot() ? [execOption] : []),
+      ...(workspaceAgents && selection === null ? [allAgents] : []),
+      ...(workspaceAgents ? (selection ?? sourceIds).map(id => sourceOption + id) : []),
     ],
     onSelect(id) {
-      if (id === allAgents) setSelection(null)
-      else if (id.startsWith(sourceOption)) setSelection(toggleWorkspaceAgent(selection, sourceIds, id.slice(sourceOption.length)))
+      if (id === execOption) showExec.set(!showExec.getSnapshot())
+      else if (id === allAgents) workspaceAgents.set(null)
+      else if (id.startsWith(sourceOption)) workspaceAgents.set(toggleWorkspaceAgent(selection, sourceIds, id.slice(sourceOption.length)))
       else onSelect(id)
     },
   })
 }
 
-function withFilteredSessionRows(element, { includesSource, selection, filterRows }) {
+function withFilteredSessionRows(element, { includesSource, selection, filterRows, showExec }) {
   const { props } = element
   const { list, rowState, workspaces, sessionIds, ungroupedSessionIds, setSessionOrder } = props
   // 原生浏览器仍保存完整目录和顺序。把拖动后的可见成员放回完整排列中的原位置。
@@ -41,7 +48,7 @@ function withFilteredSessionRows(element, { includesSource, selection, filterRow
     const previous = sessionIds ?? workspaces.find(row => row.workspaceId === account)?.sessionIds ?? ungroupedSessionIds
     setSessionOrder(account, preserveAbsentSessionOrder(previous, order, new Set(order)))
   }
-  const common = { setSessionOrder: saveOrder, animationResetKey: `${props.animationResetKey}/${JSON.stringify(selection)}` }
+  const common = { setSessionOrder: saveOrder, animationResetKey: `${props.animationResetKey}/${JSON.stringify(selection)}/${showExec}` }
   if (sessionIds) {
     return cloneElement(element, { ...common, sessionIds: sessionIds.filter(workspaceSessionFilter(list, includesSource)) })
   }
@@ -53,22 +60,21 @@ function withFilteredSessionRows(element, { includesSource, selection, filterRow
   })
 }
 
-function renderWorkspaceAgentFilter(tree, filter, sources, t, setSelection, useSearchSessions) {
+function renderWorkspaceFilter(tree, filter, sources, t, workspaceAgents, showExec, useSearchSessions) {
   const { selection, includesSource } = filter
   return adaptChildren(tree, element => {
     const { type: Native, props } = element
     if (typeof Native !== 'function') return element
     if (typeof props.onGroupPick === 'function' && typeof props.onArchivedFilterPick === 'function') {
-      return <AgentViewOptions key={element.key} Native={Native} native={props} sources={sources} selection={selection}
-        setSelection={setSelection} t={t} />
+      return <SessionViewOptions key={element.key} Native={Native} native={props} sources={sources} selection={selection}
+        workspaceAgents={workspaceAgents} showExec={showExec} t={t} />
     }
-    if (selection === null) return element
-    if (props.rowState && typeof props.setSessionOrder === 'function' && props.list) {
+    if (filter.active && props.rowState && typeof props.setSessionOrder === 'function' && props.list) {
       return withFilteredSessionRows(element, filter)
     }
     if (props.remote && typeof props.useSessions === 'function' && typeof props.onUnarchive === 'function') {
       const { remote } = props
-      const items = remote.items.filter(item => includesSource(item.sessionId))
+      const items = filter.active ? remote.items.filter(item => includesSource(item.sessionId)) : remote.items
       return cloneElement(element, { useSessions: useSearchSessions,
         // 筛选刚改变时，新查询尚未替换上一页，也要立即移除旧来源的内容命中。
         remote: items.length === remote.items.length ? remote : { ...remote, items, hasMore: false },
@@ -83,29 +89,40 @@ export function createAggregateWorkspaceOrder() {
   return createSnapshotStore([], { persist: { name: 'dsh.aggregate.workspace-order.v1' } })
 }
 
-/** 复用原生浏览器，续接稳定目录偏好并在其列表子视图应用来源筛选。 */
-export function withAggregateWorkspaceView(Native, combined, sources, t) {
-  const { sessions, workspaces, workspaceAliases, workspaceAgents, manageWorkspace } = combined
-  const { sidebarFilter } = workspaces
-  const setSelection = value => workspaceAgents.set(value)
+/** 筛选只作用于浏览器子视图，原生导航保留当前打开的会话。 */
+export function withWorkspaceFilters(Native, combined, sources, t, showExec) {
+  const { sessions, workspaces: { sidebarFilter }, workspaceAgents } = combined ?? sources[0]
+  return function FilteredWorkspaceBrowser(props) {
+    const filter = useSyncExternalStore(sidebarFilter.subscribe, sidebarFilter.getSnapshot)
+    const { active, sourceIds, includesSource } = filter
+    const archivedFilter = props.useStore(state => state.archivedFilter ?? 'default')
+    // 搜索结果会在切换筛选时保持挂载。始终使用同一组 Hook，只切换可见 ID。
+    const useSearchSessions = useCallback(select => {
+      const list = props.useSessions(state => state)
+      const visible = useMemo(() => active ? { ...list, ids: list.ids.filter(includesSource) } : list, [list, active, includesSource])
+      return select(visible)
+    }, [props.useSessions, active, includesSource])
+    const searchSessions = useCallback(async (query, signal) => {
+      const result = await sessions.search(query, signal, combined ? { sourceIds, archivedFilter } : archivedFilter)
+      if (!result.ok) throw new Error(result.error.message)
+      return result.value
+    }, [sourceIds, archivedFilter, filter.showExec])
+    const browser = { ...props, searchSessions }
+    return typeof Native === 'function'
+      ? renderWorkspaceFilter(Native(browser), filter, sources, t, workspaceAgents, showExec, useSearchSessions)
+      : createElement(Native, browser)
+  }
+}
+
+/** 续接聚合目录的工作区操作、展开状态与顺序。 */
+export function withAggregateWorkspaceView(Native, combined) {
+  const { sessions, workspaces, workspaceAliases, manageWorkspace } = combined
   return function AggregateWorkspaceBrowser(props) {
     const { actions, useStore } = props
     const snapshot = useSyncExternalStore(workspaces.list.subscribe, workspaces.list.getSnapshot)
-    const filter = useSyncExternalStore(sidebarFilter.subscribe, sidebarFilter.getSnapshot)
-    const { sourceIds, includesSource } = filter
     const view = useStore(state => state)
     const priorView = useRef(view)
     const targets = useRef(new WeakMap())
-    const useSearchSessions = useCallback(select => {
-      const list = props.useSessions(state => state)
-      const visible = useMemo(() => ({ ...list, ids: list.ids.filter(includesSource) }), [list, includesSource])
-      return select(visible)
-    }, [props.useSessions, includesSource])
-    const searchSessions = useCallback(async (query, signal) => {
-      const result = await sessions.search(query, signal, { sourceIds, archivedFilter: view.archivedFilter })
-      if (!result.ok) throw new Error(result.error.message)
-      return result.value
-    }, [sourceIds, view.archivedFilter])
     const useWorkspaceActionRequest = useCallback(select => props.useWorkspaceActionRequest(request => {
       if (request === null) return select(null)
       if (!targets.current.has(request)) {
@@ -150,9 +167,6 @@ export function withAggregateWorkspaceView(Native, combined, sources, t) {
       if (Object.keys(migratedOrders).length) actions.syncSessionOrders(migratedOrders)
     }, [actions, snapshot, view, workspaceAliases])
 
-    const browser = { ...props, actions: aggregateActions, searchSessions, useWorkspaceActionRequest }
-    return typeof Native === 'function'
-      ? renderWorkspaceAgentFilter(Native(browser), filter, sources, t, setSelection, useSearchSessions)
-      : createElement(Native, browser)
+    return Native({ ...props, actions: aggregateActions, useWorkspaceActionRequest })
   }
 }

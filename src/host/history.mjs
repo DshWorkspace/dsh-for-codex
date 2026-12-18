@@ -1,6 +1,6 @@
 import { isAbsolute, join } from 'node:path'
 import { CodexRpcError, readCodex, withCodexReader } from './app-server.mjs'
-import { createCatalogReader, readArchivedCatalog, readChildThreads, readProjectPage, readThreadSummary } from './catalog.mjs'
+import { catalogSourceKinds, createCatalogReader, readArchivedCatalog, readChildThreads, readProjectPage, readThreadSummary } from './catalog.mjs'
 import { createWatchRoute } from './live-watch.mjs'
 import { createImageViewRoute } from './rollout-images.mjs'
 import { readThreadTurns } from './live-history.mjs'
@@ -197,6 +197,7 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
         searchTerm: requiredParam(query, 'searchTerm', '缺少搜索内容。'),
         sortKey: 'updated_at',
         limit: 20,
+        ...(query.get('includeExec') === '1' && { sourceKinds: catalogSourceKinds }),
         ...(query.get('archived') === '1' && { archived: true }),
         ...optionalParams(query, ['cursor']),
       }, socketPath, signal)

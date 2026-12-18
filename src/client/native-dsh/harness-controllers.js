@@ -1,5 +1,5 @@
 import { combineSnapshots } from './combine-snapshots.js'
-import { filterWorkspaceRows } from './aggregate-workspace-filter.js'
+import { workspaceSidebarFilter } from './aggregate-workspace-filter.js'
 import { codexFileScopePrefix, standaloneExternalWorkspacePrefix } from '../../shared/dual-web-entry.js'
 import { aggregateDirectoryWorkspaceId, projectAggregateWorkspaceGroups } from './aggregate-workspace-groups.js'
 import { reuseOrder, reuseWorkspace } from '../workspaces.js'
@@ -463,15 +463,9 @@ export function createHarnessControllers(sources, restore, baseId,
     unpinSession: id => mutateSession(id, 'unpinSession'),
   }
 
-  // 折叠计数与侧栏共用来源判断，导航、拖动和历史恢复仍读取完整目录。
   if (workspaceAgents) {
-    workspaces.sidebarFilter = combineSnapshots([workspaceAgents], ([selection]) => {
-      const sourceIds = selection === null ? undefined : new Set(selection)
-      const includesSource = id => !sourceIds || sourceIds.has(sessionIdentity(id).sourceId)
-      const filterRows = (rows, list, rowState) => selection === null ? rows
-        : filterWorkspaceRows(rows, list, includesSource, rowState, selection, workspaceTargets)
-      return { selection, sourceIds, includesSource, filterRows }
-    })
+    workspaces.sidebarFilter = workspaceSidebarFilter(owners.get('codex')?.workspaces.execFilter,
+      workspaceAgents, sessionIdentity, workspaceTargets)
   }
 
   return { sessions, workspaces, workspaceAgents, sessionIdentity, workspaceIdentity, workspaceTargets, manageWorkspace, archiveWorkspaceTarget,

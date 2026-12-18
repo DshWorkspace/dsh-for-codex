@@ -2063,7 +2063,7 @@ test('发送归档会话先按原生目录确认，再取消归档并恢复同�
   assert.deepEqual(messages.map(({ method }) => method).filter(method => method.startsWith('thread/') && method !== 'thread/read'),
     ['thread/list', 'thread/unarchive', 'thread/resume', 'thread/list', 'thread/resume', 'thread/queue/add'])
   assert.deepEqual(messages.find(({ method }) => method === 'thread/list').params,
-    { archived: true, includedThreadIds: [thread.id], modelProviders: [], limit: 1 })
+    { archived: true, includedThreadIds: [thread.id], modelProviders: [], limit: 1, sourceKinds: ['cli', 'vscode', 'exec'] })
 })
 
 test('恢复归档会话时，在原生 queue 可能启动前应用草稿模型和权限', async t => {
@@ -3563,6 +3563,37 @@ test('通过原生目录筛选分页，保留线程 ID 和原始时间', async t
   assert.equal(result.status, 200)
   assert.deepEqual(await result.json(), { data: [thread], nextCursor: 'next' })
   assert.deepEqual(messages.map(message => message.method), ['initialize', 'initialized', 'thread/list'])
+})
+
+test('侧栏清单保留 exec 来源，正文搜索仅在开启时纳入 exec，不加载会话', async t => {
+  const task = { id: 'saved', source: 'exec', cwd: '/work', preview: '已保存' }
+  const loaded = { ...task, id: 'loaded' }
+  const kinds = ['cli', 'vscode', 'exec']
+  const { get, messages, socketPath, directory } = await fakeCodex(t, {
+    'project/list': () => ({ result: { data: [] } }),
+    'thread/list': ({ sourceKinds, archived }) => {
+      assert.deepEqual(sourceKinds, kinds)
+      return { result: { data: [archived ? { ...task, id: 'old' } : task] } }
+    },
+    'thread/loaded/list': () => ({ result: { data: [loaded.id, task.id, 'other'] } }),
+    'thread/read': ({ threadId }) => ({ result: { thread: threadId === loaded.id ? loaded : { id: threadId, source: 'appServer' } } }),
+    'thread/search': ({ sourceKinds }) => {
+      if (sourceKinds) assert.deepEqual(sourceKinds, kinds)
+      return { result: { data: sourceKinds ? [{ thread: task, snippet: '已保存' }] : [] } }
+    },
+  })
+  const read = async path => (await get('/api/codex/' + path)).json()
+  assert.deepEqual((await read('catalog?fresh=1')).threads, [task, loaded])
+  assert.deepEqual((await read('archived')).threads, [{ ...task, id: 'old', archived: true }])
+  assert.deepEqual((await read('search?searchTerm=test')).data, [])
+  assert.equal((await read('search?searchTerm=test&includeExec=1')).data[0].thread.id, task.id)
+  const cache = join(directory, 'cache')
+  const restart = () => createHistoryRoutes(socketPath, undefined, cache).find(route => route.path === '/api/codex/catalog')
+  await restart().fetch(new Request('http://localhost/api/codex/catalog?complete=1'))
+  const warm = await (await restart().fetch(new Request('http://localhost/api/codex/catalog'))).json()
+  assert.equal(warm.complete, false)
+  assert.deepEqual(warm.threads, [task])
+  assert.equal(messages.some(({ method }) => method === 'thread/resume'), false)
 })
 
 test('归档浏览按 Codex 原生归档分页保留原会话 ID', async t => {

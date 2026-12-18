@@ -138,15 +138,16 @@ function projectWorkspaces({ threads, projects, workspacePaths, busy, error, wor
     threads.filter(thread => thread.archived).map(thread => thread.id))
   const pinnedSessionIds = reuseOrder(previous?.pinnedSessionIds,
     threads.filter(thread => thread.section?.id === pinnedSectionId).map(thread => thread.id))
+  const execSessionIds = reuseOrder(previous?.execSessionIds, threads.filter(thread => thread.source === 'exec').map(thread => thread.id))
   const state = error ? 'error' : busy ? 'loading' : 'idle'
   if (rows === previous?.items && archivedSessionIds === previous.archivedSessionIds && pinnedSessionIds === previous.pinnedSessionIds
-    && state === previous.state && workspaceCatalogReady === previous.workspaceCatalogReady
+    && execSessionIds === previous.execSessionIds && state === previous.state && workspaceCatalogReady === previous.workspaceCatalogReady
     && (error || null) === (previous.error?.message ?? null)) return previous
-  return { items: rows, archivedSessionIds, pinnedSessionIds, phase, state, workspaceCatalogReady, error: error ? remoteFailure(error) : null }
+  return { items: rows, archivedSessionIds, pinnedSessionIds, execSessionIds, phase, state, workspaceCatalogReady, error: error ? remoteFailure(error) : null }
 }
 
 function affectsWorkspace(before, thread) {
-  return before.projectId !== thread.projectId || before.cwd !== thread.cwd
+  return before.projectId !== thread.projectId || before.cwd !== thread.cwd || before.source !== thread.source
     || before.archived !== thread.archived || before.blank !== thread.blank || before.section?.id !== thread.section?.id
     || (before.createdAt || before.updatedAt) !== (thread.createdAt || thread.updatedAt)
 }

@@ -5,7 +5,7 @@ import { workspaceProjectId } from '../workspaces.js'
 import { renderArchiveSearch } from './archive-search.js'
 import { renderArchiveOrder } from './archive-order.js'
 import { codexDisplaySessionId, codexNativeWorkspaceId } from './codex-session-id.js'
-import { withAggregateWorkspaceView } from './aggregate-workspace-view.jsx'
+import { withAggregateWorkspaceView, withWorkspaceFilters } from './aggregate-workspace-view.jsx'
 import { withWorkspaceSourceMenu } from './harness-picker.jsx'
 import { installWorkspacePreview } from './workspace-preview.js'
 import { openWorkspaceCache, workspaceCacheKey } from './workspace-cache.js'
@@ -14,14 +14,14 @@ const sidebar = 'sidebar.workspaces'
 const locale = 'codex.workspace'
 const labels = {
   zh: {
-    agents: 'Agents', allAgents: '全部',
+    agents: 'Agents', allAgents: '全部', showExec: '显示 exec 会话',
     remove: '将移除项目「{name}」。会话历史和目录文件会保留，会话将按工作目录重新分组。',
     promote: '转为项目', promoting: '正在转换目录分组…', retry: '重试',
     moved: '已转为项目，迁移了 {count} 条会话。',
     partial: '已迁移 {moved} 条会话，{failed} 条失败。', failure: '无法转换目录分组。',
   },
   en: {
-    agents: 'Agents', allAgents: 'All',
+    agents: 'Agents', allAgents: 'All', showExec: 'Show exec sessions',
     remove: 'Remove project “{name}”. Session history and files are kept, and sessions are grouped by working directory.',
     promote: 'Convert to project', promoting: 'Converting the directory group…', retry: 'Retry',
     moved: 'Converted to a project and moved {count} conversations.',
@@ -149,14 +149,13 @@ export function installProjectWorkspaces(ctx, catalog, aggregate = false, combin
         // DSH 将同一个翻译函数传给所有工作区行，切换会话时保持这个引用稳定。
         const t = useCallback((key, ...args) => key === 'delete.desc'
           ? translate('remove', ...args) : props.t(key, ...args), [props.t])
-        return renderArchiveOrder(renderArchiveSearch(Native, {
-          ...props, t,
-        }, combined ? undefined : catalog.search))
+        return renderArchiveOrder(renderArchiveSearch(Native, { ...props, t }))
       }
       const browser = withPreview(codexArchive ? CodexWorkspaceBrowser : Native)
+      const filtered = withWorkspaceFilters(browser, combined, sources, translate, catalog.showExec)
       const WorkspaceBrowser = combined
-        ? withWorkspaceSourceMenu(withAggregateWorkspaceView(browser, combined, sources, translate), draftPicker)
-        : browser
+        ? withWorkspaceSourceMenu(withAggregateWorkspaceView(filtered, combined), draftPicker)
+        : filtered
       entry.component = WorkspaceBrowser
       restore = () => { if (entry.component === WorkspaceBrowser) entry.component = Native }
     }

@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { CodexRpcError, iterateCodexPages, readCodexPages } from './app-server.mjs'
+import { catalogSourceKinds } from './catalog.mjs'
 import { readThreadTurns } from './live-history.mjs'
 
 /** 原生 UUID 的不同写法指向同一个会话，非 UUID 标识保持原样。 */
@@ -39,7 +40,10 @@ export async function addressableThread(request, threadId, allowArchived = false
 }
 
 export async function isArchived(request, threadId) {
-  const { data } = await request('thread/list', { archived: true, includedThreadIds: [threadId], modelProviders: [], limit: 1 })
+  // 即使精确指定 ID，原生列表的默认来源也会排除已归档的 exec 会话。
+  const { data } = await request('thread/list', {
+    archived: true, includedThreadIds: [threadId], modelProviders: [], limit: 1, sourceKinds: catalogSourceKinds,
+  })
   return data.some(thread => thread.id === threadId)
 }
 

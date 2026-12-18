@@ -13,6 +13,8 @@ function ready(source) {
 function project(items, archivedSessionIds, sources, combined, cache) {
   const readyIds = new Set(sources.filter(ready).map(source => source.id))
   const { byId } = (combined ?? sources[0]).sessions.list.getSnapshot()
+  // 浏览器预览只记来源，不存会话 ID。exec 归属等可筛选的 Host 清单返回后再展示。
+  const execIds = sources.find(source => source.id === 'codex')?.workspaces.execFilter?.getSnapshot().ids
   const archived = new Set(archivedSessionIds)
   return cache.update(items, readyIds, row => {
     const members = combined?.workspaceTargets(row.workspaceId)
@@ -23,7 +25,7 @@ function project(items, archivedSessionIds, sources, combined, cache) {
     } else if (row.workspaceId.startsWith('project:')) activity.codex = { time: 0, registered: true }
     for (const id of row.sessionIds) {
       const summary = byId[id]
-      if (!summary || summary.origin === 'side' || summary.origin === 'subagent') continue
+      if (!summary || summary.origin === 'side' || summary.origin === 'subagent' || execIds?.has(id)) continue
       const source = combined?.sessionIdentity(id).sourceId ?? 'codex'
       const hidden = archived.has(id)
       const time = sessionActivity(summary, hidden)

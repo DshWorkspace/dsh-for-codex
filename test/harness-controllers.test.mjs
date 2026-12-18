@@ -151,6 +151,38 @@ test('侧栏来源筛选与工作区计数共享可见成员，切换来源不�
   }
 })
 
+test('聚合页按显示 ID 组合 Agents 和 exec 筛选，同名的其他来源与原始顺序不受影响', () => {
+  for (const base of ['dsh', 'codex']) {
+    const codex = source('codex')
+    const other = source('dsh')
+    const workspaceAgents = observable(null)
+    const execId = harnessSessionId('codex', 'same', base)
+    const otherId = harnessSessionId('dsh', 'same', base)
+    const ids = new Set([execId])
+    const execFilter = codex.workspaces.execFilter = observable({ ids, showExec: false })
+    const { workspaces, sessions } = createHarnessControllers([other, codex], undefined, base, { workspaceAgents })
+    const catalog = workspaces.list.getSnapshot()
+    const original = [...catalog.items[0].sessionIds]
+    const visible = () => {
+      const filter = workspaces.sidebarFilter.getSnapshot()
+      const rows = filter.filterRows(catalog.items, sessions.list.getSnapshot(), { ...catalog, archivedFilter: 'default' })
+      const members = rows.flatMap(row => row.sessionIds)
+      assert.equal(filter.includesSource(execId), members.includes(execId))
+      return members.filter(id => id === execId || id === otherId)
+    }
+    assert.deepEqual(visible(), [otherId])
+    workspaceAgents.set(['codex'])
+    assert.deepEqual(visible(), [])
+    execFilter.set({ ids, showExec: true })
+    assert.deepEqual(visible(), [execId])
+    workspaceAgents.set(['dsh'])
+    assert.deepEqual(visible(), [otherId])
+    workspaceAgents.set(null)
+    assert.deepEqual(visible(), original.filter(id => id === execId || id === otherId))
+    assert.deepEqual(workspaces.list.getSnapshot().items[0].sessionIds, original)
+  }
+})
+
 test('整组归档只交给具有批量接口的唯一工作区，目录归组变化后不会误操作主来源', async () => {
   const dsh = source('dsh')
   const codex = source('codex')

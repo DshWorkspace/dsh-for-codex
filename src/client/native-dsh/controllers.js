@@ -1,6 +1,8 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { observe, projectCatalog, remoteFailure } from './catalog.js'
+import { combineSnapshots } from './combine-snapshots.js'
+import { workspaceSidebarFilter } from './aggregate-workspace-filter.js'
 import { createCodexHistory } from './session-events.js'
 import { createSessionInput } from './session-input.js'
 import { subagentAddress } from './subagents.js'
@@ -325,7 +327,12 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
       }
     },
   }
+  // 保留完整的会话绑定和排序，只对侧栏隐藏成员。聚合页使用带来源的显示 ID。
+  const execFilter = combineSnapshots([catalog.showExec, observe(projected, state => state.workspaces.execSessionIds)],
+    ([showExec, ids]) => ({ showExec, ids: new Set(ids.map(displaySessionId)) }))
   const workspaces = {
+    execFilter,
+    ...(!aggregate && { sidebarFilter: workspaceSidebarFilter(execFilter) }),
     list: observe(projected, state => state.workspaces),
     initializeDefault: async () => undefined,
     async create({ path }) {
@@ -381,11 +388,12 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
         }
         function reconcile() {
           const { busy, selected, threads, childThreads } = catalog.store.getSnapshot()
+          const visible = thread => thread.source !== 'exec' || catalog.showExec.getSnapshot()
           // 启动期间原生目录也可能移除当前会话，不能继续等待它的历史。
           if (startupBinding && selected?.id !== startupBinding.sessionId) finishStartup()
           if (initialization === 'ready' && selected && !localSession(selected.id) && !childThreads[selected.id]
             && !threads.some(thread => thread.id === selected.id)) {
-            const next = threads.find(thread => !thread.archived)
+            const next = threads.find(thread => !thread.archived && visible(thread))
             if (next) scope.uiWorkspace.openSession(next.id)
             else scope.uiWorkspace.clearMain()
             return
@@ -395,7 +403,7 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
           initialization = 'opening'
           const saved = currentNavigation.selection?.getSnapshot()?.sessionId
           const thread = selected ?? localSession(saved) ?? threads.find(thread => thread.id === saved)
-            ?? threads.find(thread => !thread.archived && !thread.blank) ?? threads[0]
+            ?? threads.find(thread => !thread.archived && !thread.blank && visible(thread)) ?? threads.find(visible)
           // 原生启动恢复会保留全局面板。只有会话占据主栏时，才主动揭示初始会话。
           const activePanelId = scope.layout?.panelInfo.getSnapshot().activePanelId
           if (thread && !activePanelId) currentNavigation.openSession(thread.id)

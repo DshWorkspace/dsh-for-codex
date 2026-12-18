@@ -33,8 +33,8 @@ export async function saveCatalogCache(path, { projects, threads, workspacePaths
     projects: projects.map(({ id, name, roots, createdAt, updatedAt, recencyAt }) => ({
       id, name, roots, createdAt, updatedAt, recencyAt,
     })),
-    threads: threads.map(({ id, name, preview, cwd, projectId, createdAt, updatedAt, section, historyMode }) => ({
-      id, name, preview, cwd, projectId, createdAt, updatedAt, section, historyMode,
+    threads: threads.map(({ id, name, preview, cwd, projectId, createdAt, updatedAt, section, historyMode, source }) => ({
+      id, name, preview, cwd, projectId, createdAt, updatedAt, section, historyMode, source,
     })),
     workspacePaths,
   }

@@ -2640,6 +2640,54 @@ test('实时活动与历史回放共享子智能体状态，重复条目保留�
   assert.equal(history.events.getSnapshot().entries.some(({ event }) => event.type === 'tool/call'), false)
 })
 
+test('exec 筛选保留聊天和完整目录，隐藏迟到的搜索结果和实时会话', async t => {
+  const source = mockTransport(t)
+  const task = { id: 'task', source: 'exec', cwd: '/project', updatedAt: 20 }
+  const normal = { id: 'normal', source: 'vscode', cwd: '/project', updatedAt: 10 }
+  const archived = { ...task, id: 'old', archived: true, updatedAt: 5 }
+  const pending = Promise.withResolvers()
+  const searches = []
+  globalThis.fetch = async url => {
+    if (url.pathname.endsWith('/search')) {
+      searches.push([url.searchParams.get('includeExec'), url.searchParams.get('archived')])
+      return url.searchParams.has('includeExec') ? pending.promise : Response.json({ data: [] })
+    }
+    return Response.json({ projects: [], threads: url.pathname.endsWith('/archived') ? [archived] : [task, normal],
+      workspacePaths: {}, complete: true })
+  }
+  const owner = new AbortController()
+  t.after(() => owner.abort())
+  const catalog = createHistoryCatalog(owner.signal)
+  await new Promise(setImmediate)
+  const opened = []
+  const ctx = { slots: { subscribe() {} }, effect: install => t.after(install()),
+    inject(_dependencies, install) { install({ ...ctx, uiWorkspace: { openSession: id => opened.push(id) } }) } }
+  const { sessions, workspaces, start } = createCodexControllers(ctx, catalog)
+  start()
+  const rows = () => {
+    const state = workspaces.list.getSnapshot()
+    return workspaces.sidebarFilter.getSnapshot().filterRows(state.items, sessions.list.getSnapshot(), state)
+  }
+  assert.deepEqual(opened, ['normal'])
+  assert.deepEqual(rows()[0].sessionIds, ['normal'])
+  await catalog.search('word', owner.signal)
+  catalog.showExec.set(true)
+  assert.deepEqual(rows()[0].sessionIds, ['task', 'normal', 'old'])
+  assert.deepEqual(workspaces.list.getSnapshot().archivedSessionIds, ['old'])
+  catalog.select(task)
+  const search = catalog.search('word', owner.signal, 'only')
+  catalog.showExec.set(false)
+  pending.resolve(Response.json({ data: [{ thread: { ...task, id: 'match' } }] }))
+  await search
+  await source().onmessage({ data: JSON.stringify({ type: 'thread', id: 'new', thread: { ...task, id: 'new', cwd: '/new' } }) })
+  assert.deepEqual(searches, [[null, null], ['1', '1']])
+  assert.deepEqual(rows().map(row => row.sessionIds), [['normal']])
+  assert.equal(catalog.store.getSnapshot().selected.id, task.id)
+  assert.deepEqual(opened, ['normal'])
+  catalog.showExec.set(true)
+  assert.deepEqual(rows().flatMap(row => row.sessionIds).sort(), ['match', 'new', 'normal', 'old', 'task'])
+})
+
 test('目录和会话重放相同状态与未读清单时不重复通知，等待标记仍即时显示', async t => {
   mockTransport(t)
   const active = { type: 'active', activeFlags: [] }

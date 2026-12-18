@@ -4,6 +4,9 @@ import { catalogCachePath, readCatalogCache, saveCatalogCache } from './catalog-
 import { resolveWorkspacePaths } from './workspace-paths.mjs'
 import { subagentParentThreadId } from '../shared/codex-subagents.js'
 
+// 普通与 exec 会话共用一份目录，浏览器各自筛选。子代理和项目批量操作另有查询范围。
+export const catalogSourceKinds = ['cli', 'vscode', 'exec']
+
 export async function readProjectPage(request, params) {
   try {
     return await request('project/list', params)
@@ -46,7 +49,8 @@ export async function readThreads(request, filters) {
 
 /** 归档历史单独补齐，避免拖慢常规目录的首屏。 */
 export async function readArchivedCatalog(socketPath, signal) {
-  const native = await withCodexReader(socketPath, signal, request => readThreads(request, { archived: true }), 90_000)
+  const native = await withCodexReader(socketPath, signal, request =>
+    readThreads(request, { archived: true, sourceKinds: catalogSourceKinds }), 90_000)
   const threads = native.map(thread => ({ ...thread, archived: true }))
   const workspacePaths = await resolveWorkspacePaths(threads.map(thread => thread.cwd))
   signal?.throwIfAborted()
@@ -88,8 +92,7 @@ async function readUnlistedLoadedThreads(request, listed) {
   const extra = await Promise.all(ids.filter(id => !known.has(id)).map(async threadId => {
     try {
       const { thread, readState } = await request('thread/read', { threadId })
-      // 与普通原生清单保持相同的交互会话范围，无需恢复或订阅这些线程。
-      if (thread.ephemeral || thread.archived || (thread.source !== 'cli' && thread.source !== 'vscode')) return null
+      if (thread.ephemeral || thread.archived || !catalogSourceKinds.includes(thread.source)) return null
       return withBlankDraft(readState ? { ...thread, readState } : thread)
     } catch (error) {
       // 会话可能在读取清单后被卸载，也可能正在保存首条记录。
@@ -102,7 +105,9 @@ async function readUnlistedLoadedThreads(request, listed) {
 
 async function loadCatalog(socketPath, signal, complete) {
   const { projects, persisted, loaded } = await withCodexReader(socketPath, signal, async request => {
-    const [projects, persisted] = await Promise.all([readProjects(request), readThreads(request, { useStateDbOnly: !complete })])
+    const [projects, persisted] = await Promise.all([
+      readProjects(request), readThreads(request, { useStateDbOnly: !complete, sourceKinds: catalogSourceKinds }),
+    ])
     return { projects, persisted, loaded: await readUnlistedLoadedThreads(request, persisted) }
   }, complete ? 90_000 : 15_000)
 

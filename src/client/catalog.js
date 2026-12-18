@@ -47,6 +47,7 @@ export function createHistoryCatalog(signal, open) {
   const emptyTerminals = new Map()
   const backgroundTerminals = createSnapshotStore(emptyTerminals)
   const accountRateLimits = createSnapshotStore(null)
+  const showExec = createSnapshotStore(false, { persist: { name: 'dsh.codex.show-exec.v1' } })
   const store = createSnapshotStore({
     projects: [],
     threads: [],
@@ -331,6 +332,7 @@ export function createHistoryCatalog(signal, open) {
 
   const catalog = {
     store,
+    showExec,
     backgroundTerminals,
     accountRateLimits,
     loadChildren,
@@ -389,7 +391,7 @@ export function createHistoryCatalog(signal, open) {
     },
     async search(searchTerm, searchSignal, archiveFilter) {
       const requestSignal = AbortSignal.any([signal, searchSignal])
-      const { data, hasMore, workspacePaths } = await searchCodexThreads(searchTerm, requestSignal, archiveFilter)
+      const { data, hasMore, workspacePaths } = await searchCodexThreads(searchTerm, requestSignal, archiveFilter, showExec.getSnapshot())
       requestSignal.throwIfAborted()
       store.update(state => {
         // DSH 只显示已知会话的搜索结果。快速清单补齐期间保留搜索新发现的线程。

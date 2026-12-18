@@ -1,3 +1,5 @@
+import { combineSnapshots } from './combine-snapshots.js'
+
 /** `null` 随聚合来源变化显示全部，空数组保留用户清空选择的结果。 */
 export function toggleWorkspaceAgent(selection, availableIds, sourceId) {
   const current = selection ?? availableIds
@@ -47,5 +49,40 @@ export function filterWorkspaceRows(rows, list, matchesSource, { archivedSession
     // 来源筛选后不能用包含其他来源的缓存时间决定顺序。
     return sessionIds.length === row.sessionIds.length && !row.previewActivity
       ? [row] : [{ ...row, sessionIds, lastSessionActivityAt: Math.max(0, ...pending) || undefined }]
+  })
+}
+
+/** 隐藏 exec 后再判断工作区是否为空，保留登记项目，移除仅由隐藏任务推断的目录。 */
+function withoutExecRows(rows, hidden, workspaceTargets) {
+  return rows.flatMap(row => {
+    if (!row.sessionIds.some(id => hidden.has(id))) return [row]
+    const sessionIds = row.sessionIds.filter(id => !hidden.has(id))
+    if (!sessionIds.length) {
+      const registered = workspaceTargets
+        ? workspaceTargets(row.workspaceId).some(member => member.registered)
+        : row.workspaceId.startsWith('project:')
+      if (!registered) return []
+    }
+    return [{ ...row, sessionIds, lastSessionActivityAt: undefined }]
+  })
+}
+
+/** 独立页和聚合页在同一份完整目录上筛选，折叠计数与列表共用可见成员。 */
+export function workspaceSidebarFilter(execFilter, workspaceAgents, sessionIdentity, workspaceTargets) {
+  const inputs = [workspaceAgents, execFilter].filter(Boolean)
+  return combineSnapshots(inputs, (_, previous) => {
+    const selection = workspaceAgents?.getSnapshot() ?? null
+    const { showExec, ids } = execFilter?.getSnapshot() ?? {}
+    const hidden = showExec ? undefined : ids
+    // 目录增量可能改变隐藏集合，只有来源选择改变时才需要重新查询正文。
+    const sourceIds = selection === previous?.selection ? previous.sourceIds : selection === null ? undefined : new Set(selection)
+    const matchesAgent = id => !sourceIds || sourceIds.has(sessionIdentity(id).sourceId)
+    const includesSource = id => !hidden?.has(id) && matchesAgent(id)
+    const active = selection !== null || Boolean(hidden?.size)
+    const filterRows = (rows, list, rowState) => {
+      const visible = hidden?.size ? withoutExecRows(rows, hidden, workspaceTargets) : rows
+      return selection === null ? visible : filterWorkspaceRows(visible, list, matchesAgent, rowState, selection, workspaceTargets)
+    }
+    return { selection, sourceIds, includesSource, filterRows, active, showExec }
   })
 }
