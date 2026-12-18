@@ -8,6 +8,8 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { transformSync } from 'esbuild'
 import { patchedDshSource } from '../scripts/patched-dsh-source.mjs'
 import { projectCodexTurns } from '../src/client/native-chat/events.js'
+import { projectAcpEvents } from '../src/client/native-acp/events.js'
+import { acpProjections } from '../src/client/native-acp/projections.js'
 import { trajectoryCoordinates } from '../src/client/native-chat/trajectory.js'
 import { applyUsageFrame, updateCodexStats } from '../src/client/native-dsh/rollout-projection.js'
 
@@ -104,6 +106,28 @@ test('统计表与轨迹按同一窗口编号，补页只改变显示和无障�
     [turn - 1, '展开或折叠第 1 轮', '第 1 轮'], [turn, '展开或折叠第 2 轮', '第 2 轮'],
   ])
   assert.deepEqual(render([page('native', { beforeTurn: 8 })], true, 'native'), [[7, '展开或折叠第 7 轮', '第 7 轮']])
+})
+
+test('ACP 统计页在同一会话区分 agy 模型调用和普通聊天步骤，缺失的缓存与用量保持未知', t => {
+  const mode = globalThis.__DSH_CODEX_WEB_MODE__
+  globalThis.__DSH_CODEX_WEB_MODE__ = { acpAgents: [{ id: 'custom' }] }
+  t.after(() => { globalThis.__DSH_CODEX_WEB_MODE__ = mode })
+  const log = [
+    { kind: 'prompt', content: [{ type: 'text', text: 'run' }], time: 100 },
+    { kind: 'update', update: { sessionUpdate: 'tool_call', toolCallId: 'a', title: 'demo' }, time: 200 },
+    { kind: 'update', update: { sessionUpdate: 'tool_call_update', toolCallId: 'a', status: 'completed' }, time: 700 },
+    { kind: 'done', time: 1100 },
+    { kind: 'prompt', content: [{ type: 'text', text: 'next' }], time: 1200 },
+    { kind: 'update', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'answer' } }, time: 1300 },
+    { kind: 'done', time: 1400 },
+  ]
+  const entries = projectAcpEvents(log, 'idle', 'custom')
+  const projections = acpProjections({ log, agyCalls: { 1: [{ tools: ['a'], usage: { inputTokens: 100, outputTokens: 10 } }] } })
+  const html = statsTable()(entries, [], { id: 'custom:test', projections }).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')
+  assert.match(html, /模型调用 #1.*demo.*0.10K.*0.01K.*500 ms/)
+  assert.match(html, /聊天步骤 1.*answer/)
+  assert.match(html, /已记录用量.*2 轮.*1 次调用/)
+  assert.doesNotMatch(html, /NaN|0\.00%|周额度/)
 })
 
 test('统计表逐次归属并行和跨响应的工具，整轮与会话合计复用聊天读数', () => {

@@ -5,6 +5,7 @@ import { acpCommands, sessionOptions } from './extensions.mjs'
 import { grokApproval, requestGrokApproval } from './grok-approval.mjs'
 import { acpInteraction, cancelledInteraction } from './interactions.mjs'
 import { antigravityInteraction, antigravityQuestions, restoreAntigravityAnswers } from './antigravity-questions.mjs'
+import { antigravityUsage } from './antigravity-usage.mjs'
 import { AcpQueue, sendAcpPrompt, turnFailure } from './turns.mjs'
 import { liveTasks } from './managed-tasks.mjs'
 import { acpManagement } from './management.mjs'
@@ -39,6 +40,8 @@ export class AcpSession {
   #status = 'opening'
   #revision = 0
   #log = []
+  #transcript
+  #agyCalls
   #observedTasks
   #running
   #opening
@@ -96,6 +99,7 @@ export class AcpSession {
   releaseHistory() {
     if (this.transport || this.busy || this.#opening || this.#listeners.size || this.#queue.items.length) return
     this.#log = []
+    this.#transcript = this.#agyCalls = undefined
     this.nativeInputs?.clear()
     this.#observedTasks = undefined
     this.#configOptions = []
@@ -113,6 +117,7 @@ export class AcpSession {
       : this.#configOptions
     return {
       info: this.info, status: this.#status, revision: this.#revision, log: this.#log,
+      ...(this.#agyCalls && { agyCalls: this.#agyCalls }),
       capabilities: this.capabilities, commands: this.#commands ?? this.capabilities.commands ?? [],
       acpManagement: this.#native ? { attached: true, agentHost: true, tasks: this.#native.tasks }
         : acpManagement(this.capabilities, this.#log, Boolean(this.transport), this.#observedTasks),
@@ -188,14 +193,26 @@ export class AcpSession {
   }
 
   /** 外部轮次只更新展示状态，不占用本连接的提交队列、审批或取消句柄。 */
-  applyHistory(transport, log, info, status = 'idle', tasks) {
+  applyHistory(transport, log, info, status = 'idle', tasks, transcript) {
     if (this.running || transport.signal.aborted || (this.transport && this.transport !== transport)) return
     this.#log = log
+    this.#transcript = transcript
+    this.#agyCalls = antigravityUsage(transcript, log)
     this.#observedTasks = tasks
     this.#setInfo(info ?? {})
     this.#status = status
     this.#canReopen = true
     this.#error = undefined
+    this.#publish()
+  }
+
+  /** 在线落盘只更新计量，不替换 ACP 持有的对话、工具和审批。 */
+  observeUsage(transcript) {
+    if (this.#transcript === transcript) return
+    this.#transcript = transcript
+    const calls = antigravityUsage(transcript, this.#log)
+    if (!calls && !this.#agyCalls) return
+    this.#agyCalls = calls
     this.#publish()
   }
 
@@ -270,6 +287,7 @@ export class AcpSession {
         }
         if (capabilities.antigravity) restoreAntigravityAnswers(this.#log, opening.replay)
         this.#log = opening.replay
+        this.#agyCalls = antigravityUsage(this.#transcript, this.#log)
         opening.replay = undefined
       } else if (capabilities.sessionCapabilities?.resume != null) {
         response = await transport.agent.request(methods.agent.session.resume, input)
@@ -487,6 +505,7 @@ export class AcpSession {
     if (!this.#native && !result.error && !result.rejected) this.#confirmPrompt(running)
     if (this.#native) this.info = { ...this.info, running: false }
     this.#appendTurnActivity({ kind: 'done', ...result })
+    if (this.#transcript) this.#agyCalls = antigravityUsage(this.#transcript, this.#log)
     this.#rememberDelivery()
     this.#running = undefined
     this.#status = 'idle'

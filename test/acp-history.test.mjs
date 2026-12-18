@@ -9,7 +9,8 @@ import { createAcpHistory } from '../src/host/acp/history.mjs'
 import { antigravityHome } from '../src/host/acp/antigravity-history.mjs'
 import { attachAcpHistory, searchAcpMessages } from '../src/client/native-acp/history.js'
 import { createAcpEventProjector, projectAcpEvents } from '../src/client/native-acp/events.js'
-import { acpProjections } from '../src/client/native-acp/projections.js'
+import { acpProjections, createAcpProjections } from '../src/client/native-acp/projections.js'
+import { acpContextTimeline } from '../src/client/native-chat/context-timeline.js'
 import { acpHistoryTurns } from '../src/shared/acp-history.js'
 
 const cwd = '/workspace'
@@ -63,6 +64,90 @@ function step(index, type, content, extra) {
 function input(index, text) {
   return step(index, 'USER_INPUT', '<USER_REQUEST>\n' + text + '\n</USER_REQUEST>\n<ADDITIONAL_METADATA>private</ADDITIONAL_METADATA>')
 }
+
+function meteredHistory(snapshot) {
+  const { log, status, capabilities } = snapshot
+  const turns = acpHistoryTurns(log)
+  const events = createAcpEventProjector('custom', cwd, capabilities)(log, 0, status, new Map(), turns)
+  const metrics = createAcpProjections()(snapshot, undefined, 0, turns, events)
+  return { ...metrics, events, timeline: acpContextTimeline(events, metrics.acpCalls) }
+}
+
+test('agy 完整和简版日志按原生响应计量，压缩只计一次，改写撤回旧用量', async t => {
+  const f = await terminal(t)
+  const bill = (input_tokens, cache_read_tokens, output_tokens) => ({ input_tokens, cache_read_tokens, output_tokens })
+  const data = input(0, 'question') + step(1, 'PLANNER_RESPONSE', 'read both', {
+    ...bill(100, 0, 12), thinking: 'internal', tool_calls: [{ name: 'read_file' }, { name: 'list_dir' }],
+  }) + step(2, 'GENERIC', 'first') + step(3, 'GENERIC', 'second')
+    + step(4, 'CHECKPOINT', 'hidden summary', bill(40, 100, 20))
+    + step(5, 'PLANNER_RESPONSE', 'response', bill(60, 0, 8))
+  for (const path of [f.file, f.full]) {
+    await writeFile(path, data)
+    await f.history.read(f.record, t.signal)
+    const { acpCalls, codexStats, tokenUsage, contextPressure, timeline, events } = meteredHistory(f.record.snapshot)
+    assert.equal(codexStats.calls, 3)
+    assert.equal(codexStats.latestInput, 60)
+    assert.equal(contextPressure, undefined)
+    assert.equal(tokenUsage.totalTokens, 340)
+    assert.equal(tokenUsage.cacheReadTokens, 100)
+    assert.equal(codexStats.byTurn.get('1').usage.totalTokens, tokenUsage.totalTokens)
+    const [first, compact, last] = acpCalls.get('1')
+    assert.deepEqual(first.tools.map(tool => tool.id), events.filter(row => row.event.type === 'tool/call').map(row => row.event.data.callId))
+    assert.ok(compact.compaction)
+    assert.equal(last.messageId, events.findLast(row => row.event.type === 'assistant/message').event.data.message.id)
+    assert.deepEqual(timeline.requests.map(row => row.prompt), [100, 140, 60])
+    assert.equal(timeline.events.length, 1)
+    assert.ok(timeline.requests[1].seq < timeline.events[0].seq && timeline.events[0].seq < timeline.requests[2].seq)
+    assert.equal(timeline.toolCalls, 2)
+    assert.equal(timeline.requests[0].assistant, 0)
+    assert.ok(timeline.requests[1].tool > 0)
+    assert.equal(timeline.requests[2].tool, 0)
+    assert.deepEqual(timeline.nodes.map(node => node.text), ['response'])
+    assert.doesNotMatch(JSON.stringify(timeline), /internal|hidden summary|private/)
+    assert.doesNotMatch(JSON.stringify(f.record.snapshot.agyCalls), /question|read both|internal|response|hidden summary/)
+  }
+  await writeFile(f.full, input(0, 'new branch'))
+  await f.history.read(f.record, t.signal)
+  assert.equal(meteredHistory(f.record.snapshot).tokenUsage, undefined)
+  assert.equal(f.record.snapshot.agyCalls, undefined)
+})
+
+test('agy 在线续聊只接收匹配输入的计量，迟到日志替换回执，不重复增加轮次或覆盖聊天', async t => {
+  const f = await terminal(t, method => {
+    if (method === 'session/load') {
+      f.record.update(chunk('user', 'first'))
+      f.record.update(chunk('agent', 'old answer'))
+      return {}
+    }
+    if (method === 'session/prompt') {
+      f.record.update(chunk('agent', 'new answer'))
+      return { stopReason: 'end_turn', usage: { inputTokens: 120, outputTokens: 4, totalTokens: 124 } }
+    }
+    throw new Error(method)
+  })
+  const previous = input(0, 'first') + step(1, 'PLANNER_RESPONSE', 'old answer',
+    { input_tokens: 80, output_tokens: 5, cache_read_tokens: 0 })
+  await writeFile(f.full, previous)
+  await f.history.read(f.record, t.signal)
+  await f.history.use(f.record, t.signal, () => f.record.prompt('request', [{ type: 'text', text: 'second' }]))
+  await new Promise(resolve => setImmediate(resolve))
+  const before = f.record.snapshot
+  assert.equal(meteredHistory(before).tokenUsage.totalTokens, 209)
+  const response = step(3, 'PLANNER_RESPONSE', 'new answer', { input_tokens: 40, output_tokens: 4, cache_read_tokens: 80 })
+  for (const text of ['different', 'second']) {
+    await writeFile(f.full, previous + input(2, text) + response)
+    await f.history.read(f.record, t.signal)
+    const after = f.record.snapshot
+    assert.equal(after.log, before.log)
+    assert.equal(after.status, 'idle')
+    const { tokenUsage, codexStats, timeline } = meteredHistory(after)
+    assert.equal(tokenUsage.totalTokens, 209)
+    assert.equal(codexStats.byTurn.size, 2)
+    assert.equal(codexStats.calls, text === 'second' ? 2 : 1)
+    assert.equal(timeline.requests.length, codexStats.calls)
+    if (text === 'second') assert.equal(tokenUsage.cacheReadTokens, 80)
+  }
+})
 
 function untilLog(record, matches) {
   return new Promise(resolve => {

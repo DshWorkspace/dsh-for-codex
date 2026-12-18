@@ -185,6 +185,11 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
             if (key) messages.set(key, item)
           }
           if (!kind.endsWith('_chunk')) item.blocks = []
+          // 没有 messageId 的推理和答复共用一个节点。用第一段正文关联 agy 的模型响应。
+          if (capabilities?.antigravity && kind.startsWith('agent_message') && !item.hasAnswer) {
+            item.position = position
+            item.hasAnswer = true
+          }
           item.model = update._meta?.['_claude/model'] ?? update._meta?.modelId ?? item.model
           for (const block of blocks()) {
             if (block.type === 'text') appendChunk(item.blocks, kind.startsWith('agent_thought') ? 'reasoning' : 'text', block.text)
@@ -212,7 +217,8 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
             Object.assign(item.call, update, { _meta: meta })
             item.updatedAt = time
           } else {
-            item = { kind: 'tool', turnIndex: turns.length - 1, time, updatedAt: time, call: { ...update } }
+            item = { kind: 'tool', turnIndex: turns.length - 1, time, updatedAt: time, call: { ...update },
+              timed: !entry.replay && kind === 'tool_call' }
             current.items.push(item)
             current.tools.set(id, item)
           }
@@ -274,6 +280,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
             emit('step/start', item.time, { turn, step: ++step })
           }
           emit('assistant/message', item.time, { turn, step, stream: [],
+            ...(item.hasAnswer && { acpPosition: item.position }),
             ...(item.plan && { acpPlan: item.blocks[0].text }),
             message: { id, role: 'assistant', content, source: { kind: 'model', provider, model: item.model ?? '' } },
           }, 'append')
@@ -297,7 +304,8 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           const launched = backgroundTools.get(call.toolCallId) === item
           if (launched || ['completed', 'failed', 'cancelled'].includes(call.status)) {
             const content = [{ type: 'text', text: reply?.output ?? toolOutput(call, terminals) }]
-            emit('tool/result', item.updatedAt, { turn, step, ...(meta && { meta }), message: {
+            emit('tool/result', item.updatedAt, { turn, step, ...(meta && { meta }),
+              ...(item.timed && item.updatedAt > item.time && { acpCompletedAtMs: item.updatedAt }), message: {
               id, role: 'tool', source: { kind: 'tool', callId }, toolCallId: callId, content, isError: !launched && call.status !== 'completed',
             } }, 'append')
           }

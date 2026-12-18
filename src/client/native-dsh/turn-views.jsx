@@ -3,6 +3,7 @@ import { TrajectoryView } from '@deepseek-ai/dsh-client-ui-trajectory/src/client
 import { trajectoryTurnNumber } from '../native-chat/trajectory.js'
 import { adaptSlot } from './slot-adapter.js'
 import { codexNativeSessionId } from './codex-session-id.js'
+import { acpWorkspaceIdentity } from '../native-acp/workspace-id.js'
 import { CodexStats, statsLabels } from './stats-view.jsx'
 
 const locale = 'codex.turns'
@@ -54,10 +55,15 @@ export function installTurnViews(ctx, aggregate = false) {
       adaptSlot(scope, 'conversation.view', entry => entry.options.id === id, (inject, Native) => ({
         inject: (sessionId, ...args) => {
           const props = inject(sessionId, ...args)
+          if (aggregate && acpWorkspaceIdentity(sessionId)) {
+            return id === 'stats' ? { ...props, acpEvents: scope.sessions.binding(sessionId)?.eventSource } : props
+          }
           if (aggregate && codexNativeSessionId(sessionId) === undefined) return props
           return { ...props, codexEventSource: scope.sessions.binding(sessionId)?.eventSource }
         },
-        component: ({ codexEventSource, ...props }) => codexEventSource
+        component: ({ codexEventSource, acpEvents, ...props }) => acpEvents
+          ? <CodexStats {...props} eventSource={acpEvents} acp label={label} />
+          : codexEventSource
           ? <View {...props} eventSource={codexEventSource} label={label} native={Native} />
           : <Native {...props} />,
       }))

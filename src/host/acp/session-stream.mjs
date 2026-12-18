@@ -3,6 +3,19 @@ import { isAcpSessionContext } from '../../shared/acp-files.js'
 
 const encoder = new TextEncoder()
 
+// 一轮可包含数百次调用。保留已交付的相同前缀，迟到关联和原地重写从首处差异替换。
+function usageChanges(previous, current) {
+  const changes = {}
+  for (const id of new Set([...Object.keys(previous), ...Object.keys(current)])) {
+    const old = previous[id] ?? []
+    const rows = current[id] ?? []
+    let from = 0
+    while (from < old.length && from < rows.length && isDeepStrictEqual(old[from], rows[from])) from++
+    if (from !== old.length || from !== rows.length) changes[id] = { from, rows: rows.slice(from) }
+  }
+  return changes
+}
+
 // 嵌入的其他会话正文仅发送给 Agent，浏览器保留原消息中的引用链接。
 function publicBlock(key, value) {
   return isAcpSessionContext(value) ? { type: 'resource', resource: { uri: value.resource.uri } } : value
@@ -36,6 +49,13 @@ export function sessionStream(session, signal, stop, incremental) {
           for (const key of Object.keys(previous)) if (fields[key] === undefined && previous[key] !== undefined) removed.push(key)
           if (removed.length) frame.removed = removed
           for (const [key, value] of Object.entries(fields)) {
+            if (key === 'agyCalls' && previous.agyCalls) {
+              if (previous.agyCalls !== value) {
+                const changes = usageChanges(previous.agyCalls, value)
+                if (Object.keys(changes).length) frame.agyChanges = changes
+              }
+              continue
+            }
             if (!isDeepStrictEqual(previous[key], value)) frame[key] = value
           }
         } else frame = { ...fields, log }

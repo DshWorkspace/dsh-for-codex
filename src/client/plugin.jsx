@@ -8,6 +8,8 @@ import { installAcpCatalog } from './native-acp/catalog.jsx'
 import { installAcpManagement } from './native-acp/management.jsx'
 import { installCodexSchedule } from './native-dsh/schedule.js'
 import { installTurnChanges } from './native-dsh/turn-changes.jsx'
+import { installPerformanceUsage } from './native-dsh/performance-usage.jsx'
+import { installTurnViews } from './native-dsh/turn-views.jsx'
 import { installImageViews } from './native-dsh/image-view.jsx'
 import { installPlanDocuments } from './native-dsh/plan-document.jsx'
 import { installAcpControls } from './native-acp/controls.jsx'
@@ -106,6 +108,8 @@ function installAcpPage(ctx, signal, agent, open) {
   const owns = id => typeof id === 'string' && id.startsWith(source.id + ':')
   installStartupPage(ctx, ready)
   installAcpWorkspace(ctx)
+  installTurnViews(ctx, true)
+  installPerformanceUsage(ctx, owns)
   installCodexSchedule(ctx, signal, open)
   installTurnChanges(ctx)
   installImageViews(ctx)

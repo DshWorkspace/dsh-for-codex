@@ -6,6 +6,8 @@ import { createStatsRows } from './stats.js'
 export const statsLabels = {
   zh: {
     weeklyValue: efficiencyLabels.zh.weeklyValue,
+    recorded: '已记录用量', recordedHelp: '只合计提供用量的轮次。', acpTime: '仅显示有独立计时的模型用时。',
+    acpTotal: '会话用量与输入框底栏一致。总用时为已记录轮次耗时之和。',
     'phase.reasoning': '推理 {time}', 'phase.reply': '回复 {time}', 'phase.tool': '工具 {time}',
     'phase.help': '仅计已记录的区间。每类内部去除重叠，不同类别可能同时进行。',
     'column.scope': '轮次 / 模型调用', 'column.scope.title': '展开查看模型调用。聊天步骤和待关联记录不计入调用数。',
@@ -21,6 +23,8 @@ export const statsLabels = {
   },
   en: {
     weeklyValue: efficiencyLabels.en.weeklyValue,
+    recorded: 'Recorded usage', recordedHelp: 'Only turns reporting usage are included.', acpTime: 'Only measured model time is shown.',
+    acpTotal: 'Same usage as the composer. Time sums measured turn durations.',
     'phase.reasoning': 'Reasoning {time}', 'phase.reply': 'Reply {time}', 'phase.tool': 'Tools {time}',
     'phase.help': 'Recorded intervals only. Overlap counts once within each category. Categories may overlap.',
     'column.scope': 'Turn / Model call', 'column.scope.title': 'Expand for model calls. Chat steps and unmatched records do not count as calls.',
@@ -37,15 +41,18 @@ export const statsLabels = {
 }
 
 /** 保留原生表的分页、偏好和交互。只在统计页挂载时为当前事件窗口关联模型调用。 */
-export function CodexStats({ eventSource, useStats, useProjection, label, t, ...props }) {
+export function CodexStats({ eventSource, useStats, useProjection, label, t, acp, ...props }) {
   const native = useStats(value => value)
-  const calls = useProjection('codexCallDetails')
+  const calls = useProjection(acp ? 'acpCalls' : 'codexCallDetails')
   const stats = useProjection('codexStats')
   const usage = useProjection('tokenUsage')
   const project = useMemo(createStatsRows, [eventSource])
   const window = eventSource.getSnapshot()
   const snapshot = useMemo(() => project(window, native, calls, stats, usage), [project, window, native, calls, stats, usage])
   function text(key, values) {
+    if (acp && key === 'column.model.title') return label('acpTime')
+    if (acp && key === 'totals.full.title') return label(stats?.partial ? 'recordedHelp' : 'acpTotal')
+    if (acp && stats?.partial && key === 'totals.full') return label('recorded')
     if (key === 'step.label' || key === 'step.toggle.aria') {
       const title = label(values.kind, { number: Math.abs(values.step) })
       return key === 'step.label' ? title : label('toggle', { title })

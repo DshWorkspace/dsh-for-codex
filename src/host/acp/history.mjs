@@ -1,7 +1,7 @@
 import { AcpHostError } from './transport.mjs'
 import { catalogInfo, listHistory, searchHistory } from './history-catalog.mjs'
 import { readGrokHistory, readTranscript, readHistoryOptions } from './history-read.mjs'
-import { readAntigravityHistory, terminalOwnsSession, watchAntigravity } from './antigravity-history.mjs'
+import { readAntigravityHistory, readAntigravitySteps, terminalOwnsSession, watchAntigravity } from './antigravity-history.mjs'
 import { mutateHistory } from './history-actions.mjs'
 import { grokRequest } from './extensions.mjs'
 import { waitForRead } from '../../shared/wait-for-read.js'
@@ -201,6 +201,16 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     signal.throwIfAborted()
     transport.signal.throwIfAborted()
     record.capabilities = capabilities
+    const home = localHistory(transport, record, capabilities)
+    if (home && record.transport === transport && !readOnly && transcriptChanged) {
+      const previous = snapshots.get(record)
+      const next = await readAntigravitySteps(home, record.info.sessionId, previous, signal).catch(() => previous)
+      signal.throwIfAborted()
+      if (record.transport === transport && !transport.signal.aborted && snapshots.get(record) === previous) {
+        snapshots.set(record, next)
+        record.observeUsage(next)
+      }
+    }
     if (record.running || writing.has(record) || users.has(record)) return
     if (capabilities.agentHost && readOnly && !record.transport) {
       const log = await transport.read(record.info, signal)
@@ -208,7 +218,6 @@ export function createAcpHistory({ records, discovered, session, connect, write,
       keepRecent(record)
       return
     }
-    const home = localHistory(transport, record, capabilities)
     if (home && record.transport === transport && !record.busy) {
       // 终端可在网页保持打开时接手。旧进程的 close 可能把缓存的摘要写回，不能对它执行关闭。
       const { status, queue, acpManagement, revision } = record.snapshot
@@ -249,8 +258,9 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         }
         combined.throwIfAborted()
         if (record.transport || record.running || records.get(sessionId) !== record) return
-        if (next.log !== previous?.log || record.snapshot.status !== (next.status ?? 'idle')) {
-          record.applyHistory(transport, next.log, next.info, next.status, next.tasks)
+        if (next.log !== record.snapshot.log || record.snapshot.status !== (next.status ?? 'idle')
+          || home && next.measurements !== previous?.measurements) {
+          record.applyHistory(transport, next.log, next.info, next.status, next.tasks, home ? next : undefined)
         } else if (next.info) record.updateInfo(next.info)
         snapshots.set(record, next)
       } catch (error) {
@@ -286,7 +296,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         await checkWriter(transport, record)
         signal.throwIfAborted()
         transport.signal.throwIfAborted()
-        snapshots.delete(record)
+        if (!transport.antigravityHome) snapshots.delete(record)
         // 加载由同一会话的多个观察者共享。单次投递超时只能终止它自己的等待。
         await waitForRead(record.open(transport), signal)
         signal.throwIfAborted()

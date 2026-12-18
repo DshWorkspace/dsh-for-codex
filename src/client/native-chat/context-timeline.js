@@ -82,12 +82,16 @@ function requestRecord(call, turn, row) {
   const { uncachedInputTokens, cacheReadTokens, cacheWriteTokens = 0, outputTokens } = call.usage
   const anchor = row?.byId.get(call.messageId) ?? row?.byCall.get(call.index + 1)
   return { ...composition(call.context), turn, step: call.index + 1, seq: anchor?.seq, time: call.time ?? anchor?.time,
-    prompt: uncachedInputTokens + cacheReadTokens + cacheWriteTokens, cacheRead: cacheReadTokens, output: outputTokens }
+    prompt: uncachedInputTokens + (cacheReadTokens ?? 0) + cacheWriteTokens, cacheRead: cacheReadTokens, output: outputTokens }
 }
 
 /** dsh-context 的完整投影不带 detailRev。带版本的摘要会让插件改向 DSH 原生会话查询明细。 */
 export function contextTimeline(entries, contexts, calls, headers, current) {
   const chat = chatWindow(entries, headers)
+  return timeline(entries, chat, contexts, calls, current)
+}
+
+function timeline(entries, chat, contexts, calls, current) {
   const requests = []
   const events = []
   const records = []
@@ -103,7 +107,7 @@ export function contextTimeline(entries, contexts, calls, headers, current) {
       while (next < compactions.length && compactions[next].after === index) {
         const marker = row?.compactions[next]
         const saved = compactions[next++]
-        const event = { kind: 'compaction', turn, seq: marker?.seq, time: saved.time ?? marker?.time }
+        const event = { kind: 'compaction', turn, seq: saved.seq ?? marker?.seq, time: saved.time ?? marker?.time }
         retained.set(event, new Set(saved.retained))
         events.push(event)
         records.push(event)
@@ -130,4 +134,71 @@ export function contextTimeline(entries, contexts, calls, headers, current) {
   return { ok: true, current: composition(current), requests, events, nodes, archive, droppedNodes: 0,
     humanInputs: chat.inputs, answers: chat.answers, toolCalls, generatedReasoning,
     counts: { turns: contexts.size, steps: requests.length, events: events.length, compactions: events.length, prunes: 0, injects: 0 } }
+}
+
+/** ACP 没有系统提示和工具定义快照。只累计已展示的正文，调用的分类截在首个输出之前。 */
+export function acpContextTimeline(entries, details = new Map()) {
+  const calls = new Map()
+  const headers = new Map()
+  const anchors = new Map()
+  for (const [id, rows] of details) {
+    const tools = new Map()
+    headers.set(id, tools)
+    calls.set(id, rows.map(row => {
+      const call = { ...row }
+      if (call.messageId) anchors.set(call.messageId, call)
+      for (const { id } of call.tools ?? []) {
+        tools.set(id, { number: call.index + 1 })
+        anchors.set(id, call)
+      }
+      return call
+    }))
+  }
+  const chat = chatWindow(entries, headers)
+  const nodes = new Map(chat.nodes.map(({ node }) => [node.seq, node]))
+  const contexts = new Map()
+  let current = {}
+  let turn, steps, next, toolCalls = 0
+  function advance(end, marker) {
+    while (next < end) {
+      const call = steps[next++]
+      call.context = { ...current }
+      if (call.compaction) {
+        turn.compactions.push({ after: next, time: call.time, seq: marker?.seq, retained: [] })
+        current = {}
+      }
+    }
+  }
+  for (const { event } of entries) {
+    const { data, type, seq } = event
+    if (type === 'turn/start') {
+      turn = { turn: data.turn, compactions: [] }
+      contexts.set(data.codexTurnId, turn)
+      steps = calls.get(data.codexTurnId) ?? []
+      next = 0
+    } else if (type === 'compaction/end') {
+      const index = steps.findIndex((call, i) => i >= next && call.compaction)
+      if (index >= 0) advance(index + 1, event)
+      else {
+        turn.compactions.push({ after: next, time: event.time, seq, retained: [] })
+        current = {}
+      }
+    } else if (type === 'turn/end') advance(steps.length)
+    else {
+      const call = anchors.get(data.callId ?? data.message?.id)
+      if (call) advance(call.index + 1)
+      if (type === 'tool/call') {
+        toolCalls++
+        const tokens = estimateMessage({ role: 'assistant', content: [
+          { type: 'tool-call', name: data.name, arguments: data.arguments },
+        ] })
+        current.assistantCallTokens = (current.assistantCallTokens ?? 0) + tokens
+        current.assistant = (current.assistant ?? 0) + tokens
+      }
+      const node = nodes.get(seq)
+      if (node) current[node.cat] = (current[node.cat] ?? 0) + node.tokens
+    }
+  }
+  if (turn) advance(steps.length)
+  return { ...timeline(entries, chat, contexts, calls, current), toolCalls }
 }

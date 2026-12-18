@@ -6,6 +6,8 @@ import { acpAttachments } from './content.js'
 import { submissionAttachments } from '../native-chat/attachments.js'
 import { projectNativeQuestions } from '../native-dsh/native-questions.js'
 import { createAcpProjections } from './projections.js'
+import { combineSnapshots } from '../native-dsh/combine-snapshots.js'
+import { acpContextTimeline } from '../native-chat/context-timeline.js'
 import { createAcpEventProjector } from './events.js'
 import { createAcpTurnIndex } from '../../shared/acp-history.js'
 import { waitForRead } from '../../shared/wait-for-read.js'
@@ -50,7 +52,13 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
   const questionRequests = new Map()
   const userQuestions = createSnapshotStore(projectNativeQuestions([]))
   const acpConfigOptions = createSnapshotStore([])
-  const projections = new Map(['todos', 'inbox', 'goal', 'contextPressure'].map(name => [name, createSnapshotStore(name === 'goal' ? null : undefined)]))
+  const keys = ['todos', 'inbox', 'contextPressure', 'codexStats', 'tokenUsage', 'acpCalls']
+  const projections = new Map(keys.map(name => [name, createSnapshotStore(undefined)]))
+  projections.set('goal', createSnapshotStore(null))
+  // 仅在 dsh-context 订阅时估算正文，不因每次流式分片预先生成整条时间线。
+  const context = createSnapshotStore({ entries: [] })
+  projections.set('contextTimeline', combineSnapshots([context],
+    ([{ entries, calls }]) => acpContextTimeline(entries, calls)))
   projections.set('userQuestions', userQuestions)
   let attachments = new Map()
   let plans = new Map()
@@ -110,7 +118,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     }
     const turns = indexTurns(log, from, snapshot.capabilities)
     const entries = projectEvents(log, from, status, images, turns)
-    const projected = project(snapshot, images, from)
+    const projected = project(snapshot, images, from, turns, entries)
     attachments = images
     plans = new Map()
     questionRequests.clear()
@@ -146,9 +154,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
       sending = undefined
       for (const [id, item] of submissions) { if (item.accepted) retire(id, failed) }
     }
-    projections.get('inbox').set(projected.inbox)
-    projections.get('todos').set(projected.todos)
-    projections.get('contextPressure').set(projected.contextPressure)
+    for (const key of keys) projections.get(key).set(projected[key])
     projections.get('goal').set(projected.goalState)
     acpPermissions.set(permissions?.filter(request => !request.questionToolCallId) ?? [])
     userQuestions.set(projectNativeQuestions(active, settled))
@@ -175,6 +181,10 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     const snapshotState = state.getSnapshot()
     publish(snapshot.info, { running: snapshotState.running, blank: snapshotState.blank, log, turns })
     eventSource.replace(entries, false)
+    if (!from || context.getSnapshot().calls !== projected.acpCalls || status !== 'running'
+      || log.slice(from).some(entry => !['agent_message_chunk', 'agent_thought_chunk'].includes(entry.update?.sessionUpdate))) {
+      context.set({ entries, calls: projected.acpCalls })
+    }
     if (status !== 'opening') ready.resolve(binding)
   }
 

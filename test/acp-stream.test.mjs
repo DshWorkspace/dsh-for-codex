@@ -4,6 +4,37 @@ import { AcpSession } from '../src/host/acp/session.mjs'
 import { sessionStream } from '../src/host/acp/session-stream.mjs'
 import { watchAcpSession } from '../src/client/native-acp/transport.js'
 
+test('agy 长轮次只发送变化后缀，客户端能合并迟到的计量和移除失效轮次', { timeout: 4000 }, async t => {
+  const controller = new AbortController()
+  t.after(() => controller.abort())
+  const rows = Array.from({ length: 250 }, (_, step) => ({ step, usage: { inputTokens: step, outputTokens: 10 } }))
+  let notify, bytes = 0
+  const session = { revision: 1, snapshot: { revision: 1, log: ['message'], agyCalls: { 1: rows, 2: [{ step: 251 }] } },
+    subscribe(listener) { notify = listener; return () => {} } }
+  const ready = Promise.withResolvers()
+  const delta = Promise.withResolvers()
+  const open = async () => {
+    const stream = sessionStream(session, controller.signal, () => {}, true)
+    return new Response(stream.body.pipeThrough(new TransformStream({
+      transform(chunk, sink) { bytes = chunk.length; sink.enqueue(chunk) },
+    })), { headers: stream.headers })
+  }
+  watchAcpSession(open, {}, controller.signal, snapshot => {
+    if (snapshot.revision === 1) ready.resolve(snapshot)
+    else delta.resolve(snapshot)
+  }, delta.reject)
+  const first = await ready.promise
+  assert.ok(bytes > 10000)
+  const next = { 1: [...rows.slice(0, -1), { ...rows.at(-1), messagePosition: 1 }, { step: 250 }] }
+  session.snapshot = { revision: ++session.revision, log: session.snapshot.log, agyCalls: next }
+  notify()
+  const updated = await delta.promise
+  assert.ok(bytes < 512)
+  assert.deepEqual(updated.agyCalls, next)
+  assert.equal(first.agyCalls[1][0], updated.agyCalls[1][0])
+  assert.equal(first.agyCalls[1].length, 250)
+})
+
 test('长历史追加只交付增量，回退替换后重建窗口，引用正文始终不出站', async t => {
   const session = new AcpSession({ sessionId: 'a', cwd: '/workspace' }, () => {})
   const transport = { signal: t.signal }

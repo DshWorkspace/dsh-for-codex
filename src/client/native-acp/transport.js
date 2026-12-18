@@ -32,12 +32,22 @@ export function watchAcpSession(open, parameters, signal, receive, disconnected)
     let next = JSON.parse(data)
     let offset = 0
     if (event === 'delta') {
-      const { baseRevision, from, removed = [], log, ...fields } = next
+      const { baseRevision, from, removed = [], log, agyChanges, ...fields } = next
       if (!snapshot || snapshot.revision !== baseRevision || snapshot.log.length !== from) {
         throw new Error('ACP 历史版本已变化，正在重新读取。')
       }
       offset = from
       next = { ...snapshot, ...fields, log: snapshot.log.concat(log) }
+      if (agyChanges) {
+        next.agyCalls = { ...snapshot.agyCalls }
+        for (const [id, change] of Object.entries(agyChanges)) {
+          const previous = next.agyCalls[id] ?? []
+          if (change.from > previous.length) throw new Error('Antigravity 调用记录已变化，正在重新读取。')
+          const calls = previous.slice(0, change.from).concat(change.rows)
+          if (calls.length) next.agyCalls[id] = calls
+          else delete next.agyCalls[id]
+        }
+      }
       for (const key of removed) delete next[key]
     }
     await receive(next, active, offset)

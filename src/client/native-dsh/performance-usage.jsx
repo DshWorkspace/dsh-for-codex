@@ -15,12 +15,14 @@ const dock = 'conversation.composer.dock'
 const labels = {
   zh: {
     ...efficiencyLabels.zh,
+    recentInput: '最近输入 {tokens}', recorded: '已记录', input: '输入',
     counts: '{turns} 轮 · {steps} 次调用', turns: '{turns} 轮', duration: '累计轮次耗时',
     ttft: '平均首 Token 延迟', speed: '整轮均速（含工具和等待）', rate: '整轮 {rate}',
     turnDuration: '本轮耗时 {duration}', turnTtft: '首 Token {duration}', turnRate: '整轮均速 {rate}（含工具和等待）',
   },
   en: {
     ...efficiencyLabels.en,
+    recentInput: 'Last input {tokens}', recorded: 'Recorded', input: 'Input',
     counts: '{turns} turns · {steps} calls', turns: '{turns} turns', duration: 'Total turn time',
     ttft: 'Average turn TTFT', speed: 'Turn rate including tools and waits', rate: 'Overall {rate}',
     turnDuration: 'Turn time {duration}', turnTtft: 'TTFT {duration}', turnRate: '{rate} including tools and waits',
@@ -57,15 +59,31 @@ function SessionActivity({ Native, label, useProjection, t, ...props }) {
 function SessionUsage({ Native, label, t, ...props }) {
   const detailed = props.usePerformanceUsage(mode => mode === 'detailed')
   const usage = props.useProjection('tokenUsage')
-  const weekly = props.useProjection('codexStats', stats => detailed && usage ? weeklyTotal(stats, usage) : undefined)
-  const reasoning = usage?.reasoningTokens
+  const stats = props.useProjection('codexStats')
+  const weekly = detailed && usage ? weeklyTotal(stats, usage) : undefined
+  // TurnUsagePanel 自带推理明细，只有底栏原生会话面板需要补上该读数。
+  const reasoning = usage?.cacheReadTokens != null ? usage.reasoningTokens : undefined
   function usageText(key, values) {
+    if (key === 'message.turnUsage.title') key = 'stats.dialog.usageTitle'
+    if (key === 'message.turnUsage.input' && usage?.cacheReadTokens == null) return label('input')
+    if (key === 'stats.dialog.usageTitle' || key === 'stats.cacheHit' || key === 'message.turnUsage.consumed') {
+      const parts = [t(key, values)]
+      if (stats?.partial) parts.push(label('recorded'))
+      if (detailed && stats?.latestInput != null && key === 'stats.dialog.usageTitle') {
+        parts.push(label('recentInput', { tokens: t('message.turnUsage.count', { count: formatExactTokens(stats.latestInput, t) }) }))
+      }
+      if (parts.length > 1) return parts.join(' · ')
+    }
     if (weekly != null && (key === 'stats.cacheHit' || key === 'stats.dialog.usageTitle')) {
       return t(key, values) + ' · ' + label('weeklyValue', { value: formatWeekly(weekly) })
     }
     if (key !== 'message.turnUsage.output' || reasoning == null) return t(key, values)
     const tokens = t('message.turnUsage.count', { count: formatExactTokens(reasoning, t) })
     return t(key) + t('message.turnUsage.reasoning', { tokens })
+  }
+  // 原生会话面板要求完整的缓存分桶。缺失时复用可省略缓存行的轮次面板。
+  if (usage && usage.cacheReadTokens == null) {
+    return detailed && usage.totalTokens > 0 ? <TurnUsagePanel usage={usage} t={usageText} /> : null
   }
   return <Native {...props} t={usageText} />
 }
@@ -99,6 +117,7 @@ function TurnPerformance({ Native, label, node, renderSlot, ...props }) {
   // 轮次用量没有可靠的逐消息归属。直接交给原生轮尾面板，不伪造助手消息或流片段。
   const usage = stats?.usage
   function usageText(key, values) {
+    if (key === 'message.turnUsage.input' && usage && usage.cacheReadTokens == null) return label('input')
     const text = props.t(key, values)
     if (stats?.weekly == null || key !== 'message.turnUsage.consumed' && key !== 'message.turnUsage.title') return text
     return text + ' · ' + label('weeklyValue', { value: formatWeekly(stats.weekly) })
@@ -127,7 +146,7 @@ function TurnPerformance({ Native, label, node, renderSlot, ...props }) {
   return <Native {...props} node={view} t={usageText} renderSlot={renderWithTiming} />
 }
 
-/** 只改 Codex 会话的底栏和轮次尾部。两处共用 DSH 的「性能与用量」偏好。 */
+/** Codex 和 ACP 的底栏、轮次尾部共用 DSH 的「性能与用量」偏好。 */
 export function installPerformanceUsage(ctx, ownsSession) {
   ctx.effect(() => ctx.locale.register(locale, labels))
   const label = ctx.locale.bind(locale)

@@ -27,20 +27,24 @@ export function compactionChange({ before, after }) {
 function stepUsage(usage) {
   if (!usage) return null
   return { inputTokens: usage.uncachedInputTokens, cacheReadTokens: usage.cacheReadTokens,
-    cacheWriteTokens: usage.cacheWriteTokens ?? 0, outputTokens: usage.outputTokens }
+    cacheWriteTokens: usage.cacheWriteTokens, outputTokens: usage.outputTokens }
+}
+
+function inputTokens(usage) {
+  return usage.totalTokens == null ? billedInputTokens(usage) : usage.totalTokens - usage.outputTokens
 }
 
 function usageCells(usage) {
   if (!usage) return {}
   return {
-    cacheContext: billedInputTokens(usage), cacheRead: usage.cacheReadTokens, cacheWrite: usage.cacheWriteTokens,
+    cacheContext: inputTokens(usage), cacheRead: usage.cacheReadTokens ?? null, cacheWrite: usage.cacheWriteTokens ?? null,
     cacheHit: cacheHitRate(stepUsage(usage)), output: usage.outputTokens,
   }
 }
 
 // 用同一份工具身份和启动区间归属执行。原生标题只标组首，不能据相邻标题推断后台工具的归属。
 function responseOwners(calls, events, running) {
-  const items = events.filter(event => event.type === 'tool/call').map(event => event.data.codexTool)
+  const items = events.filter(event => event.type === 'tool/call' && event.data.codexTool).map(event => event.data.codexTool)
   const owners = modelToolOwners(calls, items, running)
   for (const call of calls) {
     if (call.messageId) owners.set(call.messageId, call)
@@ -73,9 +77,9 @@ function responseSteps(turn, events, calls, running, rates) {
     const state = groups.get(key) ?? newState(turn, key)
     if (!times.has(key)) times.set(key, event.time)
     let time = event.time
-    if (type === 'tool/call') time = data.codexTool.startedAtMs
+    if (type === 'tool/call' && data.codexTool) time = data.codexTool.startedAtMs
     if (type === 'tool/result') {
-      time = data.codexCompletedAtMs
+      time = data.codexCompletedAtMs ?? data.acpCompletedAtMs
       const start = state.pending.get(id)
       if (!Number.isFinite(start) || !Number.isFinite(time) || time < start) {
         // 无可靠区间的结果仍可展开，但不参与耗时和并行区间计算。
@@ -121,7 +125,7 @@ function projectTurn(events, calls, stats, rates) {
     interrupted: !running && end.data.reason.kind === 'aborted',
     aborted: !running && end.data.reason.kind === 'error',
     context: steps[calls.length - 1]?.context ?? null,
-    cumulativeInput: usage ? billedInputTokens(usage) : metrics.cacheContext,
+    cumulativeInput: usage ? inputTokens(usage) : metrics.cacheContext,
     wall: duration ?? null, ttft: stats?.ttftMs ?? null, ttftPending: 0, modelPending: 0,
     tps: turnRate(usage?.outputTokens, duration) ?? null,
   }
@@ -181,7 +185,7 @@ export function createStatsRows() {
       turns.push(result)
     }
     const sessionTotals = stats && usage && {
-      turnCount: stats.byTurn.size, stepCount: stats.calls, context: billedInputTokens(usage), ...usageCells(usage),
+      turnCount: stats.byTurn.size, stepCount: stats.calls, context: inputTokens(usage), ...usageCells(usage),
       weekly: formatWeekly(weeklyTotal(stats, usage)),
       ...timingCells(stats), wall: stats.timedTurns ? stats.durationMs : null,
       tool: null, toolWall: null, toolPending: 0,

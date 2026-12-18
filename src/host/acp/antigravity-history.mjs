@@ -204,6 +204,7 @@ function projectStep(row, state, entries, sessionId, compact) {
   }
   if (type === 'USER_INPUT') {
     state.awaitingReply = true
+    state.input = String(index)
     calls.length = 0
     text('user_message_chunk', userText(content ?? ''))
     // 清空计划属于新轮次，不能让它的时间戳延长上一轮。
@@ -225,6 +226,8 @@ function projectStep(row, state, entries, sessionId, compact) {
       if (call.name === 'ask_question') entry.questions = antigravityQuestions(rawInput)
       calls.push(entry)
     }
+  } else if (type === 'CHECKPOINT' && row.status === 'DONE') {
+    emit({ sessionUpdate: 'compaction_update', status: 'completed', compactionId: String(index) })
   } else if (type === 'GENERIC') {
     // DONE 和 ERROR 都只描述单个步骤。工具返回后模型还会继续。
     state.awaitingReply = true
@@ -237,11 +240,21 @@ function projectStep(row, state, entries, sessionId, compact) {
       state.awaitingReply = true
     }
   }
+  // 一次响应可同时产生文字和多个工具。计量只跟随原生步骤，不随展示条目复制。
+  if (state.input != null && (type === 'PLANNER_RESPONSE' || type === 'CHECKPOINT')
+    && row.status !== 'RUNNING' && Number.isSafeInteger(index)) {
+    const { input_tokens: inputTokens, cache_read_tokens: cachedReadTokens, output_tokens: outputTokens } = row
+    const usage = inputTokens != null && outputTokens != null ? { inputTokens, cachedReadTokens, outputTokens } : undefined
+    if (type === 'CHECKPOINT' && !usage) return
+    const timestamp = Date.parse(time)
+    state.measurements.set(index, { input: state.input, step: index, time: Number.isFinite(timestamp) ? timestamp : undefined, usage,
+      ...(type === 'CHECKPOINT' ? { compaction: true } : { answer: content, tools: calls.map(entry => entry.update) }) })
+  }
 }
 
 /** 只在正文变化时重读文件，摘要单独更新时复用已经发布的步骤。 */
 export async function readAntigravityHistory(home, sessionId, previous, signal, changed = true) {
-  const next = changed ? await readSteps(home, sessionId, previous, signal) : previous
+  const next = changed ? await readAntigravitySteps(home, sessionId, previous, signal) : previous
   // 其他 agy 进程可能把同一步数的摘要改写成完全空闲。原生后台任务的生命周期优先。
   if (!next?.stepCount || next.background.size) return next
   const idle = idleSummary(home, sessionId, next.stepCount)
@@ -255,7 +268,7 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
 
 /** agy 会原地重写已落盘步骤，即使 inode 不变且文件变长也不能只看尾行。
  * 校验已提交字节的摘要后只解析新增完整行，沿用旧条目对象以便订阅只发送增量。 */
-async function readSteps(home, sessionId, previous, signal) {
+export async function readAntigravitySteps(home, sessionId, previous, signal) {
   let data
   let compact = false
   for (const path of transcripts(home, sessionId)) {
@@ -267,7 +280,7 @@ async function readSteps(home, sessionId, previous, signal) {
   }
   if (!data) return previous
   const end = data.lastIndexOf(10) + 1
-  if (!end) return previous ?? { log: [] }
+  if (!end) return data.length ? previous ?? { log: [] } : { log: [] }
   const offset = previous?.offset ?? 0
   let hash = createHash('sha256')
   const append = offset && end >= offset
@@ -276,8 +289,9 @@ async function readSteps(home, sessionId, previous, signal) {
   if (!append) hash = createHash('sha256')
   const extra = data.subarray(append ? offset : 0, end)
   const state = append ? { calls: previous.calls.slice(), background: new Map(previous.background),
+    input: previous.input, measurements: new Map(previous.measurements),
     awaitingReply: previous.awaitingReply, hasPlan: previous.hasPlan, cancelled: previous.cancelled }
-    : { calls: [], background: new Map() }
+    : { calls: [], background: new Map(), measurements: new Map() }
   const entries = []
   let stepCount
   for (const line of extra.toString('utf8').split('\n')) {

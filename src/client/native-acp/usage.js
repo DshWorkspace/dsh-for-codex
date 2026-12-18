@@ -1,0 +1,161 @@
+import { updateCodexStats } from '../native-dsh/rollout-projection.js'
+import { acpTurnEnded } from '../../shared/acp-history.js'
+
+function count(value) {
+  if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value)
+  if (Number.isSafeInteger(value) && value >= 0) return value
+}
+
+// ACP 适配器的输入有两种口径。Claude 和 agy 日志单列缓存，另一些来源的输入已经包含缓存。
+// 优先以总量核对。缺少缓存读数时不能显示 0% 命中率。
+function normalize(raw, separate = false) {
+  if (!raw) return
+  const input = count(raw.inputTokens ?? raw.input_tokens)
+  const outputTokens = count(raw.outputTokens ?? raw.output_tokens)
+  if (input == null || outputTokens == null) return
+  const read = count(raw.cachedReadTokens ?? raw.cacheReadTokens ?? raw.cachedInputTokens ?? raw.cache_read_input_tokens ?? raw.cached_input_tokens)
+  const write = count(raw.cachedWriteTokens ?? raw.cacheWriteTokens ?? raw.cache_creation_input_tokens ?? raw.cache_write_input_tokens)
+  const cached = (read ?? 0) + (write ?? 0)
+  const reported = count(raw.totalTokens ?? raw.total_tokens)
+  const reasoningTokens = count(raw.thoughtTokens ?? raw.reasoningTokens ?? raw.reasoning_tokens)
+  const totalTokens = reported ?? input + outputTokens + (separate || raw.cache_read_input_tokens != null ? cached : 0)
+  const uncachedInputTokens = totalTokens - outputTokens - cached
+  if (uncachedInputTokens < 0 || (uncachedInputTokens !== input && uncachedInputTokens + cached !== input)) return
+  return { totalTokens, uncachedInputTokens, outputTokens, ...(read != null && { cacheReadTokens: read }),
+    ...(write != null && { cacheWriteTokens: write }), ...(reasoningTokens <= outputTokens && { reasoningTokens }) }
+}
+
+// 可选项只在两份记录都提供时合并。累计计数器重置后不能把负差值记入当前轮。
+function combine(left, right, sign = 1) {
+  if (!left || !right) return left ?? right
+  const result = {}
+  for (const [key, value] of Object.entries(left)) {
+    if (right[key] == null) continue
+    const next = value + sign * right[key]
+    if (next < 0) return
+    result[key] = next
+  }
+  result.uncachedInputTokens = result.totalTokens - result.outputTokens - (result.cacheReadTokens ?? 0) - (result.cacheWriteTokens ?? 0)
+  if (result.uncachedInputTokens >= 0) return result
+}
+
+function projectCalls(agyCalls, entries) {
+  const calls = new Map()
+  if (!agyCalls) return calls
+  const messages = new Map()
+  for (const { event: { type, data } } of entries) {
+    if (type === 'assistant/message' && data.acpPosition != null) messages.set(data.acpPosition, data.message.id)
+  }
+  for (const [id, rows] of Object.entries(agyCalls)) {
+    let previous
+    calls.set(id, rows.map((row, index) => {
+      const usage = normalize(row.usage, true)
+      const input = usage && usage.totalTokens - usage.outputTokens
+      const inputDelta = input != null && previous != null ? input - previous : undefined
+      previous = row.compaction ? undefined : input
+      return { index, time: row.time, usage, inputDelta, messageId: messages.get(row.messagePosition),
+        tools: row.tools?.map(key => ({ id: 'acp:' + id + ':' + key })), ...(row.compaction && { compaction: {} }) }
+    }))
+  }
+  return calls
+}
+
+/** 轮次边界沿用聊天的根输入索引。只在有新的计量、轮次或历史替换时更新统计，忽略文字流分片。 */
+export function createAcpUsage() {
+  const readings = []
+  let result = {}
+  let previousCalls
+  let next = 0
+  let current
+  let cumulative
+  let through = -1
+  let lastModel
+  let pressure
+  let resetAt = -1
+  return ({ log, capabilities, agyCalls, configOptions }, from, turns, entries) => {
+    let changed = previousCalls !== agyCalls
+    const model = configOptions?.find(option => option.category === 'model')?.currentValue
+    if (model && lastModel && model !== lastModel) {
+      pressure = undefined
+      resetAt = from - 1
+      changed = true
+    }
+    lastModel = model ?? lastModel
+    for (let i = from; i < log.length; i++) {
+      const entry = log[i]
+      const update = entry.update
+      if (update?.childSessionId) continue
+      if (turns[next]?.start === i) {
+        current = { start: entry, index: next, base: through === next - 1 ? cumulative : undefined }
+        next++
+        readings.push(current)
+        changed = true
+      }
+      const kind = update?.sessionUpdate
+      const window = kind === 'session_status' && update.context_window
+      const used = count(window ? window.context_tokens : kind === 'usage_update' ? update.used : undefined)
+      const size = count(window ? window.context_window_size : update?.size)
+      if (used != null && size > 0) {
+        pressure = { pressureTokens: used, contextWindow: size }
+        changed = true
+      } else if (kind === 'model_changed' || kind === 'auto_compact_completed'
+        || kind === 'compaction_update' && update.status === 'completed') {
+        pressure = undefined
+        resetAt = i
+        changed = true
+      }
+      if (kind === 'session_status' && update.usage) {
+        const total = normalize(update.usage)
+        if (total) {
+          cumulative = total
+          through = current?.index ?? -1
+          if (current?.base) current.delta = combine(total, current.base, -1)
+          changed = true
+        }
+      }
+      if (!current) continue
+      if (!acpTurnEnded(entry)) continue
+      const raw = entry.usage ?? update?.usage ?? update?._meta?.quota?.token_count
+      const usage = normalize(raw, capabilities?.claude)
+      if (usage) current.usage = usage
+      // load 时的接收时间不是原轮次的起止时间。Agent Host 历史带原生 run.start/end。
+      if (entry.kind === 'done' && (!entry.replay && !current.start.replay || capabilities?.agentHost)
+        && entry.time >= current.start.time) current.durationMs = entry.time - current.start.time
+      changed = true
+    }
+    if (!changed) return result
+    previousCalls = agyCalls
+    const calls = projectCalls(agyCalls, entries)
+    const updates = {}
+    let total = cumulative
+    let latestInput
+    let partial = false
+    for (const row of readings) {
+      const id = String(row.index + 1)
+      const details = calls.get(id)
+      const last = details?.at(-1)
+      // 最后一次工具调用可能已经落盘但最终答复还没有。整轮回执优先于残缺的日志前缀。
+      const complete = details?.length && details.every(call => call.usage) && (!row.usage || last.messageId || last.compaction)
+      const usage = complete ? details.reduce((sum, call) => combine(sum, call.usage), undefined) : row.usage ?? row.delta
+      updates[id] = { calls: details?.length, durationMs: row.durationMs, usage }
+      if (row.index > through) {
+        if (usage) total = combine(total, usage)
+        else partial = true
+      }
+      if (last) {
+        // 同一轮可能跨过压缩。只允许锚在压缩或模型切换之后的回答恢复最近输入。
+        const anchor = agyCalls[id].at(-1).messagePosition ?? turns[row.index].start
+        latestInput = !last.compaction && last.usage && anchor > resetAt
+          ? last.usage.totalTokens - last.usage.outputTokens : undefined
+      }
+    }
+    const stats = updateCodexStats(undefined, updates)
+    if (stats) {
+      stats.partial = partial
+      stats.latestInput = pressure ? undefined : latestInput
+    }
+    result = { codexStats: stats, acpCalls: calls, contextPressure: pressure,
+      tokenUsage: total?.cacheReadTokens != null ? { cacheWriteTokens: 0, ...total } : total }
+    return result
+  }
+}

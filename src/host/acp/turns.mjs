@@ -65,7 +65,7 @@ export async function sendAcpPrompt(record, entry, steer) {
   if (caps.v2 && !result?.stopReason) return
   const { stopReason, usage, _meta: meta } = result
   const failure = meta?.jetbrains?.air?.sessionFailure
-  return { stopReason, usage: usage ?? meta?.usage ?? meta?.quota?.model_usage,
+  return { stopReason, usage: usage ?? meta?.usage ?? meta?.quota?.token_count ?? meta?.quota?.model_usage,
     ...(failure && { error: failure.title || 'Agent 未能完成此轮任务。' }) }
 }
 
