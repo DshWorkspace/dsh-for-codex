@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react'
+import { replaceMethod } from './replace-method.js'
 import { adaptSlot } from './slot-adapter.js'
 
 const locale = 'codex.startup'
@@ -7,8 +8,24 @@ export const sessionLoadingCopy = {
   en: { loading: 'Loading session…' },
 }
 
-/** 注册来源提供的 DSH 控制器，原生侧栏、导航和会话继续按原契约消费。 */
-export function provideSessionSource(ctx, { sessions, workspaces }) {
+/** 侧栏和标题栏共用原生复制动作。只转换该动作捕获的 ID，保留其他操作的来源路由。 */
+function adaptSessionIdCopy(menus, sessionIdentity) {
+  const register = menus.register.bind(menus)
+  return replaceMethod(menus, 'register', entry => {
+    if (entry.id !== 'session.id' || (entry.target !== 'session' && entry.target !== 'sessionHeader')) return register(entry)
+    return register({
+      ...entry,
+      resolve(target, signal) {
+        const { nativeId } = sessionIdentity(target.sessionId)
+        return entry.resolve({ ...target, sessionId: nativeId }, signal)
+      },
+    })
+  })
+}
+
+/** 工作区在控制器就绪后注册菜单，须先接入聚合页和独立 ACP 页的 ID 解析。 */
+export function provideSessionSource(ctx, { sessions, workspaces, sessionIdentity }) {
+  if (sessionIdentity) ctx.effect(() => adaptSessionIdCopy(ctx.contextMenus, sessionIdentity))
   ctx.provide('sessions', sessions)
   ctx.provide('workspaces', workspaces)
 }

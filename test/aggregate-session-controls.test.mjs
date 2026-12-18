@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { transformSync } from 'esbuild'
+import { Context } from '@deepseek-ai/cordis'
+import { createHarnessControllers } from '../src/client/native-dsh/harness-controllers.js'
 
 const storeModule = `data:text/javascript,${encodeURIComponent(`
   export function createSnapshotStore(initial) {
@@ -50,11 +52,60 @@ const { installPermissions } = await import('../src/client/native-dsh/permission
 const { installAcpPermissionPicker } = await import('../src/client/native-acp/permissions.jsx')
 const { installTurnViews } = await import('../src/client/native-dsh/turn-views.jsx')
 const { installHarnessPicker, syncSessionSourceMarks, withWorkspaceSourceMenu } = await import('../src/client/native-dsh/harness-picker.jsx')
+const { provideSessionSource } = await import('../src/client/native-dsh/session-source.jsx')
+const { MenuRegistry } = await import('@deepseek-ai/dsh-client-ui-context-menu/src/client/registry.ts')
+const { registerSessionMenus } = await import('@deepseek-ai/dsh-client-ui-workspace/src/client/session-actions/context-menus.tsx')
 hook.deregister()
 const { createSnapshotStore } = await import(storeModule)
 
 const rawId = 'same'
 const displayId = 'codex:same'
+
+test('原生侧栏和标题栏只复制来源的原生 ID，其他菜单操作保留展示 ID', async () => {
+  const agent = '4284255f-1078-4472-986a-59416c96d701'
+  const source = id => ({
+    id, sessions: { list: createSnapshotStore({ ids: [], byId: {}, projectionsBySession: {} }) },
+    workspaces: { list: createSnapshotStore({ items: [], archivedSessionIds: [], pinnedSessionIds: [] }) },
+  })
+  for (const ids of [['dsh', 'codex', agent], [agent]]) {
+    const ctx = new Context()
+    const menus = new MenuRegistry(() => assert.fail('菜单解析失败'))
+    const allowed = createSnapshotStore(true)
+    const copied = []
+    const pinned = []
+    ctx.provide('contextMenus', menus)
+    ctx.provide('locale', { ...createSnapshotStore('zh'), bind: () => key => key })
+    ctx.provide('remoteAccess', { source: () => allowed })
+    ctx.provide('uiSession', { sessionStatus: { ...createSnapshotStore(new Map()), readingReady: allowed } })
+    try {
+      provideSessionSource(ctx, createHarnessControllers(ids.map(source), undefined, ids[0], {
+        namespaceBase: ids.length === 1, workspaceOrder: createSnapshotStore([]),
+      }))
+      registerSessionMenus(ctx, { copySessionId: id => copied.push(id), pinSession: id => pinned.push(id) })
+      const select = (kind, sessionId, action) => {
+        const value = Object.freeze({ sessionId, displayTitle: '会话' })
+        menus.resolve({ kind, value }).select(action)
+      }
+      // 未打开的会话也可复制，原生 ID 可能自带冒号，甚至看起来像另一个来源。
+      const acp = agent + ':codex:part:2'
+      select('session', acp, 'session.id/copy')
+      select('sessionHeader', acp, 'session.id/copy')
+      select('session', acp, 'session.pin/pin')
+      assert.deepEqual(copied.splice(0), ['codex:part:2', 'codex:part:2'])
+      assert.deepEqual(pinned, [acp])
+      if (ids.includes('codex')) {
+        select('session', displayId, 'session.id/copy')
+        select('sessionHeader', 'codex:child', 'session.id/copy')
+        select('session', 'native:original', 'session.id/copy')
+        assert.deepEqual(copied, [rawId, 'child', 'native:original'])
+      }
+    } finally {
+      await ctx.fiber.dispose()
+      menus.dispose()
+    }
+    assert.equal(menus.register, MenuRegistry.prototype.register)
+  }
+})
 
 const SessionBrowser = withWorkspaceSourceMenu('workspace', { getSnapshot: () => null })
 const nativeBrowser = SessionBrowser({ useContextMenu: () => ({ getTriggerProps: () => ({}) }) }).props.children[0]

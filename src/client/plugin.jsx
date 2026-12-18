@@ -25,7 +25,7 @@ import { installWebMode } from './web-mode.jsx'
 import { acpModeAgentId, webModePath } from '../shared/web-mode.js'
 import { installClientSubscriptions } from './web-subscriptions.js'
 
-export const inject = ['slots', 'locale', 'remote']
+export const inject = ['slots', 'locale', 'remote', 'contextMenus']
 
 function installAggregatePage(ctx, signal, mode, open, native) {
   if (signal.aborted) return
