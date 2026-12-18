@@ -8,7 +8,7 @@ import actionStyles from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/Messag
 import { adaptSlot } from './slot-adapter.js'
 import { turnRate } from './rollout-projection.js'
 import { formatWeekly, weeklyTotal } from '../native-chat/weekly-usage.js'
-import { Efficiency, efficiencyLabels } from './efficiency.jsx'
+import { Efficiency, efficiencyLabels, TurnEnvironment } from './efficiency.jsx'
 
 const locale = 'codex.performance'
 const dock = 'conversation.composer.dock'
@@ -91,6 +91,7 @@ function TurnTiming({ durationMs, ttftMs, usage, label, t }) {
 function TurnPerformance({ Native, label, node, renderSlot, ...props }) {
   const turn = node.location.turn
   const turnId = turn?.start?.data.codexTurnId
+  const environment = props.useProjection('codexTurnEnvironments', turns => turns?.get(turnId))
   const stats = props.useProjection('codexStats', value => value?.byTurn.get(turnId))
   const hasCalls = props.useProjection('codexCallDetails', turns => turns?.has(turnId))
   const detailed = props.usePerformanceUsage(mode => mode === 'detailed')
@@ -113,11 +114,12 @@ function TurnPerformance({ Native, label, node, renderSlot, ...props }) {
   const showUsage = !inActions && !!usage
   function renderWithTiming(name, owner, ...args) {
     const children = renderSlot(name, owner, ...args)
-    if (name !== slot || !(timed || showUsage || hasCalls)) return children
+    if (name !== slot || !(timed || showUsage || hasCalls || environment)) return children
     const metrics = <>
       {timed && <TurnTiming durationMs={durationMs} ttftMs={stats?.ttftMs} usage={usage} label={label} t={props.t} />}
       {showUsage && <TurnUsagePanel usage={usage} t={usageText} />}
       {hasCalls && <Efficiency turnId={turnId} useProjection={props.useProjection} label={label} t={props.t} />}
+      {environment && <TurnEnvironment environment={environment} label={label} />}
     </>
     // turnTail 纵向排列各插件。统计控件单独复用消息操作行，其他插件仍保留原有位置。
     return <>{children}{inActions ? metrics : <div className={actionStyles.actions}>{metrics}</div>}</>

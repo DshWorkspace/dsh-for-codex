@@ -72,6 +72,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   const contextBreakdown = createSnapshotStore(undefined)
   const tokenUsage = createSnapshotStore(undefined)
   const codexStats = createSnapshotStore(undefined)
+  const turnEnvironments = createSnapshotStore(new Map())
   const modelCallHeaders = createSnapshotStore(new Map())
   const modelCalls = createSnapshotStore(new Map())
   const timeline = createContextTimeline(events, modelCalls, modelCallHeaders)
@@ -97,6 +98,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   const modelSelection = createSnapshotStore({ lastUsed: null, next: nativeSelection })
   const projections = new Map([['todos', todos], ['contextPressure', contextPressure], ['goal', goalProjection], ['plan', planProjection],
     ['contextBreakdown', contextBreakdown], ['tokenUsage', tokenUsage], ['codexStats', codexStats],
+    ['codexTurnEnvironments', turnEnvironments],
     ['modelSelection', modelSelection], ['inbox', inbox], ['codexQuestions', codexQuestions], ['userQuestions', userQuestions],
     ['codexApprovals', codexApprovals], ['codexMcpRequests', codexMcpRequests], ['permissions', permissions],
     ['historyDetails', historyDetails], ['titleHistory', titleHistory], ['codexModelCalls', modelCallHeaders],
@@ -581,6 +583,21 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     catalog?.acceptThread({ ...summary, ...(state.getSnapshot().archived && { archived: true }) })
   }
 
+  // 环境和目录按轮次独立补发。目录仍由链接投影维护，其他配置变更只更新轮尾。
+  function publishEnvironments({ turnEnvironments: changes = {}, turnWorkingDirectories = {} }) {
+    const next = new Map(turnEnvironments.getSnapshot())
+    for (const id of new Set([...Object.keys(changes), ...Object.keys(turnWorkingDirectories)])) {
+      const fields = Object.hasOwn(changes, id) ? changes[id] : next.get(id)
+      const environment = { ...fields }
+      const cwd = rollout.options.turnWorkingDirectories[id]
+      if (cwd) environment.cwd = cwd
+      else delete environment.cwd
+      if (Object.keys(environment).length) next.set(id, environment)
+      else next.delete(id)
+    }
+    turnEnvironments.set(next)
+  }
+
   function publishTitleHistory(updates) {
     const byTurn = new Map()
     for (const update of updates) {
@@ -620,6 +637,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
         if ('contextBreakdown' in frame) contextBreakdown.set(frame.contextBreakdown ?? undefined)
         if ('tokenUsage' in frame) tokenUsage.set(frame.tokenUsage ?? undefined)
         rollout.update(frame)
+        if (frame.turnEnvironments || frame.turnWorkingDirectories) publishEnvironments(frame)
         if (frame.turnStats || frame.turnModelCalls || 'weeklyRates' in frame) {
           codexStats.set(applyUsageFrame(codexStats.getSnapshot(), frame, modelCalls.getSnapshot()))
         }
@@ -692,6 +710,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
         contextBreakdown.set(undefined)
         tokenUsage.set(undefined)
         codexStats.set(undefined)
+        turnEnvironments.set(new Map())
         rollout.reset()
         timeline.reset()
         recordedTurnPermission = undefined

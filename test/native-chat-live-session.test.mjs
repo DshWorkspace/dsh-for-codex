@@ -689,6 +689,28 @@ test('模型调用标题独立于聊天事件，按响应划分串行与并行�
   assert.equal(details().size, 0)
 })
 
+test('本轮详情合并独立目录增量，旧轮补发不重放消息，回退和重连清除失效值', async t => {
+  const source = mockTransport(t)
+  const { session, events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const send = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const environments = () => session.projections.faceOf('codexTurnEnvironments').getSnapshot()
+  await send({ type: 'rollout-facts', turnEnvironments: { old: { effort: 'high' }, active: { trigger: 'user' } },
+    turnWorkingDirectories: { old: '/old', active: '/repo' } })
+  await send({ type: 'snapshot', mode: 'live', page: { data: [turn('active', 'inProgress', [ask])] } })
+  const messages = events.getSnapshot()
+  const active = environments().get('active')
+  await send({ type: 'rollout-facts', turnEnvironments: { old: { effort: 'low' } } })
+  assert.equal(events.getSnapshot(), messages)
+  assert.equal(environments().get('active'), active)
+  assert.deepEqual(environments().get('old'), { effort: 'low', cwd: '/old' })
+  assert.equal(session.projections.faceOf('codexStats').getSnapshot(), undefined)
+  await send({ type: 'rollout-facts', turnEnvironments: { active: null }, turnWorkingDirectories: { old: null, active: null } })
+  assert.equal(environments().has('active'), false)
+  assert.deepEqual(environments().get('old'), { effort: 'low' })
+  await source().onopen()
+  assert.equal(environments().size, 0)
+})
+
 test('整轮速度按已计时的输出加权，增量替换、回退和重连与已加载的消息窗口无关', async t => {
   const source = mockTransport(t)
   const { session, events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })

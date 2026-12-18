@@ -11,26 +11,52 @@
    if (view.showContextDelta) {
 --- a/client/StatsTable.tsx
 +++ b/client/StatsTable.tsx
+@@ -15,5 +15,5 @@
+ import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
+ import type {
+-  StatsCall, StatsCompactionMetrics, StatsEventKind, StatsEventMetrics, StatsSnapshot, StatsStepMetrics,
++  StatsCall, CodexPhaseTimes, StatsCompactionMetrics, StatsEventKind, StatsEventMetrics, StatsSnapshot, StatsStepMetrics,
+   LoadOlderResult, StatsToolCount, StatsTurnMetrics,
+ } from './stats-contract.ts'
 @@ -185,4 +185,5 @@
  /** Fields the scope markers read from a turn or step row. */
  interface ScopeState {
 +  readonly weekly?: string
    readonly running: boolean
    readonly interrupted: boolean
-@@ -659,4 +660,5 @@
+@@ -194,4 +195,5 @@
+ /** Fields the time-composition bar reads from a turn or step row. */
+ interface TimeState {
++  readonly codexTimes?: CodexPhaseTimes
+   readonly running: boolean
+   readonly startTime: number | null
+@@ -659,4 +661,5 @@
    return (
      <Fragment>
 +      {value.weekly && <div className={css.stepGap}>{t('weeklyValue', { value: value.weekly })}</div>}
        {value.running ? <span className={css.stateRunning}>{t('state.running')}</span> : null}
        {!value.running && value.interrupted
-@@ -924,5 +926,5 @@
+@@ -924,8 +927,17 @@
  function TimeCell({ value, scale, gap, className, trackClass, now, t }: TimeCellProps): ReactElement {
    const total = totalSpan(value, now)
 -  if (total === null || total <= 0) {
++  const times = value.codexTimes
++  const phases = times && (
++    <div className={css.stepGap} title={t('phase.help')}>
++      {(['reasoning', 'reply', 'tool'] as const).flatMap(key => {
++        const ms = times[key]
++        return isNumber(ms) ? [t(`phase.${key}`, { time: formatMs(ms) })] : []
++      }).join(' · ')}
++    </div>
++  )
 +  if (total === null || total < 0) {
      return (
        <td className={className} data-column="time" data-label={t('column.time')} title={t('unknown')}>
-@@ -954,7 +956,7 @@
+-        <span className={css.timeValue}>{DASH}</span>
++        {phases ?? <span className={css.timeValue}>{DASH}</span>}
+       </td>
+     )
+@@ -954,7 +966,7 @@
    }
    const parts = [
 -    t('bar.ttft', { value: formatMs(ttft) }),
@@ -41,27 +67,42 @@
 +    ...isNumber(toolSpan) ? [t('bar.tool', { value: formatMs(tool) })] : [],
      t('bar.rest', { value: formatMs(rest) }),
      t('bar.wall', { value: formatMs(total) }),
-@@ -996,5 +998,5 @@
+@@ -977,4 +989,5 @@
+         </span>
+       </div>
++      {phases}
+     </td>
+   )
+@@ -996,5 +1009,5 @@
      startTime: null,
      wall: totals.wall,
 -    ttft: totals.ttft,
 +    ttft: totals.ttftSum ?? totals.ttft,
      model: totals.model,
      tool: totals.tool,
-@@ -1006,4 +1008,5 @@
+@@ -1006,4 +1019,5 @@
          <span className={css.totalsTitle}>{full ? t('totals.full') : t('totals.window')}</span>
          <span className={css.totalsMeta}>{` · ${t('summary', { turns: totals.turnCount, steps: totals.stepCount })}`}</span>
 +        {totals.weekly && <div className={css.totalsMeta}>{t('weeklyValue', { value: totals.weekly })}</div>}
        </td>
        <td className={css.turnMetric} />
-@@ -1257,5 +1260,5 @@
+@@ -1256,6 +1270,14 @@
+     )
    }
++  if (step.compactionChange !== undefined) {
++    return (
++      <td className={css.stepDid}>
++        <span className={css.compactionTag}>{t('compaction.label')}</span>
++        <div className={css.stepGap}>{step.compactionChange}</div>
++      </td>
++    )
++  }
    if (step.tools.length === 0) {
 -    const label = step.running ? t('did.working') : step.aborted ? t('did.aborted') : t('did.answer')
 +    const label = step.running ? t('did.working') : step.aborted ? t('did.aborted') : step.answer === null ? DASH : t('did.answer')
      nodes.push(<span key="text">{label}</span>)
      nodes.push(<Fragment key="answer">{answerPreview(step.answer)}</Fragment>)
-@@ -1787,10 +1790,11 @@
+@@ -1787,10 +1809,11 @@
    }
    for (const step of shown) {
 -    emitCompactionsUntil(step.startTime)
@@ -75,14 +116,14 @@
 +    const recordedAt = step.recordedAt ?? step.startTime
      const hasAnswer = step.answerBody !== null
      const hasDetail = step.calls.length > 0 || hasAnswer
-@@ -1812,5 +1816,5 @@
+@@ -1812,5 +1835,5 @@
                  className={css.rowToggle}
                  aria-expanded={expanded}
 -                aria-label={t('step.toggle.aria', { step: step.step })}
 +                aria-label={t('step.toggle.aria', { step: step.step, kind: step.codexKind })}
                  title={t('detail.title')}
                  onClick={(event) => {
-@@ -1819,10 +1823,10 @@
+@@ -1819,10 +1842,10 @@
                  }}
                >
 -                {t('step.label', { step: step.step })}
@@ -96,7 +137,7 @@
 +          {step.codexKind || isNumber(step.startTime)
              ? null
              : (
-@@ -1839,7 +1843,7 @@
+@@ -1839,7 +1862,7 @@
          <td
            className={css.promptCell}
 -          title={isNumber(step.startTime)
@@ -106,7 +147,7 @@
 +              t('step.started.title', { time: formatDateTimeMs(recordedAt) }),
                ...visibleGap === undefined ? [] : [t('bar.gap', { value: formatMs(visibleGap) })],
              ].join('\n')
-@@ -1847,8 +1851,8 @@
+@@ -1847,8 +1870,8 @@
          >
            <span className={css.stepWhen}>
 -            {isNumber(step.startTime)
@@ -117,7 +158,7 @@
 +                  <span className={css.stepClock}>{formatStepClock(recordedAt)}</span>
                    {visibleGap === undefined
                      ? null
-@@ -1867,5 +1871,5 @@
+@@ -1867,5 +1890,5 @@
            value={step.context}
            className={css.stepMetric}
 -          delta={deltas === null ? null : deltas.get(step.step) ?? null}
@@ -126,9 +167,18 @@
          />
 --- a/client/stats-contract.ts
 +++ b/client/stats-contract.ts
-@@ -102,4 +102,9 @@
+@@ -102,4 +102,18 @@
++/** Recorded spans merged within each category, independent of decode timing. */
++export interface CodexPhaseTimes {
++  readonly reasoning: number | null
++  readonly reply: number | null
++  readonly tool: number | null
++}
++
  /** Measured metrics of one step. */
  export interface StatsStepMetrics {
++  readonly codexTimes?: CodexPhaseTimes
++  readonly compactionChange?: string
 +  readonly weekly?: string
 +  readonly codexKind?: string
 +  readonly eventTime?: number
@@ -136,14 +186,15 @@
 +  readonly inputDelta?: number
    readonly turn: number
    readonly step: number
-@@ -144,4 +149,6 @@
+@@ -144,4 +158,7 @@
  /** Aggregate of one turn. */
  export interface StatsTurnMetrics {
++  readonly codexTimes?: CodexPhaseTimes
 +  readonly weekly?: string
 +  readonly cumulativeInput?: number | null
    readonly turn: number
    readonly steps: readonly StatsStepMetrics[]
-@@ -309,4 +316,6 @@
+@@ -309,4 +326,6 @@
  /** Snapshot published to the view component. */
  export interface StatsSnapshot {
 +  readonly sessionTotals?: import('./stats-aggregate.ts').StatsTotals

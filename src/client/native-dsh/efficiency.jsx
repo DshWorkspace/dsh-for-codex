@@ -6,17 +6,25 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useStatDialog } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/stat-dialog.ts'
 import { formatCacheHitPercent, formatExactTokens } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/token-format.ts'
+import { billedInputTokens } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/StatsPills.tsx'
+import { formatMs } from '@deepseek-ai/dsh-experimental-client-ui-stats/src/client/stats-format.ts'
 import link from '@deepseek-ai/dsh-client-ui-tool/src/client/tool/components/ToolDetails.module.css'
 import dialog from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/stat-dialog.module.css'
 import dock from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/StatsPills.module.css'
 import pill from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnUsagePanel.module.css'
 import { equivalentTokens, minimumRun, reasoningLimit, summarizeEfficiency } from '../native-chat/efficiency.js'
 import { formatWeekly, weeklyCall, weeklyTotal } from '../native-chat/weekly-usage.js'
+import { compactionChange, phaseTimes } from './stats.js'
 
 export const efficiencyLabels = {
   zh: {
     efficiency: '效率诊断', session: '会话效率诊断', turn: '本轮效率诊断', all: '全部模型调用', callCount: '{count} 次调用', back: '返回摘要', help: '统计说明',
     cached: '缓存输入', fresh: '未缓存输入', write: '缓存写入', output: '输出', thought: '其中推理',
+    model: '模型', turnModel: '轮次模型', effort: '思考强度', reasoningTime: '推理用时', replyTime: '回复用时', content: '回复正文 Token',
+    compaction: '上下文压缩', sizeChange: '压缩前后 Token', compactInput: '压缩请求输入',
+    environment: '本轮详情', trigger: '启动来源', agentPath: '发起智能体', cwd: '工作目录', mode: '协作模式',
+    sandbox: '沙箱', profileId: '权限配置', approvalPolicy: '审批策略', approvalsReviewer: '审批者',
+    'trigger.user': '用户', 'trigger.queue': '队列', 'trigger.goal': '目标', 'trigger.exec': 'Exec', 'trigger.daemon_recovery': '后台恢复',
     equivalent: '等价消耗（估算）', share: '缓存消耗占比', delta: '上下文变化', requests: '工具请求', executed: '已识别的工具执行',
     weekly: '周额度', weeklyValue: '周额度 {value}', weeklyHelp: '按同账号、同套餐的本机记录估算占整周额度的比例。其他设备和 ChatGPT 用量会影响精度。',
     polls: '空轮询', pollInput: '空轮询缓存输入', truncated: '工具输出截断', reads: '重复读取', single: '连续低推理单工具',
@@ -28,6 +36,11 @@ export const efficiencyLabels = {
   en: {
     efficiency: 'Efficiency', session: 'Session efficiency', turn: 'Turn efficiency', all: 'All model calls', callCount: '{count} calls', back: 'Back to summary', help: 'About these figures',
     cached: 'Cached input', fresh: 'Uncached input', write: 'Cache writes', output: 'Output', thought: 'Of which reasoning',
+    model: 'Model', turnModel: 'Turn model', effort: 'Reasoning effort', reasoningTime: 'Reasoning time', replyTime: 'Reply time', content: 'Reply text tokens',
+    compaction: 'Context compaction', sizeChange: 'Tokens before and after', compactInput: 'Compaction input',
+    environment: 'Turn details', trigger: 'Started by', agentPath: 'Initiating agent', cwd: 'Working directory', mode: 'Collaboration mode',
+    sandbox: 'Sandbox', profileId: 'Permission profile', approvalPolicy: 'Approval policy', approvalsReviewer: 'Reviewer',
+    'trigger.user': 'User', 'trigger.queue': 'Queue', 'trigger.goal': 'Goal', 'trigger.exec': 'Exec', 'trigger.daemon_recovery': 'Daemon recovery',
     equivalent: 'Est. equivalent tokens', share: 'Cache cost share', delta: 'Context change', requests: 'Tool requests', executed: 'Observed executions',
     weekly: 'Weekly quota', weeklyValue: 'Weekly quota {value}', weeklyHelp: 'Estimated share of the weekly allowance based on local records for the same account and plan. Other devices and ChatGPT usage can affect accuracy.',
     polls: 'Empty polls', pollInput: 'Cached input for polls', truncated: 'Truncated tool output', reads: 'Repeated reads', single: 'Low reasoning, one tool',
@@ -55,7 +68,18 @@ function Usage({ usage, reasoningTokens, weekly, label, t }) {
 
 function CallUsage({ call, label, t, useProjection }) {
   const weekly = useProjection('codexStats', stats => weeklyCall(call, stats?.weeklyRates))
+  const times = phaseTimes([call])
+  const change = call.compaction && compactionChange(call.compaction)
   return <dl className={dialog.details}>
+    {(call.model || call.turnModel) && <><dt>{label(call.model ? 'model' : 'turnModel')}</dt>
+      <dd className={dialog.route}>{call.model || call.turnModel}</dd></>}
+    {call.effort && <><dt>{label('effort')}</dt><dd>{call.effort}</dd></>}
+    {times?.reasoning != null && <><dt>{label('reasoningTime')}</dt><dd>{formatMs(times.reasoning)}</dd></>}
+    {times?.reply != null && <><dt>{label('replyTime')}</dt><dd>{formatMs(times.reply)}</dd></>}
+    {call.contentTokens != null && <><dt>{label('content')}</dt><dd>{formatExactTokens(call.contentTokens, t)}</dd></>}
+    {change && <><dt>{label('sizeChange')}</dt><dd>{change}</dd></>}
+    {call.compaction && call.usage && <><dt>{label('compactInput')}</dt>
+      <dd>{formatExactTokens(billedInputTokens({ cacheWriteTokens: 0, ...call.usage }), t)}</dd></>}
     {call.usage && <Usage usage={call.usage} reasoningTokens={call.reasoningTokens} weekly={weekly} label={label} t={t} />}
     {call.inputDelta != null && <><dt>{label('delta')}</dt>
       <dd>{call.inputDelta < 0 ? '−' : '+'}{formatExactTokens(Math.abs(call.inputDelta), t)}</dd></>}
@@ -158,7 +182,7 @@ function CallGroup({ group, rows, back, session, label, t, useProjection }) {
   const visible = rows.slice(start, start + batchSize)
   const item = visible.find(row => row.turn === selected?.turn && row.call.index === selected.index)
   const name = ({ turn, call }) => (session ? label('turnId', { number: turn }) + ' · ' : '')
-    + label('callId', { number: call.index + 1 })
+    + label('callId', { number: call.index + 1 }) + (call.compaction ? ' · ' + label('compaction') : '')
   const metric = group === 'single' ? 'thought' : group === 'polls' ? 'cached' : 'equivalent'
   const showWeekly = visible.some(row => weeklyCall(row.call, rates) != null)
   function value(call) {
@@ -235,5 +259,27 @@ export function Efficiency({ turnId, useProjection, label, t }) {
   const title = label(turnId ? 'turn' : 'session')
   return <EfficiencyPill turn={!!turnId} title={title} text={label('efficiency')} icon={<IconInspectOutlineRegular />}>
     <EfficiencyReport {...{ title, turnId, useProjection, label, t }} />
+  </EfficiencyPill>
+}
+
+const environmentFields = ['trigger', 'agentPath', 'cwd', 'model', 'effort', 'mode', 'sandbox', 'profileId', 'approvalPolicy', 'approvalsReviewer']
+
+/** 只展示原生轮次里保存的环境。保留配置标识，方便对照 Codex 配置文件。 */
+export function TurnEnvironment({ environment, label }) {
+  const title = label('environment')
+  const icon = <IconInfoOutlineRegular />
+  return <EfficiencyPill turn title={title} text={title} icon={icon}>
+    <Heading title={title} icon={icon} />
+    <dl className={dialog.details}>
+      {environmentFields.map(key => {
+        const value = environment[key]
+        if (!value) return null
+        const trigger = 'trigger.' + value
+        return <Fragment key={key}>
+          <dt>{label(key)}</dt>
+          <dd className={dialog.route}>{key === 'trigger' && Object.hasOwn(efficiencyLabels.en, trigger) ? label(trigger) : value}</dd>
+        </Fragment>
+      })}
+    </dl>
   </EfficiencyPill>
 }

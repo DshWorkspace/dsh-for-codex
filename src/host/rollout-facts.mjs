@@ -7,7 +7,8 @@ import { planModeOf } from '../shared/plan-mode.js'
 import { goalCommandObjective } from '../shared/user-input.js'
 import { goalCompletion } from '../shared/goal-completion.js'
 import { recordResponseUsage, recordTokenUsage, recordTurnTiming } from './rollout-usage.mjs'
-import { completeModelExecution, recordModelOutput, recordModelUsage } from './rollout-model-calls.mjs'
+import { completeModelExecution, recordCompaction, recordContextSize, recordModelOutput, recordModelUsage,
+  recordOutputMeasurement } from './rollout-model-calls.mjs'
 import { recordCompletedTool, updateExecutions } from './rollout-efficiency.mjs'
 import { contextBreakdown, contextComposition, matchUserMessage, recordContextItem, retainedMessages } from './rollout-context.mjs'
 import { indexGeneratedImage, indexImageViews, recordImageView } from './rollout-images.mjs'
@@ -53,6 +54,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
   const pendingToolCalls = new Map()
   const pendingTurns = new Map()
   const turnDirectories = new Map()
+  const turnEnvironments = new Map()
   const turnStats = new Map()
   const turnModelCalls = new Map()
   const turnContexts = new Map()
@@ -105,6 +107,16 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
     if (permission) return { sequence: ++permissionSequence, permission, cwd: settings.cwd, profile: settings.permission_profile }
   }
 
+  // 轮次详情只接受本轮的启动和配置记录。工作目录已有独立增量，权限只传显示名和策略。
+  function recordEnvironment(turn, fields) {
+    if (!turn?.id) return
+    const changes = Object.entries(fields).filter(([key, value]) =>
+      typeof value === 'string' && value && turn.environment?.[key] !== value)
+    if (!changes.length) return
+    turn.environment = { ...turn.environment, ...Object.fromEntries(changes) }
+    pendingTurns.set(turn.id, turn)
+  }
+
   // 将套餐和模型系列映射到本会话内的系数下标。后台校准完成后只补发系数，不重发调用历史。
   function attachWeight(row, turn, fallback) {
     const source = fallback ?? row
@@ -143,6 +155,8 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
     if (record.type === 'compacted') {
       // 压缩替换整个窗口。缺少替换历史时也必须丢弃旧窗口的估算。
       const turn = currentTurn()
+      const before = turns.findLast(row => row.contextTokens !== undefined)?.contextTokens
+      if (recordCompaction(turn, value?.compaction_response_id, before)) pendingTurns.set(turn.id, turn)
       turn.pendingResponse = undefined
       turn.lastModelInput = undefined
       turn.context = {}
@@ -169,17 +183,20 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
         owner.permission = { ...permission, turnId }
         pending.add('permission').add('turnPermission')
       }
+      if (owner && !owner.id && turnId) {
+        owner.id = turnId
+        startTimeline(owner)
+      }
       if (owner && typeof value?.cwd === 'string' && isAbsolute(value.cwd)) {
-        if (!owner.id && turnId) {
-          owner.id = turnId
-          startTimeline(owner)
-        }
         owner.cwd = value.cwd
         if (owner.id) pendingTurns.set(owner.id, owner)
       }
       const mode = planModeOf(value)
+      const { sandbox, profileId, approvalPolicy, approvalsReviewer } = permission?.permission ?? {}
+      recordEnvironment(owner, { model: value?.model, effort: value?.effort, mode, sandbox, profileId,
+        approvalPolicy, approvalsReviewer })
       if (mode) {
-        currentTurn().planMode = mode
+        if (owner) owner.planMode = mode
         pending.add('planMode')
       }
       return
@@ -187,6 +204,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
     if (record.type === 'event_msg') {
       if (value?.type === 'item_completed') {
         const owner = value.turn_id ? turns.findLast(turn => turn.id === value.turn_id) : turns.at(-1)
+        if (recordOutputMeasurement(owner, value)) pendingTurns.set(owner.id, owner)
         if (recordCompletedTool(owner, value)) pendingTurns.set(owner.id, owner)
         if (images && indexGeneratedImage(images, owner, value, location)) {
           pendingTurns.set(owner.id, owner)
@@ -199,7 +217,9 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
           startTimeline(currentTurn())
           pending.add('turnPermission')
         }
-        if (value.turn_id && value.turn_attribution?.turn_trigger === 'goal' && pendingGoalInput) {
+        const { turn_trigger: trigger, initiating_agent_path: agentPath } = value.turn_attribution ?? {}
+        recordEnvironment(currentTurn(), { trigger, agentPath, mode: value.collaboration_mode_kind })
+        if (value.turn_id && trigger === 'goal' && pendingGoalInput) {
           currentTurn().goalInput = pendingGoalInput
           pendingGoalInput = undefined
           pending.add('goalInputs')
@@ -209,6 +229,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
       } else if (value?.type === 'task_complete' || value?.type === 'turn_complete' || value?.type === 'turn_aborted') {
         const turn = value.turn_id ? turns.findLast(turn => turn.id === value.turn_id) : turns.at(-1)
         if (turn?.id) {
+          turn.pendingCompaction = undefined
           recordTurnTiming(turn, value)
           pendingTurns.set(turn.id, turn)
         }
@@ -262,6 +283,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
           pending.add('tokenUsage')
           if (turn.id) pendingTurns.set(turn.id, turn)
         }
+        if (recordContextSize(turn, value.info?.last_token_usage)) pendingTurns.set(turn.id, turn)
         const pressureTokens = value.info?.last_token_usage?.total_tokens
         const contextWindow = value.info?.model_context_window
         if (Number.isSafeInteger(pressureTokens) && pressureTokens >= 0 && Number.isSafeInteger(contextWindow) && contextWindow > 0) {
@@ -284,6 +306,10 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
     }
     if (record.type !== 'response_item') return
     const owner = currentTurn()
+    if (value.type === 'configuration_update') {
+      recordEnvironment(owner, { effort: value.reasoning?.effort })
+      return
+    }
     if (value.type === 'agent_message' || (value.type === 'function_call' && value.namespace === 'collaboration')) {
       const turnId = value.internal_chat_message_metadata_passthrough?.turn_id
       const turn = turnId && turnId !== owner.id ? turns.findLast(candidate => candidate.id === turnId) : owner
@@ -411,6 +437,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
     if (rebuildTurns) {
       pendingTurns.clear()
       for (const id of turnDirectories.keys()) pendingTurns.set(id, null)
+      for (const id of turnEnvironments.keys()) pendingTurns.set(id, null)
       for (const id of turnStats.keys()) pendingTurns.set(id, null)
       for (const id of turnModelCalls.keys()) pendingTurns.set(id, null)
       for (const id of turnContexts.keys()) pendingTurns.set(id, null)
@@ -436,7 +463,8 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
     rebuildTurns = false
     // 常规追加只核对涉及的轮次。回退和换文件时才重建，向客户端显式发送已删除的键。
     for (const [key, field, saved] of [['turnWorkingDirectories', 'cwd', turnDirectories], ['turnStats', 'stats', turnStats],
-      ['turnImageViews', 'imageViews', turnImageViews], ['turnContexts', 'timeline', turnContexts],
+      ['turnEnvironments', 'environment', turnEnvironments], ['turnImageViews', 'imageViews', turnImageViews],
+      ['turnContexts', 'timeline', turnContexts],
       ['turnAgentMessages', 'agentMessages', turnAgentMessages]]) {
       const updates = []
       for (const [id, turn] of pendingTurns) {
@@ -507,6 +535,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
       if (!Object.keys(changes).length) return null
       return changesOnly ? changes : {
         ...previous, ...(turnDirectories.size && { turnWorkingDirectories: Object.fromEntries(turnDirectories) }),
+        ...(turnEnvironments.size && { turnEnvironments: Object.fromEntries(turnEnvironments) }),
         ...(turnStats.size && { turnStats: Object.fromEntries(turnStats) }),
         ...(turnModelCalls.size && { turnModelCalls: structuredClone(Object.fromEntries(turnModelCalls)) }),
         ...(turnContexts.size && { turnContexts: Object.fromEntries(turnContexts) }),

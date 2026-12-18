@@ -48,7 +48,8 @@ export function modelCallHeaders(calls, turn, previous, cancelled, sent) {
     const number = call.index + 1
     const { reasoningTokens } = call
     const mode = group && executionMode(group.tools)
-    const detail = call.usage || call.executions || call.truncated ? call : undefined
+    const detail = call.usage || call.executions || call.truncated || call.model || call.turnModel || call.effort
+      || call.reasoningSpans || call.replySpans || call.contentTokens != null || call.compaction ? call : undefined
     for (const id of group?.anchors ?? [call.messageId]) {
       const old = previous?.get(id)
       headers.set(id, old?.number === number && old.reasoningTokens === reasoningTokens && old.mode === mode && old.detail === detail

@@ -1,11 +1,28 @@
 import { aggregateTotals, aggregateTurn } from '@deepseek-ai/dsh-experimental-client-ui-stats/src/client/stats-aggregate.ts'
 import { foldEvent, newState, stepMetrics, toolSpanUnion } from '@deepseek-ai/dsh-experimental-client-ui-stats/src/client/stats-fold.ts'
 import { cacheHitRate } from '@deepseek-ai/dsh-experimental-client-ui-stats/src/client/stats-usage.ts'
+import { formatTokens } from '@deepseek-ai/dsh-experimental-client-ui-stats/src/client/stats-format.ts'
 import { billedInputTokens } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/StatsPills.tsx'
 import { modelToolOwners } from '../../shared/model-call-tools.js'
 import { cancelledToolId } from '../native-chat/tools.js'
 import { formatWeekly, weeklyCall, weeklyTotal } from '../native-chat/weekly-usage.js'
 import { turnRate, updateCodexStats } from './rollout-projection.js'
+
+/** 每类只计有依据的时间区间，跨调用的重叠也只算一次。不同阶段可以同时进行。 */
+export function phaseTimes(calls, tool) {
+  const reasoning = toolSpanUnion(calls.flatMap(call => call.reasoningSpans ?? []))
+  const reply = toolSpanUnion(calls.flatMap(call => call.replySpans ?? []))
+  if (reasoning != null || reply != null || tool != null) return { reasoning, reply, tool }
+}
+
+/** 压缩前后读数和压缩调用的输入相互独立。缺值只标明已知的一侧。 */
+export function compactionChange({ before, after }) {
+  if (before == null && after == null) return ''
+  const sizes = formatTokens(before) + ' → ' + formatTokens(after)
+  if (!(before > 0) || after == null) return sizes
+  const change = (after - before) / before * 100
+  return sizes + ' (' + (change < 0 ? '−' : change > 0 ? '+' : '') + Math.abs(change).toFixed(1) + '%)'
+}
 
 function stepUsage(usage) {
   if (!usage) return null
@@ -81,6 +98,8 @@ function responseSteps(turn, events, calls, running, rates) {
     executions.push(...state.calls.values())
     const step = stepMetrics(state)
     steps.push({ ...step, aborted: false, toolPending: state.toolOpen,
+      codexTimes: phaseTimes(call ? [call] : [], step.toolWall),
+      compactionChange: call?.compaction && compactionChange(call.compaction),
       weekly: formatWeekly(weeklyCall(call, rates)),
       codexKind: call ? 'call' : calls.length ? 'pending' : 'chat',
       eventTime: call?.time ?? times.get(key), recordedAt: call?.time, inputDelta: call?.inputDelta })
@@ -97,7 +116,8 @@ function projectTurn(events, calls, stats, rates) {
   const duration = stats?.durationMs ?? end.data.codexDurationMs
   const usage = stats?.usage
   return {
-    ...metrics, ...usageCells(usage), toolWall, running, startTime: start.time, weekly: formatWeekly(stats?.weekly),
+    ...metrics, ...usageCells(usage), toolWall, codexTimes: phaseTimes(calls, toolWall),
+    running, startTime: start.time, weekly: formatWeekly(stats?.weekly),
     interrupted: !running && end.data.reason.kind === 'aborted',
     aborted: !running && end.data.reason.kind === 'error',
     context: steps[calls.length - 1]?.context ?? null,

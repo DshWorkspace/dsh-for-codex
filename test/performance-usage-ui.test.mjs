@@ -172,6 +172,33 @@ test('统计页按逐次模型汇总周额度，分支缺少继承明细时全�
   assert.deepEqual(weekly({ ...total, totalTokens: 500, outputTokens: 320 }), rows)
 })
 
+test('统计表按轮和调用合并同类时间，压缩显示前后变化并保持原始输入和计数', () => {
+  const table = statsTable()
+  const command = (id, startedAtMs, completedAtMs) => ({ type: 'commandExecution', id, startedAtMs, completedAtMs,
+    command: 'pwd', status: 'completed', exitCode: 0 })
+  const entries = projectCodexTurns([{ id: 't', status: 'completed', startedAt: 1, durationMs: 3200,
+    items: [command('a', 1300, 1850), command('b', 1550, 1900), { type: 'contextCompaction', id: 'c' }] }])
+  const turns = [aggregateTurn(entries[0].event.data.turn, [])]
+  const span = (startedAt, endedAt) => ({ startedAt, endedAt })
+  const usage = { uncachedInputTokens: 550, cacheReadTokens: 700, outputTokens: 100 }
+  const calls = [
+    { index: 0, tools: [{ id: 'a' }, { id: 'b' }], usage, reasoningSpans: [span(1000, 1550), span(1200, 1300)] },
+    { index: 1, usage, reasoningSpans: [span(1450, 1600)], replySpans: [span(1550, 1550)] },
+    { index: 2, usage, compaction: { before: 1200, after: 300 } },
+    { index: 3, usage, compaction: { before: 0, after: 12 } },
+  ]
+  const projections = { codexCallDetails: new Map([['t', calls]]) }
+  const html = table(entries, turns, { projections })
+  const rows = [...html.matchAll(/<tr[^>]*>(.*?)<\/tr>/gs)].map(row => row[1].replace(/<[^>]+>/g, ' '))
+  assert.match(rows[1], /推理 600 ms · 回复 0 ms · 工具 600 ms/)
+  assert.match(rows[2], /900 ms.*推理 550 ms · 工具 600 ms/)
+  assert.match(rows[3], /推理 150 ms · 回复 0 ms/)
+  assert.match(rows[4], /模型调用 #3.*压缩.*1,200 → 300 \(−75.0%\).*1.3K/)
+  assert.match(rows[5], /0 → 12/)
+  assert.doesNotMatch(html, /NaN|Infinity/)
+  assert.match(rows.at(-1), /4 次调用/)
+})
+
 test('统计明细的工具参数保留全部预设回答，工具结果只记录实际答复', () => {
   const reply = { questionItemId: '["request_user_input_async","source",0]', question: '环境？', answer: '其他环境' }
   const text = `<send_user_message_question_reply>${JSON.stringify(reply)}</send_user_message_question_reply>`
@@ -309,6 +336,10 @@ test('DSH 简洁与详细模式显示各自的读数，其他来源保留原生�
   projections.codexCallDetails = new Map([['answer', [{ index: 0, usage: tokenUsage }]]])
   assert.match(render(activity, 'detailed'), /会话效率诊断/)
   assert.match(render(tail, 'detailed'), /本轮效率诊断/)
+  projections.codexTurnEnvironments = new Map([['answer', { trigger: 'queue', cwd: '/work' }]])
+  assert.match(render(tail, 'detailed'), /aria-label="本轮详情"/)
+  assert.doesNotMatch(render(tail, 'compact') + render(tail, 'detailed', 'native'), /本轮详情/)
+  projections.codexTurnEnvironments.clear()
   assert.doesNotMatch(render(activity, 'compact') + render(tail, 'compact'), /效率诊断/)
   assert.doesNotMatch(render(activity, 'detailed', 'native') + render(tail, 'detailed', 'native'), /效率诊断/)
   assert.match(render(usage, 'compact'), /缓存命中 70%/)

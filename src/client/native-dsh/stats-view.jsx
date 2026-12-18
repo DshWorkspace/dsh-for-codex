@@ -6,6 +6,8 @@ import { createStatsRows } from './stats.js'
 export const statsLabels = {
   zh: {
     weeklyValue: efficiencyLabels.zh.weeklyValue,
+    'phase.reasoning': '推理 {time}', 'phase.reply': '回复 {time}', 'phase.tool': '工具 {time}',
+    'phase.help': '仅计已记录的区间。每类内部去除重叠，不同类别可能同时进行。',
     'column.scope': '轮次 / 模型调用', 'column.scope.title': '展开查看模型调用。聊天步骤和待关联记录不计入调用数。',
     call: efficiencyLabels.zh.callId, chat: '聊天步骤 {number}', pending: '待关联 · 步骤 {number}', toggle: '展开或折叠{title}',
     summary: '{turns} 轮 · {steps} 次调用', turns: '{turns} 轮',
@@ -19,6 +21,8 @@ export const statsLabels = {
   },
   en: {
     weeklyValue: efficiencyLabels.en.weeklyValue,
+    'phase.reasoning': 'Reasoning {time}', 'phase.reply': 'Reply {time}', 'phase.tool': 'Tools {time}',
+    'phase.help': 'Recorded intervals only. Overlap counts once within each category. Categories may overlap.',
     'column.scope': 'Turn / Model call', 'column.scope.title': 'Expand for model calls. Chat steps and unmatched records do not count as calls.',
     call: efficiencyLabels.en.callId, chat: 'Chat step {number}', pending: 'Unmatched step {number}', toggle: 'Expand or collapse {title}',
     summary: '{turns} turns · {steps} calls', turns: '{turns} turns',
