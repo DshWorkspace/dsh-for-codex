@@ -1,6 +1,6 @@
 {
   "name": "dsh-for-codex",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "icon": "./assets/codex-icon.svg",
   "description": "在 DeepSeek Harness 中展示和操作本机 Codex 会话",
   "repository": {
