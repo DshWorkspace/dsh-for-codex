@@ -50,7 +50,7 @@ function ImageView({ label, generatedImage, ...props }) {
     loadImage: preview?.loadImage ?? props.loadImage,
   }
   let row
-  if (!codexImageGeneration) {
+  if (props.toolName === 'read_image') {
     row = readFamilyRow({ ...props, openFile, useDisclosure }, card, getTriggerProps)
   } else if (preview === null) {
     row = <GenericToolCard {...props} useDisclosure={useDisclosure} />
@@ -72,7 +72,7 @@ function ImageView({ label, generatedImage, ...props }) {
   </>
 }
 
-/** 仅为 Codex 有图片来源的成功结果提供预览，保留原生附件、其他同名工具和错误视图。 */
+/** 仅为已知来源的成功结果提供预览，保留原生附件、其他同名工具和错误视图。 */
 export function installImageViews(ctx) {
   ctx.effect(() => ctx.locale.register(locale, labels))
   const label = ctx.locale.bind(locale)
@@ -81,13 +81,14 @@ export function installImageViews(ctx) {
     scope.slots.inject('tool.call.toolview', () => scope.slots.register({
       name: 'tool.call.toolview', key: 'imageGeneration', locale: 'conversation',
       inject: id => ({ ...files(id), generatedImage: scope.sessions.binding(id)?.session.generatedImage }),
-    }, props => props.phase === 'result' && !props.block.isError && props.block.meta?.codexImageGeneration
+    }, props => props.phase === 'result' && !props.block.isError
+      && (props.block.meta?.codexImageGeneration || props.block.meta?.acpImage)
       ? <ImageView {...props} label={label} /> : <GenericToolCard {...props} />))
   })
   adaptSlot(ctx, 'tool.call.toolview', entry => entry.options.key === 'read_image', (inject, Native) => ({
     inject,
     component: props => props.phase === 'result' && !props.block.isError
-      && props.block.meta?.codexImageView !== undefined && props.block.meta.path
+      && (props.block.meta?.codexImageView !== undefined || props.block.meta?.acpImage) && props.block.meta.path
       ? <ImageView {...props} label={label} /> : <Native {...props} />,
   }))
 }

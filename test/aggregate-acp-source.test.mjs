@@ -397,6 +397,35 @@ test('增量追加保留已完成轮次的事件身份，同一轮分片与整�
   assert.equal(entries().filter(row => row.event.type === 'turn/start').length, 1)
 })
 
+test('agy 按会话能力和工具名展示命令，退出码增量与 ACP 回放一致，其他来源保留标题', async t => {
+  const caps = { ...capabilities, antigravity: true }
+  const { aggregate, emit } = await fixture(t, false, caps)
+  const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })
+  t.after(() => reference.release())
+  const start = [update('user_message_chunk', 'test'), tool('tool_call', {
+    name: 'run_command', title: 'pwd', kind: 'execute', rawInput: { CommandLine: 'pwd' }, status: 'in_progress',
+  })]
+  await emit(start, 'running', { capabilities: caps })
+  const { eventSource } = await reference.ready
+  const events = () => eventSource.getSnapshot().entries.map(row => row.event).filter(e => e.type.startsWith('tool/'))
+  const [call] = events()
+  assert.equal(call.data.name, 'bash')
+  assert.equal(JSON.parse(call.data.arguments).command, 'pwd')
+  const end = [tool('tool_call_update', { status: 'completed', rawOutput: {
+    output: 'Command exited with code 1.\n\nCommand output:\nnot found', exit_code: 1,
+  } }), done('end_turn')]
+  await emit(end, 'idle', { from: 2, baseRevision: 1 }, 'delta')
+  const merged = events()
+  assert.equal(merged.length, 2)
+  assert.equal(merged[1].data.message.toolCallId, call.data.callId)
+  assert.equal(merged[1].data.message.content[0].text, 'not found\n[exit code: 1]')
+  const log = [...start, ...end].map(entry => ({ ...entry, replay: true }))
+  await emit(log, 'idle', { capabilities: caps })
+  assert.deepEqual(events(), merged)
+  await emit(log, 'idle', { capabilities })
+  assert.equal(events()[0].data.name, 'pwd')
+})
+
 test('agy 按反向请求激活原生问题，回传实际选项值，终端与重连只展示已确认的答复', async t => {
   const caps = { ...capabilities, antigravity: true }
   const { aggregate, calls, emit } = await fixture(t, true, caps)

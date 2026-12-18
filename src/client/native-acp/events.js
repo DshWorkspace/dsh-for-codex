@@ -1,4 +1,5 @@
 import { acpChanges, contentBlocks, observeTerminal } from './content.js'
+import { antigravityTool } from './antigravity-tools.js'
 import { projectFileLinks } from '../native-chat/file-links.js'
 import { projectQuestionReply } from '../native-chat/tools.js'
 import { questionMarkdown } from '../native-chat/questions.js'
@@ -34,7 +35,7 @@ export function projectAcpEvents(log, status, provider, attachments = new Map(),
 }
 
 /** 只转换新增日志。已发布的事件不可变，重投影从仍在变化的最早轮次开始。 */
-export function createAcpEventProjector(provider, cwd) {
+export function createAcpEventProjector(provider, cwd, capabilities) {
   const sent = new Set()
   let entries = []
   let nextInput = 0
@@ -220,6 +221,11 @@ export function createAcpEventProjector(provider, cwd) {
             item.readOnly = entry.replay
           }
           if (entry.answers) item.answers = entry.answers
+          // 按工具更新解析一次，避免后续每个文字分片都重新处理整段文件和命令输出。
+          if (capabilities?.antigravity) {
+            const { call } = item
+            item.card = antigravityTool(call, cwd, entry.replay, call.rawOutput?.output ?? toolOutput(call, terminals))
+          }
           if (item.call.status === 'in_progress' && item.call.rawInput?.run_in_background && item.call.rawOutput) {
             backgroundTools.set(id, item)
           } else backgroundTools.delete(id)
@@ -275,14 +281,14 @@ export function createAcpEventProjector(provider, cwd) {
         } else {
           const { call } = item
           const callId = `acp:${turn}:${call.toolCallId}`
-          const changes = acpChanges(call.content, cwd)
+          const changes = item.card?.changes ?? acpChanges(call.content, cwd)
           const diffs = changes.flatMap(change => change.diffs)
-          const meta = changes.length ? { codexFileChanges: changes, ...(diffs.length && { diffs }) } : undefined
+          const meta = changes.length ? { codexFileChanges: changes, ...(diffs.length && { diffs }) } : item.card?.meta
           // 只有已配对的成功回执才能打开「查看回答」。失败和残缺回执仍可检查原始输入输出。
           const answers = call.status === 'completed' ? item.answers : undefined
           const question = item.questions && (answers || ['pending', 'in_progress'].includes(call.status))
             ? { toolCallId: call.toolCallId, questions: item.questions, answers } : undefined
-          const reply = question && projectQuestionReply(question)
+          const reply = question ? projectQuestionReply(question) : item.card
           const name = reply?.name ?? (changes.length ? 'edit' : call.title ?? call.name ?? call.toolCallId)
           const args = reply?.args ?? call.rawInput ?? (call.locations ? { locations: call.locations } : {})
           emit('tool/call', item.time, { turn, step, callId, name, arguments: JSON.stringify(args),

@@ -7,6 +7,12 @@ export function cancelledToolId(id) {
   return `codex:cancelled:${id}`
 }
 
+/** DSH 默认正常退出。通常只追加非零或未知退出码，以免上下文查看器误判为失败。 */
+export function commandOutput(output, exitCode, explicit = false) {
+  if (exitCode === 0 && !explicit) return output
+  return `${output}\n[exit code: ${exitCode ?? 'null'}]`
+}
+
 function command(item) {
   const { command, cwd, aggregatedOutput, exitCode } = item
   // 事件回放可能借用上一个条目的时间。耗时只取原始计时，不用回填值。
@@ -14,9 +20,8 @@ function command(item) {
     ? item.completedAtMs - item.startedAtMs : item.durationMs
   return {
     name: 'bash',
-    // DSH 默认正常退出。和原生 Bash 一样只为非零或未知退出码追加标记，否则上下文查看器会误判为失败。
     args: { command, description: command, workdir: cwd },
-    output: exitCode === 0 ? aggregatedOutput ?? '' : `${aggregatedOutput ?? ''}\n[exit code: ${exitCode ?? 'null'}]`,
+    output: commandOutput(aggregatedOutput ?? '', exitCode),
     meta: { cwd, codexStatus: item.status, ...(Number.isFinite(elapsed) && elapsed >= 0 && { codexDurationMs: elapsed }) },
     isError: item.status === 'declined' || (item.status === 'failed' && exitCode == null),
   }

@@ -105,7 +105,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     if (signal.aborted) return
     if (!from) {
       project = createAcpProjections()
-      projectEvents = createAcpEventProjector(agentId, cwd)
+      projectEvents = createAcpEventProjector(agentId, cwd, snapshot.capabilities)
       indexTurns = createAcpTurnIndex()
     }
     const turns = indexTurns(log, from, snapshot.capabilities)

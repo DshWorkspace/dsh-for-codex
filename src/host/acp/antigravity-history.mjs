@@ -166,8 +166,17 @@ function projectTool(row, state, sessionId, emit) {
   if (questions && status === 'completed') entry.answers = antigravityAnswers(questions, result.rawOutput)
 }
 
+// 简版把每个参数分别编码成 JSON，连文件名也包含引号。截断的字段保留原文供检查。
+function compactArguments(args) {
+  for (const [key, value] of Object.entries(args)) {
+    if (typeof value !== 'string') continue
+    try { args[key] = JSON.parse(value) } catch { /* 旧记录的普通文本或不完整的 JSON。 */ }
+  }
+  return args
+}
+
 /** 只转换可展示的步骤。原生 USER_INPUT 的环境附录、系统提示和工具内嵌指令不作为用户消息。 */
-function projectStep(row, state, entries, sessionId) {
+function projectStep(row, state, entries, sessionId, compact) {
   const { step_index: index, type, content, model } = row
   const { calls, background } = state
   let time = row.created_at
@@ -210,9 +219,10 @@ function projectStep(row, state, entries, sessionId) {
     calls.length = 0
     for (const [position, call] of (row.tool_calls ?? []).entries()) {
       const toolCallId = index + ':' + position
-      const update = { sessionUpdate: 'tool_call', toolCallId, title: call.name, rawInput: call.args, status: 'pending' }
+      const rawInput = compact && call.args && typeof call.args === 'object' ? compactArguments(call.args) : call.args
+      const update = { sessionUpdate: 'tool_call', toolCallId, title: call.name, rawInput, status: 'pending' }
       const entry = emit(update)
-      if (call.name === 'ask_question') entry.questions = antigravityQuestions(call.args)
+      if (call.name === 'ask_question') entry.questions = antigravityQuestions(rawInput)
       calls.push(entry)
     }
   } else if (type === 'GENERIC') {
@@ -247,11 +257,13 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
  * 校验已提交字节的摘要后只解析新增完整行，沿用旧条目对象以便订阅只发送增量。 */
 async function readSteps(home, sessionId, previous, signal) {
   let data
+  let compact = false
   for (const path of transcripts(home, sessionId)) {
     data = await readFile(path, { signal }).catch(error => {
       if (error.code !== 'ENOENT') throw error
     })
     if (data) break
+    compact = true
   }
   if (!data) return previous
   const end = data.lastIndexOf(10) + 1
@@ -272,7 +284,7 @@ async function readSteps(home, sessionId, previous, signal) {
     if (!line) continue
     const row = JSON.parse(line)
     stepCount = row.step_index + 1
-    projectStep(row, state, entries, sessionId)
+    projectStep(row, state, entries, sessionId, compact)
   }
   const prefix = previous?.openLog ?? previous?.log
   const log = append ? entries.length ? prefix.concat(entries) : prefix : entries

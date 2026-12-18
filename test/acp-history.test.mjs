@@ -124,11 +124,14 @@ test('agy 优先完整日志，跨批次配对多个工具，错误和正文进�
   await appendFile(f.full, step(2, 'GENERIC', 'contents') + step(3, 'GENERIC', 'failure', { status: 'ERROR' })
     + step(4, 'PLANNER_RESPONSE', 'done'))
   await untilLog(f.record, log => log.length === 7)
-  const events = projectAcpEvents(f.record.snapshot.log, 'idle', 'agy').map(row => row.event)
+  const { log, capabilities } = f.record.snapshot
+  const project = createAcpEventProjector('custom-id', cwd, capabilities)
+  const events = project(log, 0, 'idle', new Map(), acpHistoryTurns(log)).map(row => row.event)
   assert.equal(events.find(e => e.type === 'user/message').data.content[0].text, 'full')
   const calls = events.filter(e => e.type === 'tool/call').map(e => e.data)
   const results = events.filter(e => e.type === 'tool/result').map(e => e.data.message)
-  assert.deepEqual(calls.map(c => c.name), ['read_file', 'run_command'])
+  assert.deepEqual(calls.map(c => c.name), ['read', 'bash'])
+  assert.deepEqual(calls.map(c => JSON.parse(c.arguments)), [{ file_path: '/a' }, { command: 'cmd', description: 'cmd' }])
   assert.deepEqual(results.map(r => r.toolCallId), calls.map(c => c.callId))
   assert.deepEqual(results.map(r => [r.isError, r.content[0].text]), [[false, 'contents'], [true, 'failure']])
   assert.deepEqual(events.filter(e => e.type === 'assistant/message').map(e => e.data.message.content[0]),
@@ -204,6 +207,46 @@ test('agy 简版问题保留无法拆分的多选原文，截断、取消与错�
   assert.deepEqual(JSON.parse(results[0].content[0].text).answers, [{ id: 'q1', selected: [], custom: 'A, B, C' }])
   assert.equal(results[2].content[0].text, 'A2: C')
   assert.equal(results.at(-1).isError, true)
+})
+
+test('agy 完整和简版历史还原同一组工具，截断的参数不会生成虚假差异或可复制命令', async t => {
+  const f = await terminal(t)
+  const calls = [
+    { name: 'run_command', args: { CommandLine: 'echo "hello"', toolSummary: '检查输出' } },
+    { name: 'read_file', args: { Path: 'file.txt', StartLine: 3, EndLine: 4 } },
+    { name: 'edit_file', args: { Path: 'file.txt', Edits: [{ Target: 'a', Replacement: '' }, { Target: 'b', Replacement: 'c' }] } },
+  ]
+  const transcript = tools => input(0, 'go') + step(1, 'PLANNER_RESPONSE', undefined, { tool_calls: tools })
+    + step(2, 'GENERIC', 'Created At: start\nCompleted At: end\nDuration: 1s\nCommand exited with code 2.\n\nCommand output:\nhello')
+    + step(3, 'GENERIC', 'Showing lines 3-4 of 7\n3: third\n4: fourth')
+    + step(4, 'GENERIC', 'Applied 2 edits (2 replacements) in file.txt (+1/-2 lines).')
+  async function read(file, tools) {
+    await writeFile(file, transcript(tools))
+    await f.history.read(f.record, t.signal)
+    const { log, capabilities, status } = f.record.snapshot
+    const project = createAcpEventProjector('custom-id', cwd, capabilities)
+    return project(log, 0, status, new Map(), acpHistoryTurns(log)).filter(row => row.event.type.startsWith('tool/'))
+      .map(row => row.event.data)
+  }
+  const encoded = calls.map(({ name, args }) => ({ name,
+    args: Object.fromEntries(Object.entries(args).map(([key, value]) => [key, JSON.stringify(value)])) }))
+  const compact = await read(f.file, encoded)
+  const [command, exit, file, lines, edit, changed] = compact
+  assert.deepEqual([command.name, file.name, edit.name], ['bash', 'read', 'edit'])
+  assert.deepEqual(JSON.parse(command.arguments), { command: 'echo "hello"', description: '检查输出' })
+  assert.equal(exit.message.content[0].text, 'hello\n[exit code: 2]')
+  assert.equal(exit.message.isError, false)
+  const path = cwd + '/file.txt'
+  assert.deepEqual(JSON.parse(file.arguments), { file_path: path, offset: 3, limit: 2 })
+  assert.deepEqual(lines.meta.lines, [{ number: 3, text: 'third' }, { number: 4, text: 'fourth' }])
+  assert.deepEqual(changed.meta.diffs, [{ path, oldText: 'a', newText: '' }, { path, oldText: 'b', newText: 'c' }])
+  encoded[0].args.CommandLine = '"echo <truncated 20 bytes>'
+  encoded[2].args.Edits = '[{"Target": <truncated 20 bytes>'
+  const truncated = await read(f.file, encoded)
+  assert.equal(truncated[0].name, 'run_command')
+  assert.equal(truncated[5].meta, undefined)
+  assert.equal(JSON.parse(truncated[4].arguments).Edits, encoded[2].args.Edits)
+  assert.deepEqual(await read(f.full, calls), compact)
 })
 
 test('agy 终端工具返回后保留未结束轮次，直到模型给出最终回复', { timeout: 5000 }, async t => {
