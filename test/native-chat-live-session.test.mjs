@@ -4,6 +4,7 @@ import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { build, transformSync } from 'esbuild'
+import { createAssistantText } from '../src/host/assistant-text.mjs'
 import { projectCodexTurns } from '../src/client/native-chat/events.js'
 import { fileAttachmentInput } from '../src/shared/file-attachments.js'
 import { openWorkspaceCache } from '../src/client/native-dsh/workspace-cache.js'
@@ -2357,6 +2358,42 @@ test('实时文字在真实 DSH 聊天中逐段出现，工具之后另起步骤
   const entries = events.getSnapshot().entries
   assert.deepEqual(entries, projectCodexTurns([turn(current.id, 'completed', [ask, progress, tool, final])],
     { firstSeq: entries[0].event.seq }))
+})
+
+test('同轮插话撤掉被中断的实时文字，后续工具和新窗口都不再显示残句', async t => {
+  const source = mockTransport(t)
+  const { events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const emit = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const current = turn('active', 'inProgress', [ask])
+  await emit({ type: 'snapshot', mode: 'live', page: { data: [current] } })
+  const frames = []
+  const stream = createAssistantText([frame => frames.push(frame)])
+  const send = (method, params) => stream.receive(method, { turnId: current.id, ...params })
+  const preview = async () => {
+    for (const frame of frames.splice(0)) await emit(frame)
+    return events.getSnapshot().entries.filter(entry => entry.type === 'transient').map(entry => entry.event.data.chunk.text)
+  }
+
+  const interrupted = { ...answer, id: 'partial', text: '' }
+  const steer = { ...ask, id: 'steer' }
+  send('item/started', { item: interrupted, startedAtMs: 100_100 })
+  send('item/agentMessage/delta', { itemId: interrupted.id, delta: '还没说完' })
+  send('item/agentMessage/delta', { itemId: interrupted.id, delta: '的半句' })
+  send('item/completed', { turnId: 'other', item: ask })
+  assert.deepEqual(await preview(), ['还没说完'])
+
+  // 插话打断生成时，原生流直接交付用户输入，没有旧助手消息的完成通知和历史条目。
+  send('item/started', { item: steer })
+  send('item/completed', { item: steer })
+  send('item/agentMessage/delta', { itemId: interrupted.id, delta: '迟到的片段' })
+  t.mock.timers.tick(50)
+  await emit({ type: 'change', turn: { id: current.id }, items: [steer, { type: 'dynamicToolCall', id: 'cmd', status: 'completed' }] })
+  assert.deepEqual(await preview(), [])
+  send('item/started', { item: answer, startedAtMs: 101_000 })
+  assert.deepEqual(await preview(), [answer.text])
+  const replayed = []
+  stream.replay(frame => replayed.push(frame.text))
+  assert.deepEqual(replayed, [answer.text])
 })
 
 test('实时文字能先于轮次到达，断线、回退和异常终态移除未确认预览', async t => {

@@ -26,6 +26,12 @@ export function createAssistantText(listeners) {
     else if (text !== message.text) publish(message, { text })
   }
 
+  function clear(turnId) {
+    for (const message of active.values()) {
+      if (turnId === undefined || message.header.turnId === turnId) finish(message, '')
+    }
+  }
+
   function receive(method, { turnId, item, itemId, startedAtMs, delta }) {
     if (method === 'item/started' && item.type === 'agentMessage') {
       const previous = active.get(item.id)
@@ -41,6 +47,9 @@ export function createAssistantText(listeners) {
       // 首段立即显示，之后合并短时间内的碎片。新查看者只重放已经广播的部分。
       if (!message.text) flush(message)
       else message.timer ??= setTimeout(() => flush(message), 40)
+    } else if (method === 'item/completed' && item.type === 'userMessage') {
+      // 插话会中断当前生成，Codex 可能不再发送旧消息的完成通知。已完成的消息已移出 active，仍由历史接管。
+      clear(turnId)
     } else if (method === 'item/completed' && item.type === 'agentMessage') {
       const message = active.get(item.id)
       if (message?.header.turnId === turnId) finish(message, item.text)
@@ -52,8 +61,6 @@ export function createAssistantText(listeners) {
     replay(listener) {
       for (const { header, text } of active.values()) if (text) listener({ ...header, text })
     },
-    clear() {
-      for (const message of active.values()) finish(message, '')
-    },
+    clear,
   }
 }
