@@ -597,6 +597,25 @@ test('Grok 先请求尾部整轮再补齐前缀，重叠游标只追加一次，
   assert.deepEqual(record.snapshot.log.map(row => row.update.content.text), ['0', '1', 'replacement'])
 })
 
+test('Grok 未读核对只取已发现会话的输入索引，不打开会话或读取正文', async () => {
+  let promptStarts = []
+  const f = fixture({ grok: true }, (method, params) => {
+    assert.equal(method, '_x.ai/session/updates')
+    assert.deepEqual(params, { sessionId, cwd, offset: 0, limit: 0 })
+    return { result: { updates: [], totalCount: 1, promptStarts } }
+  })
+  f.records.clear()
+  const check = () => f.act('hasPrompts', { cwd: '/ignored' })
+  assert.deepEqual(await check(), { hasPrompts: false })
+  promptStarts = [0]
+  assert.deepEqual(await check(), { hasPrompts: true })
+  promptStarts = undefined
+  assert.deepEqual(await check(), {})
+  await assert.rejects(f.act('hasPrompts', { sessionId: 'missing' }), { status: 404 })
+  assert.equal(f.calls.length, 3)
+  assert.equal(f.records.size, 0)
+})
+
 test('AIR 目录分页、订阅与批量正文按原生工作目录解析，删除只在确认后移除', async () => {
   const row = { ...info, title: 'original', _meta: { jetbrains: { air: { archived: true, agentWorktree: true } } } }
   const f = fixture(claude, (method, params) => {

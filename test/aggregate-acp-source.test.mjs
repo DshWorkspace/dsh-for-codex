@@ -141,6 +141,78 @@ async function fixture(t, singleSource = false) {
   return { source, aggregate, nativeWorkspaces, conversation, calls, emit, closeWatch, failPrompt, installAcpModelPicker }
 }
 
+test('Grok 初始化晚于已读回执时核对输入索引，手动未读和后续真实输入仍生效', async t => {
+  const { source: { sessions } } = await fixture(t)
+  const row = { sessionId: rawId, cwd, updatedAt: '2026-11-25T00:00:00.032Z' }
+  const receipt = { [rawId]: Date.parse(info.updatedAt) }
+  sessions.receipts.set(receipt)
+  let checks = 0
+  let hasPrompts = false
+  t.mock.method(globalThis, 'fetch', async (url, { body }) => {
+    if (!body) return Response.json({ sessions: [row], capabilities: { ...capabilities, grok: true } })
+    assert.equal(JSON.parse(body).action, 'hasPrompts')
+    checks++
+    if (hasPrompts === undefined) throw new TypeError('索引查询失败')
+    return Response.json({ hasPrompts })
+  })
+  await sessions.refresh()
+  assert.deepEqual(sessions.unreadIds(), [])
+  assert.strictEqual(sessions.receipts.getSnapshot(), receipt)
+  await sessions.refresh()
+  assert.equal(checks, 1)
+  sessions.mark(rawId, true)
+  assert.deepEqual(sessions.unreadIds(), [rawId])
+  sessions.mark(rawId, false)
+  hasPrompts = true
+  row.updatedAt = '2026-11-25T00:00:00.033Z'
+  await sessions.refresh()
+  assert.deepEqual(sessions.unreadIds(), [rawId])
+  assert.equal(checks, 2)
+  row.updatedAt = '2026-11-25T00:00:01Z'
+  hasPrompts = undefined
+  await sessions.refresh()
+  assert.deepEqual(sessions.unreadIds(), [rawId])
+  assert.equal(checks, 3)
+})
+
+test('Grok 输入索引未返回时目录仍可用，迟到的空记录不覆盖新消息', async t => {
+  const { source: { sessions }, emit } = await fixture(t)
+  const pending = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const row = { ...info, title: '新标题', updatedAt: '2026-11-25T00:00:01Z' }
+  sessions.receipts.set({ [rawId]: Date.parse(info.updatedAt) })
+  const reference = sessions.retain(rawId, { source: 'mainView' })
+  t.after(() => reference.release())
+  await emit([], 'idle')
+  t.mock.method(globalThis, 'fetch', async (url, { body }) => {
+    if (!body) return Response.json({ sessions: [row], capabilities: { ...capabilities, grok: true } })
+    started.resolve()
+    return pending.promise
+  })
+  const refreshing = sessions.refresh()
+  await started.promise
+  assert.equal(sessions.list.getSnapshot().byId[rawId].title, row.title)
+  assert.deepEqual(sessions.unreadIds(), [])
+  await emit([update('user_message_chunk', '新问题'), update('agent_message_chunk', '新回答'), done('end_turn')],
+    'idle', { info: { ...row, updatedAt: '2026-11-25T00:00:02Z' } })
+  pending.resolve(Response.json({ hasPrompts: false }))
+  await refreshing
+  assert.deepEqual(sessions.unreadIds(), [rawId])
+})
+
+test('ACP 空草稿刷新时间不产生自动未读或旧回执', async t => {
+  const { source: { sessions } } = await fixture(t)
+  const id = await sessions.create({ cwd })
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ sessions: [
+    { sessionId: id, cwd, blank: true, updatedAt: info.updatedAt },
+  ], capabilities }))
+  await sessions.refresh()
+  assert.deepEqual(sessions.unreadIds(), [])
+  assert.equal(Object.hasOwn(sessions.receipts.getSnapshot(), id), false)
+  sessions.receipts.set({ [id]: 0 })
+  assert.deepEqual(sessions.unreadIds(), [])
+})
+
 test('独立 ACP 页面登记工作目录并路由到唯一 Agent，展示身份仍隔离原生 DSH ID', async t => {
   const { aggregate, calls } = await fixture(t, true)
   assert.deepEqual(aggregate.sessions.list.getSnapshot().ids, [`grok:${rawId}`])

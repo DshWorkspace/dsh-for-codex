@@ -40,6 +40,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   const pinned = preference('pins', [])
   const archived = preference('archived', [])
   const receipts = preference('reading', {})
+  const checkingPrompts = new WeakSet()
   function toggle(store, id, enabled) {
     const ids = store.getSnapshot().filter(value => value !== id)
     store.set(enabled ? [...ids, id] : ids)
@@ -54,8 +55,12 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   }
   function unreadIds() {
     const values = receipts.getSnapshot()
-    return [...infos.keys()].filter(id => !isArchived(id) && !infos.get(id).running && Object.hasOwn(values, id)
-      && (values[id] === null || values[id] < Date.parse(infos.get(id).updatedAt)))
+    return [...infos.keys()].filter(id => {
+      const info = infos.get(id)
+      if (isArchived(id) || info.running || !Object.hasOwn(values, id)) return false
+      return values[id] === null || (!info.blank && !checkingPrompts.has(info)
+        && info.hasPrompts !== false && values[id] < Date.parse(info.updatedAt))
+    })
   }
   async function action(sessionId, action, fields) {
     const info = infos.get(sessionId)
@@ -124,8 +129,9 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     const previousTime = Date.parse(previous?.updatedAt)
     const nextTime = Date.parse(next.updatedAt)
     if (Number.isFinite(previousTime) && !(nextTime >= previousTime)) next.updatedAt = previous.updatedAt
+    if (nextTime > previousTime && !observed?.hasPrompts) delete next.hasPrompts
     if (previous && Object.keys({ ...previous, ...next }).every(key => next[key] === previous[key])) return false
-    if (previous && !next.running && (previous.running || nextTime > previousTime)
+    if (previous && !next.blank && !next.running && (previous.running || nextTime > previousTime)
       && !Object.hasOwn(receipts.getSnapshot(), sessionId)) {
       receipts.set({ ...receipts.getSnapshot(), [sessionId]: previous.running ? 0 : previousTime })
     }
@@ -139,6 +145,26 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       }
     }
     return true
+  }
+
+  // Grok 的会话初始化钩子也会刷新目录时间。仅核对可能自动变成未读的项，保留用户的原回执。
+  async function checkGrokPrompts() {
+    const checks = []
+    for (const id of unreadIds()) {
+      const info = infos.get(id)
+      if (info.firstPromptId || info.hasPrompts !== undefined || receipts.getSnapshot()[id] === null) continue
+      checkingPrompts.add(info)
+      checks.push(action(id, 'hasPrompts').then(result => {
+        // 新的活动会替换 info，迟到的旧索引只影响旧对象。缺少索引时沿用目录判断。
+        if (typeof result.hasPrompts === 'boolean') info.hasPrompts = result.hasPrompts
+      }).finally(() => checkingPrompts.delete(info)))
+    }
+    if (checks.length) {
+      // 目录先发布，只有自动未读提示需要等待索引。
+      phase = 'ready'
+      publish()
+      await Promise.allSettled(checks)
+    }
   }
 
   function refresh() {
@@ -159,6 +185,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
           }
         }
         catalogError = null
+        if (result.capabilities?.grok) await checkGrokPrompts()
       } catch (error) {
         if (!signal.aborted) catalogError = acpFailure(error)
         throw error
@@ -187,7 +214,10 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       const session = createAcpSession(fiber.ctx.extend({ [scopeId]: token }), signal, agent.id, info, (latest, observed) => {
         if (bindings.get(id)?.token !== token || !infos.has(id)) return
         const { log, turns, ...state } = observed
-        if (log) updateHistory(log, turns)
+        if (log) {
+          updateHistory(log, turns)
+          if (turns.length) state.hasPrompts = true
+        }
         if (latest?.running) state.running = true
         if (remember(id, latest, state)) publish()
       }, open, requestId => {

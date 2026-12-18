@@ -3,9 +3,10 @@ import { catalogInfo, listHistory, searchHistory } from './history-catalog.mjs'
 import { readGrokHistory, readTranscript, readHistoryOptions } from './history-read.mjs'
 import { readAntigravityHistory, terminalOwnsSession, watchAntigravity } from './antigravity-history.mjs'
 import { mutateHistory } from './history-actions.mjs'
+import { grokRequest } from './extensions.mjs'
 import { waitForRead } from '../../shared/wait-for-read.js'
 
-const actions = new Set(['search', 'rename', 'archive', 'unarchive', 'delete', 'fork', 'rewind'])
+const actions = new Set(['search', 'hasPrompts', 'rename', 'archive', 'unarchive', 'delete', 'fork', 'rewind'])
 const recentLimit = 16
 
 /** 每个来源独立保管游标、目录及待提交的重放。只读查阅不启动会话写进程。 */
@@ -368,7 +369,13 @@ export function createAcpHistory({ records, discovered, session, connect, write,
       return result
     }
     const { sessionId, cwd } = body
-    if (!records.has(sessionId) && !discovered.has(sessionId)) throw new AcpHostError('找不到此 Agent 的会话。', 404)
+    const known = records.get(sessionId)?.info ?? discovered.get(sessionId)
+    if (!known) throw new AcpHostError('找不到此 Agent 的会话。', 404)
+    if (body.action === 'hasPrompts') {
+      // Grok 在零长度页也返回完整输入索引。无需打开会话或取回聊天正文。
+      const page = await grokRequest(connect(), 'session/updates', { sessionId, cwd: known.cwd, offset: 0, limit: 0 }, signal)
+      return Array.isArray(page?.promptStarts) ? { hasPrompts: page.promptStarts.length > 0 } : {}
+    }
     const record = session(sessionId, cwd)
     return write(signal, async transport => {
       if (writing.has(record) || users.has(record)) throw new AcpHostError('正在修改会话，请稍后重试。', 409)
