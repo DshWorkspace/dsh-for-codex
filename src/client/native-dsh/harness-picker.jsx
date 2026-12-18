@@ -93,13 +93,15 @@ function SourceHover({ picker, sessionId }) {
 }
 
 /** 按 DSH 最终显示顺序去重，避免重做筛选、置顶、拖动和嵌套工作区的排序。 */
-export function syncSessionSourceMarks(rows, sourceForSession) {
+export function syncSessionSourceMarks(rows, sourceForSession, portalIds) {
+  const slots = []
   let group, previous
   let marked = false
   for (const row of rows) {
+    const sessionId = row.dataset.rowKey.slice('session:'.length)
     const mark = row.querySelector(sourceMark)
     // 状态占位的行也能切换来源，但不会消耗本段的第一个可用位置。
-    const source = mark?.dataset.harnessSource ?? sourceForSession(row.dataset.rowKey.slice('session:'.length))?.id
+    const source = mark?.dataset.harnessSource ?? sourceForSession(sessionId)?.id
     // 每行都有独立的 HoverCard，外层才是该工作区的分区或平铺列表。
     const section = row.parentElement.parentElement
     if (group !== section || previous !== source) {
@@ -107,12 +109,20 @@ export function syncSessionSourceMarks(rows, sourceForSession) {
       previous = source
       marked = false
     }
-    if (!mark) continue
+    // DSH 的归档行和空草稿都跳过行首插槽。首次挂载前就为角标保留本段的位置。
+    if (portalIds?.has(sessionId)) {
+      const cell = row.firstElementChild
+      if (mark || cell?.childElementCount === 0) slots.push({ sessionId, cell })
+      else continue
+    } else if (!mark) continue
     // 仅省略图稿，保留每行的无障碍来源名称。
-    if (!marked) mark.removeAttribute('display')
-    else if (!mark.hasAttribute('display')) mark.setAttribute('display', 'none')
+    if (mark) {
+      if (!marked) mark.removeAttribute('display')
+      else if (!mark.hasAttribute('display')) mark.setAttribute('display', 'none')
+    }
     marked = true
   }
+  return slots
 }
 
 // 悬停操作区和标题内容的变化不影响来源顺序，避免反复遍历整个侧栏。
@@ -123,32 +133,31 @@ function affectsRowMarks(record) {
     || Array.prototype.some.call(record.removedNodes, matches)
 }
 
-function WorkspaceRowMarks({ picker, boundary }) {
-  const sessionId = useSyncExternalStore(picker.subscribe, picker.getBlankSessionId)
-  const source = useSyncExternalStore(picker.subscribe, picker.getSnapshot)
-  const [slot, setSlot] = useState(null)
+function WorkspaceRowMarks({ picker, boundary, useWorkspaces }) {
+  const archived = useWorkspaces(state => state.archivedSessionIds)
+  const blankId = useSyncExternalStore(picker.subscribe, picker.getBlankSessionId)
+  const draft = useSyncExternalStore(picker.subscribe, picker.getSnapshot)
+  const [slots, setSlots] = useState([])
   useLayoutEffect(() => {
     const sidebar = boundary.current?.parentElement
     if (!sidebar) return
-    // 原生空草稿行保留图标位，却不调用行首插槽。把预览挂在这个空位上。
-    const selector = sessionId && `[data-row-key="${CSS.escape(`session:${sessionId}`)}"] > span:first-child`
-    let previousCell
+    const portalIds = new Set(archived)
+    if (blankId) portalIds.add(blankId)
     function sync() {
-      syncSessionSourceMarks(sidebar.querySelectorAll(sessionRow), picker.sourceForSession)
-      if (!selector) return
-      const cell = sidebar.querySelector(selector)
-      // Portal 的插入本身也会触发观察者。只在原生行的图标位发生替换时更新。
-      if (cell === previousCell) return
-      previousCell = cell
-      setSlot(cell?.childElementCount === 0 ? { sessionId, cell } : null)
+      const next = syncSessionSourceMarks(sidebar.querySelectorAll(sessionRow), picker.sourceForSession, portalIds)
+      // Portal 的插入本身也会触发观察者。只在会话或原生图标位变化时更新。
+      setSlots(previous => previous.length === next.length && next.every(({ sessionId, cell }, i) =>
+        previous[i].sessionId === sessionId && previous[i].cell === cell) ? previous : next)
     }
     const observer = new MutationObserver(records => { if (records.some(affectsRowMarks)) sync() })
     observer.observe(sidebar, { childList: true, subtree: true, attributeFilter: ['data-harness-source'] })
     sync()
     return () => observer.disconnect()
-  }, [boundary, picker, sessionId])
-  return source && slot && slot.sessionId === sessionId
-    ? createPortal(<RowSourceMark source={source} />, slot.cell) : null
+  }, [boundary, picker, blankId, archived])
+  return slots.map(({ sessionId, cell }) => {
+    const source = sessionId === blankId ? draft : picker.sourceForSession(sessionId)
+    return source && createPortal(<RowSourceMark source={source} />, cell, sessionId)
+  })
 }
 
 /** 从工作区行原生动作的捕获阶段打开菜单，沿用该行布局和菜单打开状态。 */
@@ -217,7 +226,7 @@ export function withWorkspaceSourceMenu(Native, picker) {
           props.actions.setGroupExpanded(workspaceId, true)
           picker.start(props, id, workspaceId)
         }} />
-      <WorkspaceRowMarks picker={picker} boundary={boundary} />
+      <WorkspaceRowMarks picker={picker} boundary={boundary} useWorkspaces={props.useWorkspaces} />
     </>
   }
 }

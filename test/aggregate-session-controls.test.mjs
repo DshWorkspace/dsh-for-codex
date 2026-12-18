@@ -65,6 +65,7 @@ function sessionRow(group, id, source) {
   }
   return {
     dataset: { rowKey: 'session:' + id },
+    firstElementChild: { childElementCount: mark ? 1 : 0 },
     // 原生 HoverCard 为每个会话生成独立的包裹元素。
     parentElement: { parentElement: group },
     querySelector: () => mark,
@@ -85,6 +86,35 @@ test('角标按工作区内当前可见的连续来源去重，筛选和拖动�
   assert.deepEqual(visible(a, b, c, d, e), ['session:codex:a', 'session:c', 'session:codex:d', 'session:codex:e'])
   assert.deepEqual(visible(a, b, d, e), ['session:codex:a', 'session:codex:e'])
   assert.deepEqual(visible(b, a, c, d, e), ['session:codex:b', 'session:c', 'session:codex:d', 'session:codex:e'])
+})
+
+test('归档行在原生空位显示来源，和普通行按同一顺序去重', () => {
+  const native = sessionRow('one', 'native', 'dsh')
+  const archived = sessionRow('one', 'codex:old')
+  const active = sessionRow('one', 'codex:new', 'codex')
+  const agent = sessionRow('one', 'grok:old')
+  const ids = new Set(['codex:old', 'grok:old'])
+  const source = id => ({ id: id.split(':')[0] })
+  const sync = row => syncSessionSourceMarks([native, row, active, agent], source, ids)
+  const slots = sync(archived)
+  assert.equal(native.visible(), true)
+  assert.equal(active.visible(), false)
+  assert.deepEqual(slots, [
+    { sessionId: 'codex:old', cell: archived.firstElementChild },
+    { sessionId: 'grok:old', cell: agent.firstElementChild },
+  ])
+
+  // Portal 挂载后会再同步一次，不能把自己的角标当作原生状态而移除。
+  const mounted = sessionRow('one', 'codex:old', 'codex')
+  assert.equal(sync(mounted)[0].cell, mounted.firstElementChild)
+  assert.equal(mounted.visible(), true)
+  assert.equal(active.visible(), false)
+
+  // 取消归档后状态点占用行首，角标应顺延到下一个可用位置。
+  ids.delete('codex:old')
+  archived.firstElementChild.childElementCount = 1
+  assert.deepEqual(sync(archived), [{ sessionId: 'grok:old', cell: agent.firstElementChild }])
+  assert.equal(active.visible(), true)
 })
 
 test('首行状态占位时顺延角标，中间不同来源的状态行仍分段，草稿切换后重新判定', () => {
