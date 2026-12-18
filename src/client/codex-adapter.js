@@ -25,7 +25,7 @@ import { installThreadTitleSettings } from './native-dsh/thread-title-settings.j
 import { installThreadTitleHistory } from './native-dsh/thread-title-history.jsx'
 import { installReadReceipts } from './native-dsh/read-receipts.jsx'
 import { installComposer } from './native-dsh/composer.jsx'
-import { installCodexQuestions } from './native-dsh/question-ui.jsx'
+import { installNativeQuestions } from './native-dsh/question-ui.jsx'
 import { installCodexApprovals } from './native-dsh/approval-ui.jsx'
 import { installVisualizePreview } from './native-dsh/visualize-preview.jsx'
 import { installSubagentActivity } from './native-dsh/subagent-activity.jsx'
@@ -93,7 +93,7 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
       installCodexCapabilities(ctx)
       installWorktrees(ctx, catalog, nativeThreadId)
       installPermissions(ctx, catalog.store, signal, aggregate)
-      installCodexQuestions(ctx, nativeThreadId)
+      installNativeQuestions(ctx, nativeThreadId)
       installCodexApprovals(ctx, ownsSession)
       installCodexMcpInteractions(ctx)
       installLiveStatus(ctx, catalog.store, aggregate)

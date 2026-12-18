@@ -7,6 +7,7 @@ import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock'
 import { acpAgentBrand } from '../../shared/acp-presets.js'
 import { watchNativeFiles } from '../history-watch.mjs'
 import { replayEntry } from './history-read.mjs'
+import { antigravityAnswers, antigravityQuestions } from './antigravity-questions.mjs'
 
 /** 只解析本机 agy 的数据目录。CLI 自身的日志目录 cli_dir_name 不影响会话库。 */
 export function antigravityHome({ command, args = [], env = {} }) {
@@ -140,7 +141,7 @@ function planItems(steps) {
 
 /** 计划提交成功后再替换清单。后台命令的启动回执与任务退出分别落盘。 */
 function projectTool(row, state, sessionId, emit) {
-  const { toolCallId, title, rawInput } = state.calls.shift()
+  const { update: { toolCallId, title, rawInput }, questions } = state.calls.shift()
   const status = row.status === 'DONE' ? 'completed' : row.status === 'RUNNING' ? 'in_progress'
     : row.status === 'CANCELED' ? 'cancelled' : 'failed'
   const result = { sessionUpdate: 'tool_call_update', toolCallId, status, rawOutput: row.content ?? row.error }
@@ -161,7 +162,8 @@ function projectTool(row, state, sessionId, emit) {
       result.rawInput = { command, description: rawInput?.toolSummary || command, run_in_background: true }
     }
   }
-  emit(result)
+  const entry = emit(result)
+  if (questions && status === 'completed') entry.answers = antigravityAnswers(questions, result.rawOutput)
 }
 
 /** 只转换可展示的步骤。原生 USER_INPUT 的环境附录、系统提示和工具内嵌指令不作为用户消息。 */
@@ -182,7 +184,11 @@ function projectStep(row, state, entries, sessionId) {
     }
     state.cancelled = replayEntry({ sessionUpdate: 'turn_completed', stopReason: 'cancelled' }, time)
   }
-  const emit = update => entries.push(replayEntry(update, time))
+  const emit = update => {
+    const entry = replayEntry(update, time)
+    entries.push(entry)
+    return entry
+  }
   function text(sessionUpdate, value) {
     if (typeof value === 'string' && value) emit({ sessionUpdate, content: { type: 'text', text: value },
       messageId: String(index), ...(model && { _meta: { modelId: model } }) })
@@ -205,8 +211,9 @@ function projectStep(row, state, entries, sessionId) {
     for (const [position, call] of (row.tool_calls ?? []).entries()) {
       const toolCallId = index + ':' + position
       const update = { sessionUpdate: 'tool_call', toolCallId, title: call.name, rawInput: call.args, status: 'pending' }
-      calls.push(update)
-      emit(update)
+      const entry = emit(update)
+      if (call.name === 'ask_question') entry.questions = antigravityQuestions(call.args)
+      calls.push(entry)
     }
   } else if (type === 'GENERIC') {
     // DONE 和 ERROR 都只描述单个步骤。工具返回后模型还会继续。

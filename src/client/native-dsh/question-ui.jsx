@@ -65,8 +65,8 @@ function SecretQuestionComposer({ Native, questions, ...props }) {
   </div>
 }
 
-/** 挂载 DSH 问答面板使用的应答能力。实时答复使用原请求，异步答复沿用 Codex 用户输入。 */
-export function installCodexQuestions(ctx, nativeThreadId = id => id) {
+/** 原生面板按会话绑定回到各来源的应答通道，只有 Codex 异步题使用用户输入。 */
+export function installNativeQuestions(ctx, nativeThreadId = id => id) {
   ctx.effect(() => ctx.locale.register(locale, labels))
   const translate = ctx.locale.bind(locale)
   const receipt = createSnapshotStore(null)
@@ -77,8 +77,9 @@ export function installCodexQuestions(ctx, nativeThreadId = id => id) {
       const nativeAnswer = remote.answer
       async function answer(sessionId, callId, submitted) {
         const threadId = nativeThreadId(sessionId)
-        if (threadId === undefined) return nativeAnswer.call(remote, sessionId, callId, submitted)
         const session = scope.sessions.binding(sessionId)?.session
+        if (session?.answerAcpQuestion) return session.answerAcpQuestion(callId, submitted)
+        if (threadId === undefined) return nativeAnswer.call(remote, sessionId, callId, submitted)
         const request = questionRequest(session, callId)
         if (!request) return { ok: true, value: false }
         const { turnId, itemId, questions } = request
@@ -158,8 +159,11 @@ export function installCodexQuestions(ctx, nativeThreadId = id => id) {
           </div>
         }
         function QuestionComposer(props) {
-          return nativeThreadId(props.matched.sessionId) === undefined
-            ? <Native {...props} /> : <CodexQuestionComposer {...props} />
+          const { sessionId } = props.matched
+          if (nativeThreadId(sessionId) !== undefined) return <CodexQuestionComposer {...props} />
+          if (!scope.sessions.binding(sessionId)?.session.answerAcpQuestion) return <Native {...props} />
+          return <Native {...props} t={(key, ...args) => key === 'nav.close' ? translate('close')
+            : props.t(key === 'wait.continued' ? 'wait.held' : key, ...args)} />
         }
         entry.component = QuestionComposer
         restore = () => { if (entry.component === QuestionComposer) entry.component = Native }
@@ -174,9 +178,10 @@ export function installCodexQuestions(ctx, nativeThreadId = id => id) {
       if (receipt.getSnapshot() === shown) receipt.set(null)
     } }),
   }, QuestionReceipt))
-  ctx.inject(['userQuestionPanels'], scope => {
+  ctx.inject(['userQuestionPanels', 'sessions'], scope => {
     scope.slots.inject(utilities, () => scope.slots.register({ name: utilities, id: 'codex-open-question', locale,
-      inject: sessionId => ({ visible: nativeThreadId(sessionId) !== undefined,
+      inject: sessionId => ({ visible: nativeThreadId(sessionId) !== undefined
+          || Boolean(scope.sessions.binding(sessionId)?.session.answerAcpQuestion),
         reveal: (sessionId, callId) => scope.userQuestionPanels.reveal(sessionId, callId) }),
     }, QuestionReopen))
   })

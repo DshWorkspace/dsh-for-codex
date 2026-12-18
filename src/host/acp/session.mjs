@@ -4,6 +4,7 @@ import { AcpHostError, publicAcpError } from './transport.mjs'
 import { acpCommands, sessionOptions } from './extensions.mjs'
 import { grokApproval, requestGrokApproval } from './grok-approval.mjs'
 import { acpInteraction, cancelledInteraction } from './interactions.mjs'
+import { antigravityInteraction, antigravityQuestions, restoreAntigravityAnswers } from './antigravity-questions.mjs'
 import { AcpQueue, sendAcpPrompt, turnFailure } from './turns.mjs'
 import { liveTasks } from './managed-tasks.mjs'
 import { acpManagement } from './management.mjs'
@@ -267,6 +268,7 @@ export class AcpSession {
           && acpHistoryTurns(opening.replay).length < acpHistoryTurns(this.#log).length) {
           throw new AcpHostError('Antigravity 重放的会话缺少最近的输入，请重新连接 Agent 后再发送。', 409)
         }
+        if (capabilities.antigravity) restoreAntigravityAnswers(this.#log, opening.replay)
         this.#log = opening.replay
         opening.replay = undefined
       } else if (capabilities.sessionCapabilities?.resume != null) {
@@ -358,7 +360,11 @@ export class AcpSession {
     const entries = historical ?? this.#log
     const time = Date.now()
     if (!replay && (this.#running || ['agent_message_chunk', 'user_message_chunk', 'tool_call'].includes(type))) this.#recordActivity(time)
-    entries.push({ kind: 'update', time, replay, update })
+    const entry = { kind: 'update', time, replay, update }
+    if (root && this.capabilities.antigravity && type === 'tool_call' && update.name === 'ask_question') {
+      entry.questions = antigravityQuestions(update.rawInput)
+    }
+    entries.push(entry)
     if (!replay && root && acpAnswerUpdate(type)) this.#confirmPrompt(this.#running)
     if (!replay && root && type === 'state_update') {
       if (update.state === 'idle' && this.#running) return this.#finish(this.#running, { stopReason: update.stopReason })
@@ -549,8 +555,14 @@ export class AcpSession {
   requestPermission(method, params, signal) {
     const cancelled = cancelledInteraction(method)
     if (signal.aborted || this.#running?.cancelling) return cancelled
-    const interaction = acpInteraction(method, params)
+    let interaction = acpInteraction(method, params)
     if (!interaction) return cancelled
+    if (this.capabilities.antigravity && method === 'elicitation/create' && params.sessionId === this.info.sessionId) {
+      const { toolCallId } = params
+      interaction = antigravityInteraction(this.#log, toolCallId, interaction, answers => {
+        this.#log.push({ kind: 'update', time: Date.now(), answers, update: { sessionUpdate: 'tool_call_update', toolCallId } })
+      })
+    }
     const requestId = randomUUID()
     const { promise, resolve } = Promise.withResolvers()
     const abort = () => settle(cancelled)

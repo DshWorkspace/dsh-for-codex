@@ -135,6 +135,77 @@ test('agy 优先完整日志，跨批次配对多个工具，错误和正文进�
     [{ type: 'reasoning', text: 'think' }, { type: 'text', text: 'done' }])
 })
 
+test('agy 终端问题只读，跨批回执按题号配对，转入 ACP 重放后仍能查看回答', { timeout: 5000 }, async t => {
+  const questions = [
+    { question: '环境？', options: ['(Recommended) 测试', '正式'], is_multi_select: false },
+    { question: '环境？', options: ['甲', '乙', '丙'], is_multi_select: true },
+    { question: '说明？', options: ['是', '否'] },
+    { question: '跳过？', options: ['一', '二'] },
+  ]
+  const f = await terminal(t, method => {
+    assert.equal(method, 'session/load')
+    f.record.update(chunk('user', 'first'))
+    f.record.update({ sessionUpdate: 'tool_call', toolCallId: 'uuid', name: 'ask_question', title: 'Run ask_question',
+      status: 'completed', rawInput: { questions } })
+    return {}
+  })
+  const start = input(0, 'first') + step(1, 'PLANNER_RESPONSE', undefined, {
+    tool_calls: [{ name: 'ask_question', args: { questions } }],
+  })
+  await writeFile(f.full, start)
+  await f.history.watch(f.record, t.signal)
+  const project = createAcpEventProjector('agy', cwd)
+  const pending = f.record.snapshot
+  const before = project(pending.log, 0, pending.status, new Map(), acpHistoryTurns(pending.log))
+  assert.deepEqual(pending.permissions, [])
+  const preview = before.find(row => row.event.type === 'assistant/message').event.data.message.content[0].text
+  assert.match(preview, /环境？/)
+  assert.match(preview, /- \(Recommended\) 测试\n- 正式/)
+  assert.ok(!before.some(row => row.event.type === 'tool/result'))
+  await appendFile(f.full, step(2, 'GENERIC', 'Created At: start\nCompleted At: end\nDuration: 2m0s\n'
+    + 'A1: (Recommended) 测试\nA2: 甲, 丙\nA3: 第一行\n第二行\nA4: User Skipped') + step(3, 'PLANNER_RESPONSE', 'done'))
+  await untilLog(f.record, log => log.length === 4)
+  const { log, status } = f.record.snapshot
+  const entries = project(log, pending.log.length, status, new Map(), acpHistoryTurns(log))
+  assert.deepEqual(entries, projectAcpEvents(log, status, 'agy'))
+  function check(rows) {
+    const calls = rows.filter(row => row.event.type === 'tool/call')
+    assert.equal(calls.length, 1)
+    const { callId, name, arguments: args } = calls[0].event.data
+    assert.equal(name, 'ask_user_question')
+    assert.deepEqual(JSON.parse(args).questions[1], { id: 'q2', question: '环境？',
+      options: [{ label: '甲' }, { label: '乙' }, { label: '丙' }], multi_select: true })
+    const result = rows.find(row => row.event.type === 'tool/result').event.data.message
+    assert.equal(result.source.callId, callId)
+    assert.deepEqual(JSON.parse(result.content[0].text).answers, [
+      { id: 'q1', selected: ['(Recommended) 测试'] }, { id: 'q2', selected: ['甲', '丙'] },
+      { id: 'q3', selected: [], custom: '第一行\n第二行' }, { id: 'q4', selected: [] },
+    ])
+  }
+  check(entries)
+  await f.history.use(f.record, t.signal, () => {})
+  check(projectAcpEvents(f.record.snapshot.log, 'idle', 'agy'))
+  assert.deepEqual(f.record.snapshot.permissions, [])
+})
+
+test('agy 简版问题保留无法拆分的多选原文，截断、取消与错误题号保留工具记录', async t => {
+  const f = await terminal(t)
+  const questions = JSON.stringify([{ question: '选择？', options: ['A, B', 'C'], is_multi_select: true }])
+  const args = [questions, questions.slice(0, -1), questions, questions, questions]
+  await writeFile(f.file, input(0, 'first') + step(1, 'PLANNER_RESPONSE', undefined, {
+    tool_calls: args.map(questions => ({ name: 'ask_question', args: { questions } })),
+  }) + step(2, 'GENERIC', 'A1: A, B, C') + step(3, 'GENERIC', 'A1: C') + step(4, 'GENERIC', 'A2: C')
+    + step(5, 'GENERIC', 'A1: C\nA1: C') + step(6, 'GENERIC', 'A1: C', { status: 'CANCELED' }))
+  await f.history.watch(f.record, t.signal)
+  const events = projectAcpEvents(f.record.snapshot.log, 'idle', 'agy').map(entry => entry.event)
+  const names = events.filter(e => e.type === 'tool/call').map(e => e.data.name)
+  assert.deepEqual(names, ['ask_user_question', 'ask_question', 'ask_question', 'ask_question', 'ask_question'])
+  const results = events.filter(e => e.type === 'tool/result').map(e => e.data.message)
+  assert.deepEqual(JSON.parse(results[0].content[0].text).answers, [{ id: 'q1', selected: [], custom: 'A, B, C' }])
+  assert.equal(results[2].content[0].text, 'A2: C')
+  assert.equal(results.at(-1).isError, true)
+})
+
 test('agy 终端工具返回后保留未结束轮次，直到模型给出最终回复', { timeout: 5000 }, async t => {
   const f = await terminal(t)
   const project = createAcpEventProjector('agy', cwd)

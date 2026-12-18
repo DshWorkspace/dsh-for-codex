@@ -1,5 +1,7 @@
 import { acpChanges, contentBlocks, observeTerminal } from './content.js'
 import { projectFileLinks } from '../native-chat/file-links.js'
+import { projectQuestionReply } from '../native-chat/tools.js'
+import { questionMarkdown } from '../native-chat/questions.js'
 import { acpHistoryTurns, acpTurnEnded } from '../../shared/acp-history.js'
 
 function appendChunk(blocks, type, text) {
@@ -213,6 +215,11 @@ export function createAcpEventProjector(provider, cwd) {
             current.items.push(item)
             current.tools.set(id, item)
           }
+          if (entry.questions) {
+            item.questions = entry.questions
+            item.readOnly = entry.replay
+          }
+          if (entry.answers) item.answers = entry.answers
           if (item.call.status === 'in_progress' && item.call.rawInput?.run_in_background && item.call.rawOutput) {
             backgroundTools.set(id, item)
           } else backgroundTools.delete(id)
@@ -236,6 +243,8 @@ export function createAcpEventProjector(provider, cwd) {
       for (let index = 0; index < items.length; index++) {
         const item = items[index]
         const id = `acp:${turn}:${index}`
+        // 终端等候作答时没有网页交互。就地展示题面，原工具回执到达后由问答记录接替。
+        const waiting = item.readOnly && ['pending', 'in_progress'].includes(item.call.status)
         if (item.kind === 'user') {
           if (!item.blocks.length) continue
           const rpcId = item.rpcId ?? requestId
@@ -247,10 +256,11 @@ export function createAcpEventProjector(provider, cwd) {
           emit('user/message', item.time, message, 'append')
         } else if (item.kind === 'compact') {
           emit(item.start ? 'compaction/start' : 'compaction/end', item.time, { turn, step, compactionId: 'acp:' + turn })
-        } else if (item.kind === 'assistant') {
-          if (!item.blocks.length) continue
-          const content = item.blocks.map(block => ({ ...block }))
-          if (cwd) for (const block of content) {
+        } else if (item.kind === 'assistant' || waiting) {
+          const content = waiting ? [{ type: 'text', text: questionMarkdown(item.questions.map(q =>
+            ({ title: q.question, options: q.options.map(option => option.label) }))) }] : item.blocks.map(block => ({ ...block }))
+          if (!content.length) continue
+          if (!waiting && cwd) for (const block of content) {
             if (block.type === 'text' && block.text.includes(']')) block.text = projectFileLinks(block.text, cwd)
           }
           if (usedStep) {
@@ -268,13 +278,19 @@ export function createAcpEventProjector(provider, cwd) {
           const changes = acpChanges(call.content, cwd)
           const diffs = changes.flatMap(change => change.diffs)
           const meta = changes.length ? { codexFileChanges: changes, ...(diffs.length && { diffs }) } : undefined
-          const name = changes.length ? 'edit' : call.title ?? call.name ?? call.toolCallId
-          const args = call.rawInput ?? (call.locations ? { locations: call.locations } : {})
-          emit('tool/call', item.time, { turn, step, callId, name, arguments: JSON.stringify(args) })
+          // 只有已配对的成功回执才能打开「查看回答」。失败和残缺回执仍可检查原始输入输出。
+          const answers = call.status === 'completed' ? item.answers : undefined
+          const question = item.questions && (answers || ['pending', 'in_progress'].includes(call.status))
+            ? { toolCallId: call.toolCallId, questions: item.questions, answers } : undefined
+          const reply = question && projectQuestionReply(question)
+          const name = reply?.name ?? (changes.length ? 'edit' : call.title ?? call.name ?? call.toolCallId)
+          const args = reply?.args ?? call.rawInput ?? (call.locations ? { locations: call.locations } : {})
+          emit('tool/call', item.time, { turn, step, callId, name, arguments: JSON.stringify(args),
+            ...(question && { acpQuestion: question }) })
           // DSH 的后台命令在启动时返回任务回执。缺少回执会被下一步视为中断。
           const launched = backgroundTools.get(call.toolCallId) === item
           if (launched || ['completed', 'failed', 'cancelled'].includes(call.status)) {
-            const content = [{ type: 'text', text: toolOutput(call, terminals) }]
+            const content = [{ type: 'text', text: reply?.output ?? toolOutput(call, terminals) }]
             emit('tool/result', item.updatedAt, { turn, step, ...(meta && { meta }), message: {
               id, role: 'tool', source: { kind: 'tool', callId }, toolCallId: callId, content, isError: !launched && call.status !== 'completed',
             } }, 'append')

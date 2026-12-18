@@ -1,6 +1,6 @@
 import { inlineAttachmentId } from './attachments.js'
 import { cancelledToolId, projectQuestionReply, projectTool } from './tools.js'
-import { projectQuestionHistory, questionReplyContent, turnQuestions } from './questions.js'
+import { projectQuestionHistory, questionMarkdown, questionReplyContent, turnQuestions } from './questions.js'
 import { projectFileLinks } from './file-links.js'
 import { projectVisualizeReferences } from './visualize.js'
 import { agentRelay, subagentActivityEvent, subagentActivityKinds } from './subagent-activity.js'
@@ -37,15 +37,6 @@ export function projectUserContent(id, content, attachments, fileLocation) {
     }
     return userBlock(part, attachments?.get(inlineAttachmentId(id, index)))
   }))
-}
-
-function questionMarkdown(questions) {
-  const literal = text => text.replace(/[\\`*_{}\[\]()#+\-.!|><]/g, '\\$&')
-  return questions.map(({ title, options }) => {
-    const line = `**${literal(title)}**`
-    if (!options?.length) return line
-    return `${line}\n\n${options.map(option => `- ${literal(option)}`).join('\n')}`
-  }).join('\n\n')
 }
 
 function renderChatMarkdown(text, item, cwd) {

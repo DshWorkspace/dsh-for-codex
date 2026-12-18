@@ -10,6 +10,7 @@ import { installCodexSchedule } from './native-dsh/schedule.js'
 import { installTurnChanges } from './native-dsh/turn-changes.jsx'
 import { installPlanDocuments } from './native-dsh/plan-document.jsx'
 import { installAcpControls } from './native-acp/controls.jsx'
+import { installNativeQuestions } from './native-dsh/question-ui.jsx'
 import { installAcpSettings } from './native-acp/settings.jsx'
 import { installStartupPage, provideSessionSource } from './native-dsh/session-source.jsx'
 import { createHarnessControllers } from './native-dsh/harness-controllers.js'
@@ -108,6 +109,7 @@ function installAcpPage(ctx, signal, agent, open) {
   installTurnChanges(ctx)
   installPlanDocuments(ctx, owns)
   installAcpCatalog(ctx, single, [source], true)
+  installNativeQuestions(ctx, () => undefined)
   installAcpControls(ctx, owns)
   installAcpManagement(ctx, owns)
   void source.start().finally(() => ready.set(true))

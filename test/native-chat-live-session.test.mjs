@@ -66,7 +66,7 @@ const { installPermissions } = await import('../src/client/native-dsh/permission
 const { installWorkspaceLinks } = await import('../src/client/native-dsh/workspace-links.jsx')
 const { installWorkspacePreview } = await import('../src/client/native-dsh/workspace-preview.js')
 const { installComposer } = await import('../src/client/native-dsh/composer.jsx')
-const { installCodexQuestions } = await import('../src/client/native-dsh/question-ui.jsx')
+const { installNativeQuestions } = await import('../src/client/native-dsh/question-ui.jsx')
 const { AskQuestionRow } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/toolviews/ask-question-row.tsx')
 const { toolDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/tool.ts')
 const { installCodexMcpSettings } = await import('../src/client/native-dsh/codex-mcp-settings.jsx')
@@ -250,7 +250,7 @@ test('混排页的原生问答按发起会话交回 DSH', async t => {
     inject(deps, install) { if (deps.includes('sessions')) install(this) },
     sessions: { binding: () => undefined },
   }
-  installCodexQuestions(ctx, id => id.startsWith('codex:') ? id.slice(6) : undefined)
+  installNativeQuestions(ctx, id => id.startsWith('codex:') ? id.slice(6) : undefined)
   t.after(() => assert.equal(questions.answer, nativeAnswer))
   const form = { answers: [{ id: 'answer', selected: ['first'] }] }
   assert.deepEqual(await questions.answer('same-id', 'same-call', form), { ok: true, value: true })
@@ -1744,7 +1744,7 @@ test('问答面板提交后立即显示答案，原生异步历史接手，实�
   const session = { ...history.session, ...input }
   const remote = { answer() {} }
   const slots = { inject() {}, entries: () => [] }
-  installCodexQuestions({ ...ctx, slots, locale: { register() {}, bind: () => key => key },
+  installNativeQuestions({ ...ctx, slots, locale: { register() {}, bind: () => key => key },
     inject(services, install) {
       if (services.includes('remote.userQuestions')) install({ ...ctx, slots, on: () => () => {},
         get: () => remote, sessions: { binding: () => ({ session }) } })

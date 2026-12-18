@@ -4,14 +4,15 @@ import { asyncQuestionItems } from '../native-chat/questions.js'
 const empty = { active: [], settled: [] }
 const otherLabel = 'None of the above'
 
-/** 仅把 Codex 此刻仍可回答的请求交给 DSH 的原生问答卡。 */
+/** 仅把此刻仍有应答通道的请求交给 DSH 的原生问答卡。 */
 export function projectNativeQuestions(requests, settled = []) {
   const active = requests.filter(({ questions }) => questions.length > 0).map(({ itemId, questions }) => ({
     callId: itemId,
     // RC2 的远程应答通道从 continued 投影创建卡片。等待文案使用原生请求的实际状态。
     state: 'continued',
-    questions: questions.map(({ id, header, question, options }) => ({
+    questions: questions.map(({ id, header, question, options, multi_select }) => ({
       id, ...(header && { header }), question, ...(options?.length && { options }),
+      ...(multi_select && { multiSelect: true }),
     })),
   }))
   return active.length || settled.length ? { active, settled } : empty

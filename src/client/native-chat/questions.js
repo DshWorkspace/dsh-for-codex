@@ -1,5 +1,17 @@
 import { asyncQuestionItemId, questionReplies } from '../../shared/question-replies.js'
 
+/** 只读题面以普通 Markdown 展示，选项中的标点不能改变列表结构。 */
+export function questionMarkdown(questions) {
+  // DSH 把反斜杠加圆括号或方括号解释为公式。圆括号可直接展示，方括号用字符引用避免形成链接。
+  const literal = text => text.replace(/[\\`*_{}#+\-.!|><]/g, '\\$&')
+    .replaceAll('[', '&#91;').replaceAll(']', '&#93;')
+  return questions.map(({ title, options }) => {
+    const line = `**${literal(title)}**`
+    if (!options?.length) return line
+    return `${line}\n\n${options.map(option => `- ${literal(option)}`).join('\n')}`
+  }).join('\n\n')
+}
+
 /** 这两种原生条目可能改变待答面板或已答记录。 */
 export function questionItem(item) {
   return item?.type === 'userMessage' || (item?.type === 'agentMessage' && item.questions?.length)

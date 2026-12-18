@@ -4,6 +4,7 @@ import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { rememberAcpOptions } from './defaults.js'
 import { acpAttachments } from './content.js'
 import { submissionAttachments } from '../native-chat/attachments.js'
+import { projectNativeQuestions } from '../native-dsh/native-questions.js'
 import { createAcpProjections } from './projections.js'
 import { createAcpEventProjector } from './events.js'
 import { createAcpTurnIndex } from '../../shared/acp-history.js'
@@ -46,8 +47,11 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
   const identity = { agentId, sessionId, cwd }
   const eventSource = new MutableSessionEventSource()
   const acpPermissions = createSnapshotStore([])
+  const questionRequests = new Map()
+  const userQuestions = createSnapshotStore(projectNativeQuestions([]))
   const acpConfigOptions = createSnapshotStore([])
   const projections = new Map(['todos', 'inbox', 'goal', 'contextPressure'].map(name => [name, createSnapshotStore(name === 'goal' ? null : undefined)]))
+  projections.set('userQuestions', userQuestions)
   let attachments = new Map()
   let plans = new Map()
   const state = createSnapshotStore({
@@ -108,7 +112,23 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     const entries = projectEvents(log, from, status, images, turns)
     const projected = project(snapshot, images, from)
     attachments = images
-    plans = new Map(entries.flatMap(({ event }) => event.data.acpPlan ? [[event.data.message.id, event.data.acpPlan]] : []))
+    plans = new Map()
+    questionRequests.clear()
+    const active = []
+    const settled = []
+    for (const { event: { data } } of entries) {
+      if (data.acpPlan) plans.set(data.message.id, data.acpPlan)
+      if (!data.acpQuestion) continue
+      const { toolCallId, questions, answers } = data.acpQuestion
+      if (answers) settled.push({ callId: data.callId, answers })
+      else {
+        // 终端观察和 ACP 回放都可能有未完成的工具，只有实时反向请求才提供应答身份。
+        const request = permissions?.find(item => item.questionToolCallId === toolCallId)
+        if (!request) continue
+        questionRequests.set(data.callId, request.requestId)
+        active.push({ itemId: data.callId, questions })
+      }
+    }
     hostRunning = status === 'running'
     const received = new Set(acceptedRequestIds)
     for (let i = from; i < log.length; i++) {
@@ -130,7 +150,8 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     projections.get('todos').set(projected.todos)
     projections.get('contextPressure').set(projected.contextPressure)
     projections.get('goal').set(projected.goalState)
-    acpPermissions.set(permissions ?? [])
+    acpPermissions.set(permissions?.filter(request => !request.questionToolCallId) ?? [])
+    userQuestions.set(projectNativeQuestions(active, settled))
     acpConfigOptions.set(configOptions ?? [])
     rememberAcpOptions(agentId, configOptions ?? [])
     stream = signal
@@ -159,6 +180,8 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
 
   function disconnected(error) {
     acpPermissions.set([])
+    questionRequests.clear()
+    userQuestions.set(projectNativeQuestions([], userQuestions.getSnapshot().settled))
     acpConfigOptions.set([])
     if (state.getSnapshot().openState === 'loading') {
       publishInput(next => { next.openState = 'error'; next.openError = acpFailure(error) })
@@ -245,6 +268,12 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     loadConfigOptions,
     replyPermission: (requestId, optionId) => control('permission', { requestId, optionId }),
     replyForm: (requestId, answer) => action('permission', { requestId, answer }),
+    async answerAcpQuestion(callId, answer) {
+      const requestId = questionRequests.get(callId)
+      if (!requestId) return { ok: true, value: false }
+      await session.replyForm(requestId, answer)
+      return { ok: true, value: true }
+    },
     setConfigOption: (configId, value) => control('config', { configId, value }),
     cancel: () => control('cancel'),
     beginSubmission({ mode, text, attachments: previews, onAccept, onRetire, edit }) {

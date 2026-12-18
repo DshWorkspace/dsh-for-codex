@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setTimeout as pause } from 'node:timers/promises'
 import { build } from 'esbuild'
+import { AcpSession } from '../src/host/acp/session.mjs'
 
 const cwd = '/fixture/acp'
 const rawId = 'same-native-id'
@@ -394,6 +395,80 @@ test('增量追加保留已完成轮次的事件身份，同一轮分片与整�
   assert.deepEqual(entries(), merged)
   await emit(earlier, 'idle')
   assert.equal(entries().filter(row => row.event.type === 'turn/start').length, 1)
+})
+
+test('agy 按反向请求激活原生问题，回传实际选项值，终端与重连只展示已确认的答复', async t => {
+  const caps = { ...capabilities, antigravity: true }
+  const { aggregate, calls, emit } = await fixture(t, true, caps)
+  const record = new AcpSession(info, () => {})
+  const finish = Promise.withResolvers()
+  record.useNewSession({ signal: t.signal, agent: { request: () => finish.promise } }, {}, caps)
+  await record.prompt('start', [{ type: 'text', text: 'first' }])
+  const questions = [
+    { question: '选择一个', options: ['(Recommended) A', 'B'] },
+    { question: '选择多个', is_multi_select: true, options: ['红', '绿', '蓝'] },
+    { question: '备注', options: ['有', '无'] },
+  ]
+  const toolCallId = 'question-uuid'
+  const start = { sessionUpdate: 'tool_call', toolCallId, name: 'ask_question', title: 'Run ask_question',
+    status: 'in_progress', rawInput: { questions } }
+  record.update(start)
+  record.update({ ...start, sessionUpdate: 'tool_call_update', status: 'pending' })
+  const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })
+  t.after(() => reference.release())
+  const publish = () => emit(record.snapshot.log, record.snapshot.status, { permissions: record.snapshot.permissions, capabilities: caps })
+  await publish()
+  const { session } = await reference.ready
+  const view = session.projections.faceOf('userQuestions').getSnapshot
+  assert.deepEqual(view(), { active: [], settled: [] })
+  const properties = {}
+  for (const [i, { question, options, is_multi_select }] of questions.entries()) {
+    const choices = options.map((title, index) => ({ title, const: String(index + 1) }))
+    const key = 'q' + (i + 1)
+    properties[key] = is_multi_select ? { type: 'array', title: question, items: { anyOf: choices } }
+      : { type: 'string', title: question, oneOf: choices }
+    properties[key + '_other'] = { type: 'string', title: 'Other' }
+  }
+  const params = { sessionId: rawId, toolCallId, mode: 'form', requestedSchema: { type: 'object', properties } }
+  const response = record.requestPermission('elicitation/create', params, t.signal)
+  const other = new AbortController()
+  const ordinary = record.requestPermission('elicitation/create', { ...params, toolCallId: 'other' }, other.signal)
+  await publish()
+  assert.equal(session.acpPermissions.getSnapshot().length, 1)
+  assert.equal(session.acpPermissions.getSnapshot()[0].form.fields.length, 6)
+  other.abort()
+  assert.deepEqual(await ordinary, { action: 'cancel' })
+  const [{ callId, questions: pending }] = view().active
+  assert.equal(pending[1].multiSelect, true)
+  assert.deepEqual(pending[1].options.map(o => o.label), ['红', '绿', '蓝'])
+  assert.equal(callId, reference.binding.eventSource.getSnapshot().entries.find(row => row.event.type === 'tool/call').event.data.callId)
+  const answers = [{ id: 'q1', selected: ['B'] }, { id: 'q2', selected: ['蓝', '红'], custom: '再加白色' },
+    { id: 'q3', selected: [], custom: '文字' }]
+  const { requestId } = record.snapshot.permissions[0]
+  assert.throws(() => record.settlePermission(requestId, undefined, { answers: [
+    { id: 'q1', selected: ['unknown'] }, ...answers.slice(1),
+  ] }), { status: 400 })
+  assert.deepEqual(await session.answerAcpQuestion(callId, { answers }), { ok: true, value: true })
+  const [request] = calls.filter(([, body]) => body.action === 'permission').map(([, body]) => body)
+  assert.equal(request.requestId, requestId)
+  assert.equal(request.sessionId, rawId)
+  record.settlePermission(requestId, undefined, request.answer)
+  assert.deepEqual(await response, { action: 'accept', content: { q1: '2', q2: ['3', '1'], q2_other: '再加白色', q3_other: '文字' } })
+  assert.throws(() => record.settlePermission(requestId, undefined, request.answer), { status: 404 })
+  await publish()
+  assert.deepEqual(view(), { active: [], settled: [] })
+  assert.equal((await session.answerAcpQuestion(callId, { answers })).value, false)
+  record.update({ ...start, sessionUpdate: 'tool_call_update', status: 'completed' })
+  finish.resolve({ stopReason: 'end_turn' })
+  await pause(0)
+  await publish()
+  assert.deepEqual(view(), { active: [], settled: [{ callId, answers }] })
+  const events = reference.binding.eventSource.getSnapshot().entries.map(row => row.event)
+  assert.equal(events.filter(e => e.type === 'user/message').length, 1)
+  assert.equal(events.filter(e => e.type === 'tool/call').length, 1)
+  assert.deepEqual(JSON.parse(events.find(e => e.type === 'tool/result').data.message.content[0].text).answers, answers)
+  await emit([], 'idle')
+  assert.deepEqual(view(), { active: [], settled: [] })
 })
 
 test('ACP 来源转发权限、配置与取消，并允许同一原生会话继续', async t => {

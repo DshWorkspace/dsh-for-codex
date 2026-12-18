@@ -43,6 +43,35 @@ function openSession(caps, request) {
 }
 const message = text => [{ type: 'text', text }]
 
+test('agy 问答只绑定当前运行的调用，取消或断开后旧请求失效，其他来源保留原表单', async t => {
+  const toolCallId = 'ask'
+  const start = { sessionUpdate: 'tool_call', name: 'ask_question', toolCallId, status: 'in_progress',
+    rawInput: { questions: [{ question: '颜色？', options: ['红', '蓝'] }] } }
+  const params = { toolCallId, sessionId: 's', mode: 'form', requestedSchema: { type: 'object', properties: {
+    q1: { type: 'string', title: '颜色？', oneOf: [{ const: '11', title: '红' }, { const: '12', title: '蓝' }] },
+    q1_other: { type: 'string', title: 'Other' },
+  } } }
+  for (const antigravity of [false, true]) {
+    const record = openSession({ antigravity }, async () => ({}))
+    record.update(start)
+    const controller = new AbortController()
+    const pending = record.requestPermission('elicitation/create', params, controller.signal)
+    const [request] = record.snapshot.permissions
+    if (antigravity) assert.equal(request.questionToolCallId, toolCallId)
+    else assert.equal(request.form.fields[0].name, 'q1')
+    controller.abort()
+    assert.deepEqual(await pending, { action: 'cancel' })
+    assert.throws(() => record.settlePermission(request.requestId), { status: 404 })
+    record.update({ sessionUpdate: 'tool_call_update', toolCallId, status: 'cancelled' })
+    const later = record.requestPermission('elicitation/create', params, t.signal)
+    assert.equal(record.snapshot.permissions[0].form.fields.length, 2)
+    record.disconnect(new Error('disconnected'))
+    assert.deepEqual(await later, { action: 'cancel' })
+    assert.deepEqual(record.snapshot.permissions, [])
+    assert.ok(!record.snapshot.log.some(entry => entry.answers))
+  }
+})
+
 test('Grok 只在支持会话隔离的版本发送通知，写入失败和重连不误报策略', async () => {
   const calls = []
   const approval = record => record.snapshot.configOptions.find(option => option.permissionAgent === 'grok')
