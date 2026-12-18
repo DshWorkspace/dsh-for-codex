@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { appendFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { openAcpSettings } from '../src/host/acp-settings.mjs'
 import { openAcpClient } from '../src/host/acp/service-client.mjs'
@@ -237,6 +237,30 @@ test('绑定与附件沿用原生归属，重连后的队列、导出和下载�
   assert.match(await (await next.fetch('session-export', query)).text(), /example.txt/)
   assert.equal(await (await next.fetch('file-download', download)).text(), data)
   assert.equal((await f.messages()).filter(row => row.text === 'with file').length, 1)
+})
+
+test('同版本覆盖安装后复用 Host 模块，重连时按新的服务代码替换空闲实例', options, async t => {
+  const f = await fixture(t)
+  // DSH 只重新加载改动的模块和它们的上游，未改的握手模块仍是原来那一份。
+  const dir = join(f.profile.dir, 'plugin')
+  await cp('src', join(dir, 'src'), { recursive: true })
+  await cp('package.json', join(dir, 'package.json'))
+  const { connectAcpService: connect } = await import(pathToFileURL(join(dir, 'src/host/acp/service-launch.mjs')))
+  async function attach() {
+    const session = await connect(f.profile, true, t.signal)
+    try {
+      return await f.pid()
+    } finally {
+      session.destroy()
+    }
+  }
+  const old = await attach()
+  assert.equal(await attach(), old)
+  await appendFile(join(dir, 'src/host/acp/session.mjs'), '\nexport const revision = 2\n')
+  const updated = await attach()
+  assert.notEqual(updated, old)
+  await assertProcessExited(old)
+  assert.equal(await attach(), updated)
 })
 
 test('只有旧服务安全空闲时才换代，服务意外退出后不重放写入', options, async t => {

@@ -20,16 +20,13 @@ export async function serviceLocation(profile) {
   return { directory, id, path, credential: join(directory, 'key'), lock: join(directory, 'owner') }
 }
 
-let build
-export function serviceBuild() {
-  return build ??= (async () => {
-    // 本地重新打包允许沿用原版本号。按实际执行代码识别需要换代的服务。
-    const hash = createHash('sha256').update(JSON.stringify([pkg.version, pkg.dependencies]))
-    const dir = new URL('./', import.meta.url)
-    const files = (await readdir(dir, { recursive: true })).filter(file => file.endsWith('.mjs')).sort()
-    files.push('../acp-settings.mjs', '../acp-configuration.mjs', '../subscription-quota.mjs', '../subscription-quota-providers.mjs',
-      '../../shared/acp-history.js', '../../shared/acp-presets.js', '../../shared/acp-files.js')
-    for (const content of await Promise.all(files.map(file => readFile(new URL(file, dir))))) hash.update(content)
-    return hash.digest('hex')
-  })()
+/** 同版本重装可能保留本模块。Host 在每次建立连接时重新核对磁盘，服务只保留启动时的摘要。 */
+export async function serviceBuild() {
+  const hash = createHash('sha256').update(JSON.stringify([pkg.version, pkg.dependencies]))
+  const dir = new URL('./', import.meta.url)
+  const files = (await readdir(dir, { recursive: true })).filter(file => file.endsWith('.mjs')).sort()
+  files.push('../acp-settings.mjs', '../acp-configuration.mjs', '../subscription-quota.mjs', '../subscription-quota-providers.mjs',
+    '../../shared/acp-history.js', '../../shared/acp-presets.js', '../../shared/acp-files.js')
+  for (const content of await Promise.all(files.map(file => readFile(new URL(file, dir))))) hash.update(content)
+  return hash.digest('hex')
 }
