@@ -55,7 +55,13 @@ const { createSnapshotStore } = await import(storeModule)
 const rawId = 'same'
 const displayId = 'codex:same'
 
-function sessionRow(group, id, source) {
+const SessionBrowser = withWorkspaceSourceMenu('workspace', { getSnapshot: () => null })
+const nativeBrowser = SessionBrowser({ useContextMenu: () => ({ getTriggerProps: () => ({}) }) }).props.children[0]
+const sessionMenu = nativeBrowser.props.useContextMenu()
+
+function sessionRow(group, id, source, rowKey = 'session:' + id) {
+  const target = id && { kind: 'session', value: { sessionId: id } }
+  const trigger = sessionMenu.getTriggerProps(group === 'recent' ? { kind: 'recentSession', value: { target } } : target)
   const attrs = new Map()
   const mark = source && {
     dataset: { harnessSource: source },
@@ -64,7 +70,7 @@ function sessionRow(group, id, source) {
     hasAttribute: name => attrs.has(name),
   }
   return {
-    dataset: { rowKey: 'session:' + id },
+    dataset: { rowKey, harnessSession: trigger['data-harness-session'] },
     firstElementChild: { childElementCount: mark ? 1 : 0 },
     // 原生 HoverCard 为每个会话生成独立的包裹元素。
     parentElement: { parentElement: group },
@@ -100,8 +106,8 @@ test('归档行在原生空位显示来源，和普通行按同一顺序去重',
   assert.equal(native.visible(), true)
   assert.equal(active.visible(), false)
   assert.deepEqual(slots, [
-    { sessionId: 'codex:old', cell: archived.firstElementChild },
-    { sessionId: 'grok:old', cell: agent.firstElementChild },
+    { sessionId: 'codex:old', cell: archived.firstElementChild, key: archived.dataset.rowKey },
+    { sessionId: 'grok:old', cell: agent.firstElementChild, key: agent.dataset.rowKey },
   ])
 
   // Portal 挂载后会再同步一次，不能把自己的角标当作原生状态而移除。
@@ -113,8 +119,32 @@ test('归档行在原生空位显示来源，和普通行按同一顺序去重',
   // 取消归档后状态点占用行首，角标应顺延到下一个可用位置。
   ids.delete('codex:old')
   archived.firstElementChild.childElementCount = 1
-  assert.deepEqual(sync(archived), [{ sessionId: 'grok:old', cell: agent.firstElementChild }])
+  assert.deepEqual(sync(archived), [slots[1]])
   assert.equal(active.visible(), true)
+})
+
+test('按分组时位置键不参与会话来源判断，工作区副本各自显示归档段首', () => {
+  const id = 'codex:old'
+  const original = sessionRow('main', id, undefined, 'session:project:codex:old')
+  const copy = sessionRow('copy', id, undefined, 'session:copy:codex:old')
+  const live = sessionRow('main', 'codex:live', 'codex', 'session:project:codex:live')
+  const source = key => ({ id: key === id ? 'codex' : 'dsh' })
+  const slots = syncSessionSourceMarks([sessionRow('main', 'native', 'dsh'), original, live, copy], source, new Set([id]))
+  assert.equal(live.visible(), false)
+  assert.deepEqual(slots.map(slot => slot.sessionId), [id, id])
+  assert.equal(slots[0].cell, original.firstElementChild)
+  assert.equal(slots[1].cell, copy.firstElementChild)
+  assert.notEqual(slots[0].key, slots[1].key)
+})
+
+test('最近会话沿用原生目标区分状态行，只有空草稿使用当前草稿 ID', () => {
+  const draft = sessionRow('recent', undefined, undefined, 'session:recent:codex:draft')
+  const running = sessionRow('recent', 'agent:busy', undefined, 'session:recent:agent:busy')
+  const next = sessionRow('recent', 'codex:other', 'codex', 'session:recent:codex:other')
+  const sources = new Map([['codex:draft', { id: 'codex' }], ['agent:busy', { id: 'agent' }]])
+  const slots = syncSessionSourceMarks([draft, running, next], id => sources.get(id), new Set(), 'codex:draft')
+  assert.deepEqual(slots.map(slot => slot.sessionId), ['codex:draft'])
+  assert.equal(next.visible(), true)
 })
 
 test('首行状态占位时顺延角标，中间不同来源的状态行仍分段，草稿切换后重新判定', () => {

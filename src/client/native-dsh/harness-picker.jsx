@@ -93,12 +93,13 @@ function SourceHover({ picker, sessionId }) {
 }
 
 /** 按 DSH 最终显示顺序去重，避免重做筛选、置顶、拖动和嵌套工作区的排序。 */
-export function syncSessionSourceMarks(rows, sourceForSession, portalIds) {
+export function syncSessionSourceMarks(rows, sourceForSession, archived, blankId) {
   const slots = []
   let group, previous
   let marked = false
   for (const row of rows) {
-    const sessionId = row.dataset.rowKey.slice('session:'.length)
+    // DSH 只展示当前空草稿，它也是唯一没有会话菜单目标的会话行。
+    const sessionId = row.dataset.harnessSession ?? blankId
     const mark = row.querySelector(sourceMark)
     // 状态占位的行也能切换来源，但不会消耗本段的第一个可用位置。
     const source = mark?.dataset.harnessSource ?? sourceForSession(sessionId)?.id
@@ -110,9 +111,9 @@ export function syncSessionSourceMarks(rows, sourceForSession, portalIds) {
       marked = false
     }
     // DSH 的归档行和空草稿都跳过行首插槽。首次挂载前就为角标保留本段的位置。
-    if (portalIds?.has(sessionId)) {
+    if (sessionId && (sessionId === blankId || archived?.has(sessionId))) {
       const cell = row.firstElementChild
-      if (mark || cell?.childElementCount === 0) slots.push({ sessionId, cell })
+      if (mark || cell?.childElementCount === 0) slots.push({ sessionId, cell, key: row.dataset.rowKey })
       else continue
     } else if (!mark) continue
     // 仅省略图稿，保留每行的无障碍来源名称。
@@ -134,29 +135,29 @@ function affectsRowMarks(record) {
 }
 
 function WorkspaceRowMarks({ picker, boundary, useWorkspaces }) {
-  const archived = useWorkspaces(state => state.archivedSessionIds)
+  const archivedIds = useWorkspaces(state => state.archivedSessionIds)
   const blankId = useSyncExternalStore(picker.subscribe, picker.getBlankSessionId)
   const draft = useSyncExternalStore(picker.subscribe, picker.getSnapshot)
   const [slots, setSlots] = useState([])
   useLayoutEffect(() => {
     const sidebar = boundary.current?.parentElement
     if (!sidebar) return
-    const portalIds = new Set(archived)
-    if (blankId) portalIds.add(blankId)
+    const archived = new Set(archivedIds)
     function sync() {
-      const next = syncSessionSourceMarks(sidebar.querySelectorAll(sessionRow), picker.sourceForSession, portalIds)
+      const next = syncSessionSourceMarks(sidebar.querySelectorAll(sessionRow), picker.sourceForSession, archived, blankId)
       // Portal 的插入本身也会触发观察者。只在会话或原生图标位变化时更新。
-      setSlots(previous => previous.length === next.length && next.every(({ sessionId, cell }, i) =>
-        previous[i].sessionId === sessionId && previous[i].cell === cell) ? previous : next)
+      setSlots(previous => previous.length === next.length && next.every(({ sessionId, cell, key }, i) =>
+        previous[i].sessionId === sessionId && previous[i].cell === cell && previous[i].key === key) ? previous : next)
     }
     const observer = new MutationObserver(records => { if (records.some(affectsRowMarks)) sync() })
-    observer.observe(sidebar, { childList: true, subtree: true, attributeFilter: ['data-harness-source'] })
+    observer.observe(sidebar, { childList: true, subtree: true,
+      attributeFilter: ['data-harness-source', 'data-harness-session', 'data-row-key'] })
     sync()
     return () => observer.disconnect()
-  }, [boundary, picker, blankId, archived])
-  return slots.map(({ sessionId, cell }) => {
+  }, [boundary, picker, blankId, archivedIds])
+  return slots.map(({ sessionId, cell, key }) => {
     const source = sessionId === blankId ? draft : picker.sourceForSession(sessionId)
-    return source && createPortal(<RowSourceMark source={source} />, cell, sessionId)
+    return source && createPortal(<RowSourceMark source={source} />, cell, key)
   })
 }
 
@@ -185,6 +186,9 @@ export function withWorkspaceSourceMenu(Native, picker) {
       const menu = props.useContextMenu()
       return { ...menu, getTriggerProps(row, handlers, opener) {
         const original = menu.getTriggerProps(row, handlers, opener)
+        // 分组和副本会改写动画行键。沿用原生菜单的会话 ID，最近会话也保留了原目标。
+        const target = row?.kind === 'recentSession' ? row.value.target : row
+        if (target?.kind === 'session') return { ...original, 'data-harness-session': target.value.sessionId }
         if (row?.kind !== 'workspace') return original
         const label = props.t('actions.newSession.aria', { name: row.value.displayTitle })
         return { ...original, onClickCapture(event) {
