@@ -179,9 +179,13 @@ export function projectCatalog(state, previous, projected) {
   }
   for (const [index, thread] of threads.entries()) {
     const before = previous?.threads[index]
-    if (sameMembers && thread === before && workspacePaths === previous.workspacePaths
+    if (thread === before && workspacePaths === previous.workspacePaths
       && selected?.id !== thread.id && previous.selected?.id !== thread.id
-      && activityByThread?.[thread.id] === previous.activityByThread?.[thread.id]) continue
+      && activityByThread?.[thread.id] === previous.activityByThread?.[thread.id]) {
+      // 追加或移除草稿需要新索引，位置和内容都没变的会话可以直接沿用摘要。
+      if (!sameMembers) byId[thread.id] = prior.byId[thread.id]
+      continue
+    }
     update(thread)
     // 标题、运行状态和主视图选择都不影响工作区归属及排序。
     regroup ||= affectsWorkspace(before, thread) || prior.byId[thread.id].updatedAt !== byId[thread.id].updatedAt

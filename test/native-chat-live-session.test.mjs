@@ -212,6 +212,31 @@ test('千条会话的已读、状态和选中变化只更新相关行，移动�
   assert.equal(groups.mock.callCount(), 1)
 })
 
+test('新建、选中和移除草稿时不重新读取无关会话的标题', () => {
+  let reads = 0
+  const kept = { id: 'kept', cwd: '/repo', get name() { reads++; return '保留' } }
+  const open = { id: 'open', cwd: '/repo', name: '打开' }
+  const state = { projects: [], threads: [kept, open], selected: open }
+  const initial = projectCatalog(state)
+  const draft = { id: 'draft', cwd: '/repo', blank: true, status: { type: 'idle' }, createdAt: 10 }
+  const added = { ...state, threads: [...state.threads, draft] }
+  reads = 0
+  const created = projectCatalog(added, state, initial)
+  assert.deepEqual(created.workspaces.items[0].sessionIds, ['kept', 'open', 'draft'])
+  assert.equal(created.sessions.byId.draft.blank, true)
+  assert.equal(created.sessions.byId.open.retainedBy.mainView, 1)
+  const selected = { ...added, selected: draft }
+  const visible = projectCatalog(selected, added, created)
+  assert.equal(visible.sessions.byId.draft.retainedBy.mainView, 1)
+  assert.deepEqual(visible.sessions.byId.open.retainedBy, {})
+  assert.equal(visible.workspaces, created.workspaces)
+  const removed = projectCatalog(state, selected, visible)
+  assert.equal(removed.sessions.byId.kept, initial.sessions.byId.kept)
+  assert.equal(removed.sessions.byId.draft, undefined)
+  assert.deepEqual(removed.workspaces.items[0].sessionIds, ['kept', 'open'])
+  assert.equal(reads, 0)
+})
+
 test('混排页的原生问答按发起会话交回 DSH', async t => {
   const nativeAnswer = t.mock.fn(async () => ({ ok: true, value: true }))
   const questions = Object.create({ answer: nativeAnswer })

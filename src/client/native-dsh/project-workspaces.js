@@ -1,3 +1,4 @@
+import { useCallback } from 'react'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { ICON_SYMBOLS, IconWorkspaceTreeOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { workspaceProjectId } from '../workspaces.js'
@@ -145,8 +146,11 @@ export function installProjectWorkspaces(ctx, catalog, aggregate = false, combin
       const Native = entry?.component
       if (!Native) return
       function CodexWorkspaceBrowser(props) {
+        // DSH 将同一个翻译函数传给所有工作区行，切换会话时保持这个引用稳定。
+        const t = useCallback((key, ...args) => key === 'delete.desc'
+          ? translate('remove', ...args) : props.t(key, ...args), [props.t])
         return renderArchiveOrder(renderArchiveSearch(Native, {
-          ...props, t: (key, ...args) => key === 'delete.desc' ? translate('remove', ...args) : props.t(key, ...args),
+          ...props, t,
         }, combined ? undefined : catalog.search))
       }
       const browser = withPreview(codexArchive ? CodexWorkspaceBrowser : Native)
