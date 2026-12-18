@@ -58,7 +58,12 @@ export function openGrokTransport(subprocess, config, owner, directoryChanged) {
     hosts = await grokDaemons(subprocess, config, signal, changed)
     const { main } = hosts
     await main.call('RegisterAgentHostClient', { clientInstanceId })
-    catalog = await main.call('ListModels', {})
+    catalog = await main.call('ListModels', {}).catch(error => {
+      if (error.code === 'failed_precondition' && error.message === 'listing models needs an access token') {
+        throw new AcpHostError('Grok Agent Host 未取得登录凭据，请在启动它的 Grok 客户端核对登录状态。', 503)
+      }
+      throw error
+    })
     return { agentHost: true, loadSession: true, steering: true, grokSessionApproval: true,
       sessionCapabilities: { list: {}, resume: {}, close: {}, title: {}, delete: {}, archive: {}, fork: {}, additionalDirectories: {} },
       promptCapabilities: { image: true, embeddedContext: true } }

@@ -3,13 +3,15 @@ import { createServer } from 'node:http2'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
+import { Context } from '@deepseek-ai/cordis'
+import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local'
 import { createAcpRuntime } from '../src/host/acp/routes.mjs'
 import { acpHistoryTurns } from '../src/shared/acp-history.js'
 import { acpProjections } from '../src/client/native-acp/projections.js'
 import { toolUpdate } from '../src/host/acp/grok/projection.mjs'
-import { acpRequests, prompt } from './support/acp-agent.mjs'
+import { acpRequests, fixtureAgent, prompt } from './support/acp-agent.mjs'
 
 const cwd = process.cwd()
 const id = 'existing'
@@ -23,11 +25,13 @@ function frame(value) {
   return Buffer.concat([header, data])
 }
 
-async function setup(t) {
+async function setup(t, { managed = false, signedIn = !managed } = {}) {
   await mkdir('.runtime', { recursive: true })
   const dir = await mkdtemp(join(cwd, '.runtime', 'native-'))
   const socket = join(dir, 'grok.sock')
   const owner = new AbortController()
+  const cli = fixtureAgent(join(dir, 'cli.jsonl'), 'grok')
+  const ctx = new Context()
   const server = createServer()
   const peers = new Set()
   const requests = []
@@ -52,6 +56,7 @@ async function setup(t) {
     if (streaming) {
       watches.set(method, stream)
       if (method === 'AttachSession') {
+        if (managed) return push(method, { conversationState: {} })
         const data = Buffer.concat([frame({ eventId: '3', conversationState: {} }),
           frame({ eventId: '3', turnStarted: { turnId: 'external' } }),
           frame({ eventId: '4', interactionUpdate: { userMessageAppended: { userMessage: { text: 'terminal', messageId: 'user-1' } } } }),
@@ -65,7 +70,17 @@ async function setup(t) {
       case 'GetDaemonInfo': return reply({ processPid: process.pid, apiSchemaRevision: '1', capabilities: ['agent_host_read_session.v1'] })
       case 'RegisterAgentHostClient': return reply({})
       case 'ListSessions': return reply({ sessions: [row] })
-      case 'ListModels': return reply({ models: [{ modelId: 'model-a' }] })
+      case 'ListModels':
+        // 订阅登录由 CLI 在第一次带工作目录的请求中交给 daemon，握手成功并不代表已登录。
+        if (!signedIn && !(await cli.messages()).some(entry => entry.method === 'list' && entry.cwd === cwd)) {
+          return reply({ code: 'failed_precondition', message: 'listing models needs an access token' })
+        }
+        return reply({ models: [{ modelId: 'model-a' }] })
+      case 'CreateSession':
+        row = { sessionId: params.sessionId, workspace: params.sessionOptions }
+        return reply({})
+      case 'PushAgentHostSessionPermissions': return reply({ accepted: true })
+      case 'SetSessionPermissionMode': return reply({})
       case 'ListQueuedTurns': return reply({ turns: queue, queueRevision: 2 })
       case 'RespondToInteraction':
         push('WatchSessionInteractions', { state: {} })
@@ -80,21 +95,59 @@ async function setup(t) {
       default: return reply({ code: 'unimplemented', message: 'internal-error-not-for-web' })
     }
   })
-  server.listen(socket)
-  await once(server, 'listening')
+  const env = { GROK_HOME: dir }
+  if (!managed) {
+    env.GROK_AGENT_HOST_SOCKET = socket
+    server.listen(socket)
+    await once(server, 'listening')
+  }
   t.after(async () => {
     owner.abort()
+    await ctx.fiber.dispose()
     server.close()
     for (const peer of peers) peer.destroy()
     await rm(dir, { recursive: true, force: true })
   })
-  const runtime = createAcpRuntime([{ id: agentId, name: 'Grok', command: 'grok', connection: 'agent-host',
-    env: { GROK_HOME: dir, GROK_AGENT_HOST_SOCKET: socket } }], owner.signal, { spawn: () => assert.fail('不应启动 stdio') })
+  const runtime = createAcpRuntime([{ id: agentId, name: 'Grok', command: 'grok', connection: 'agent-host', env }],
+    owner.signal, { spawn(options) {
+      assert.ok(managed, '外部 daemon 不应启动 stdio')
+      const { command, args, env } = cli.configuration
+      const path = options.env.GROK_AGENT_HOST_SOCKET
+      assert.equal(dirname(path), dir)
+      server.listen(path)
+      return new LocalSubprocessRuntime(ctx).spawn({ ...options, argv: [command, ...args], env })
+    } })
   const api = acpRequests(t, runtime.routes, owner)
-  const list = await api.json('sessions', { agentId })
-  assert.equal(list.capabilities.agentHost, true)
-  return { ...api, push, requests }
+  if (signedIn) {
+    const list = await api.json('sessions', { agentId })
+    assert.equal(list.capabilities.agentHost, true)
+  }
+  return { ...api, push, requests, cli }
 }
+
+test('受管 Grok 等待 CLI 交付订阅登录后只用原生接口创建会话', { timeout: 8000 }, async t => {
+  const { action, requests, cli } = await setup(t, { managed: true })
+  const { session } = await action({ action: 'new', cwd })
+  assert.deepEqual(requests.filter(req => req.method === 'CreateSession').map(req => req.params.sessionId), [session.sessionId])
+  assert.deepEqual((await cli.messages()).map(entry => entry.method), ['spawn', 'initialize', 'list'])
+})
+
+test('外部 Grok 缺少订阅凭据时明确报告登录状态，不切换来源或创建会话', async t => {
+  const { action, requests } = await setup(t, { signedIn: false })
+  const { error } = await action({ action: 'new', cwd }, 503)
+  assert.match(error, /未取得登录凭据/u)
+  assert.equal(requests.some(req => req.method === 'CreateSession' || req.method === 'UpdateDaemonAuth'), false)
+})
+
+test('Grok 目录响应交付后立即取消读取不会中断共享连接', async t => {
+  const { fetch, json, requests } = await setup(t)
+  const read = new AbortController()
+  const response = await fetch('sessions', { agentId }, { signal: read.signal })
+  read.abort()
+  assert.equal(response.status, 200)
+  assert.equal((await json('sessions', { agentId })).sessions[0].sessionId, id)
+  assert.equal(requests.filter(req => req.method === 'RegisterAgentHostClient').length, 1)
+})
 
 test('原生附着保留共用事件编号的状态及消息，两处观察只订阅一次，按原轮次停止', { timeout: 8000 }, async t => {
   const { watch, action, requests, push } = await setup(t)

@@ -3,8 +3,9 @@ import { watch } from 'node:fs'
 import { lstat, readdir, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
-import { AcpHostError } from '../transport.mjs'
+import { acpAgentPresets } from '../../../shared/acp-presets.js'
+import { cancelledInteraction } from '../interactions.mjs'
+import { AcpHostError, openAcpTransport } from '../transport.mjs'
 import { openDaemon } from './rpc.mjs'
 
 const all = { allWorkspaces: true, includeArchived: true, local: {} }
@@ -57,7 +58,7 @@ export async function grokDaemons(subprocess, { command, env, profileId, sourceI
   const primary = configured || join(directory, 'daemon.sock')
   // 同一来源复用锁文件与 Grok 自身的日志轮换，避免每次打开 Web 都创建新的运行目录。
   const key = createHash('sha256').update(JSON.stringify([profileId, sourceId])).digest('hex').slice(0, 14)
-  const leader = join(home, 'dsh-' + key + '.sock')
+  const managedSocket = join(home, 'dsh-' + key + '.sock.daemon')
   const peers = new Map()
   const opening = new Map()
   let main
@@ -124,27 +125,15 @@ export async function grokDaemons(subprocess, { command, env, profileId, sourceI
     await Promise.allSettled(paths.map(dial))
   }
   async function launch() {
-    // CLI 自行定位配套的 Node、bundle、登录及模型。只使用其本机 daemon，不接入远端 relay。
-    const child = subprocess.spawn({ argv: [command, '--no-auto-update', '--leader-socket', leader, 'agent',
-      'leader', '--relay-on-demand', '--no-auto-update', '--no-exit-on-disconnect'], cwd: process.cwd(), env,
-      signal, graceMs: 3000, stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' } })
-    child.stdout?.resume()
-    child.stderr?.resume()
-    let exited = false
-    void child.done.catch(() => {}).then(() => { exited = true })
-    const ready = AbortSignal.any([signal, AbortSignal.timeout(60000)])
-    while (!exited && !ready.aborted) {
-      if (await endpointFile(leader)) {
-        try {
-          const peer = await dial(leader + '.daemon')
-          if (peer) return peer
-        } catch (error) {
-          if (!['ECONNREFUSED', 'ENOENT'].includes(error.code)) throw error
-        }
-      }
-      await delay(100, undefined, { signal })
-    }
-    throw new AcpHostError('Grok Agent Host 启动失败，请检查本机安装、登录和模型配置。', 503)
+    // 独立 leader 能握手却没有订阅登录。由 Grok CLI 持有专属 daemon 并维护登录，
+    // 带 cwd 的只读请求会等待它启动并交付凭据。会话读写始终通过原生端点。
+    const { args } = acpAgentPresets.find(preset => preset.id === 'grok')
+    const cli = openAcpTransport(subprocess, { command, args, env: { ...env, GROK_AGENT_HOST_SOCKET: managedSocket } },
+      signal, () => {}, cancelledInteraction)
+    const ready = AbortSignal.any([signal, cli.signal, AbortSignal.timeout(60000)])
+    await cli.ready
+    await cli.agent.request('session/list', { cwd: process.cwd() }, { cancellationSignal: ready })
+    return dial(managedSocket)
   }
   main = await dial(primary)
   if (!main && !configured) main = await dial(join(home, 'leader.sock.daemon')) ?? await launch()
@@ -200,7 +189,7 @@ export async function grokDaemons(subprocess, { command, env, profileId, sourceI
     if (cwd && summary(row).cwd !== cwd) throw new AcpHostError('Grok 工作目录已经变更，请刷新。', 409)
     return { peer, row }
   }
-  return { main, list, locate, managed: main.path === leader + '.daemon' }
+  return { main, list, locate, managed: main.path === managedSocket }
 }
 
 /** 仅向订阅者报告目录失效。多个 daemon 的同批变化共享一次有权限校验的清单读取。 */

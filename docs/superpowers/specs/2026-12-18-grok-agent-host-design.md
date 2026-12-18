@@ -49,7 +49,8 @@
 ## 实现与验证记录
 
 - 2026-12-18 在 Linux 上用 Grok Build 2.0.21 测试了原生接入。通过本机套接字上的 HTTP/2 Connect JSON 调用 `agent.v1.AgentHostService` 和 `grok.agenthost.v1.GrokAgentHostService`，按修订 1 读取历史 protobuf。DSH 独立服务握手升到协议 2，防止旧服务忽略新配置后按 stdio 执行。服务构建摘要覆盖原生模块。
-- 使用 CLI 的 `agent leader --relay-on-demand` 加载配套运行时和本机执行环境。受管 socket 按 Profile 和来源命名。外部会话在 Linux 优先核对 Grok 的 `session-writers` 锁和 daemon PID，不接管锁。连接到独立终端时不推送 DSH 的默认策略、MCP 清单或模型。原生目录只接受同一 Grok 环境中的本机会话。目录通知合并后沿原有 Gateway 流提示浏览器核对清单。
+- Grok Build 2.0.21 的独立 `agent leader --relay-on-demand` 在本地模拟模型下可以运行，使用订阅时能握手却没有收到登录凭据，`ListModels` 返回 `failed_precondition`。受管启动改用 CLI 的 `agent --no-leader stdio`，通过 `GROK_AGENT_HOST_SOCKET` 指定按 Profile 和来源命名的端点。一次带 `cwd` 的只读 `session/list` 触发 CLI 启动 daemon 并交付登录，保留 CLI 维护凭据。该请求不导入历史，所有会话操作仍走 Agent Host。使用实际订阅已验证原生模型和会话清单读取。
+- 外部会话在 Linux 优先核对 Grok 的 `session-writers` 锁和 daemon PID，不接管锁。连接到独立终端时不推送 DSH 的默认策略、MCP 清单或模型。原生目录只接受同一 Grok 环境中的本机会话。目录通知合并后沿原有 Gateway 流提示浏览器核对清单。
 - `ListSessionTurns` 可能省略在途轮次。以附着快照中的有序引用为准，按页从后向前读取，首屏可先显示最后一页。每页使用自己的 blob 缓存，`GetSessionBlobs` 补齐缺项。轮次结束只补持久锚点。历史改写时采用新快照。重启后分支使用下一轮输入之前的历史引用，最后一轮则核对当前历史末尾。对话回退只调用 `RewindSession`。
 - 双端联调用真实 TUI、DSH 浏览器和本地模拟模型完成。在终端回答中途打开同一会话，浏览器收到增量，网页下一条输入在终端回显，网页停止命中同一轮次。终端退出后在原 ID 继续发送，测试通过允许写入和编辑排队消息。另测拒绝写入、改名、归档及恢复。
 - `DSH_GROK_TEST_BIN` 指向本机 Grok 2 可执行文件时，仓库测试使用隔离 Profile 和回环模拟模型验证 Web 重连时保留待审批请求、队列及去重，独立进程重启后重读历史、分支、回退不动文件，以及定时投递核对。常规测试用真实 HTTP/2 帧覆盖分片、同编号事件、外部操作、双观察者、过期队列版本和审批撤销。

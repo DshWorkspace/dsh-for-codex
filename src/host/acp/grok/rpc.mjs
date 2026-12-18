@@ -19,6 +19,9 @@ export function openDaemon(path, signal) {
       'connect-protocol-version': '1', 'content-type': stream ? 'application/connect+json' : 'application/json',
     }
     const req = client.request(headers, { signal: stop ?? signal })
+    // 异步迭代在 end 后移除错误监听，HTTP/2 到 close 才解除取消信号。
+    // 接住这段间隔内迟到的 abort，读取期间的错误仍由迭代器抛给调用方。
+    req.on('error', () => {})
     if (stream) {
       const header = Buffer.alloc(5)
       header.writeUInt32BE(body.length, 1)
