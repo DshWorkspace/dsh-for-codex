@@ -29,9 +29,11 @@ export function acpSourcesChanged(activeSources, agents) {
   if (!activeSources) return false
   const enabled = agents.filter(agent => agent.enabled)
   const sources = new Map(activeSources.map(source => [source.id, source]))
-  return enabled.length !== sources.size || enabled.some(({ id, name, command }) => {
+  return enabled.length !== sources.size || enabled.some(({ id, name, command, connection }) => {
     const source = sources.get(id)
-    return source?.name !== name || source?.brand !== acpAgentBrand(command)
+    const native = connection === 'agent-host'
+    return source?.name !== name || (source?.connection === 'agent-host') !== native
+      || source?.brand !== (native ? 'grok' : acpAgentBrand(command))
   })
 }
 

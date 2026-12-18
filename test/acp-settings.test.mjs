@@ -238,3 +238,18 @@ test('重载时并存的两个插件只能提交一次相同磁盘版本', async
   const { error, ...conflict } = await responses.find(response => response.status === 409).json()
   assert.deepEqual(conflict, saved)
 })
+
+test('切换 Grok 连接方式保留来源、原 ACP 参数和环境，缺省配置仍走 ACP', async t => {
+  const { settings, open } = await fixture(t, [grok])
+  assert.equal(settings.agents[0].connection, undefined)
+  const patch = { action: 'update', id: grok.id, revision: 0 }
+  assert.equal((await post(settings.route, { ...patch, connection: 'other' })).status, 400)
+  const changed = await post(settings.route, { ...patch, connection: 'agent-host' })
+  const view = await changed.json()
+  assert.equal(view.agents[0].connection, 'agent-host')
+  assert.equal(JSON.stringify(view).includes('legacy-secret'), false)
+  const restarted = await open()
+  assert.deepEqual(restarted.agents[0], { ...grok, enabled: true, connection: 'agent-host' })
+  assert.equal((await post(restarted.route, { ...patch, revision: view.revision, connection: 'acp' })).status, 200)
+  assert.deepEqual((await open()).agents[0], { ...grok, enabled: true, connection: 'acp' })
+})

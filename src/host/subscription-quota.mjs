@@ -14,7 +14,7 @@ export function createSubscriptionQuota(subprocess, ownerSignal, requestGrokBill
   function configure(startup) {
     if (isDeepStrictEqual(state?.startup, startup)) return
     state?.owner.abort()
-    state = startup && acpAgentBrand(startup.command) ? {
+    state = startup && (startup.connection === 'agent-host' || acpAgentBrand(startup.command)) ? {
       startup, owner: new AbortController(), windows: [], retryAt: 0,
     } : undefined
   }

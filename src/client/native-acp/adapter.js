@@ -2,6 +2,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { isAbsoluteWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
 import { acpDefaults } from './defaults.js'
 import { acpFailure, createAcpSession } from './session.js'
+import { watchSubscription } from '../web-subscriptions.js'
 import { acpRequest } from './transport.js'
 import { createAcpAccountQuota } from './account-quota.js'
 import { attachAcpHistory } from './history.js'
@@ -51,12 +52,16 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       ? infos.get(id)?.archived === true : archived.getSnapshot().includes(id)
   }
   function mark(id, unread) {
+    if (capabilities.getSnapshot()?.agentHost && infos.get(id)?.unread !== unread) {
+      void action(id, 'unread', { value: unread }).catch(() => refresh().catch(() => {}))
+    }
     receipts.set({ ...receipts.getSnapshot(), [id]: unread ? null : Date.parse(infos.get(id)?.updatedAt) || 0 })
   }
   function unreadIds() {
     const values = receipts.getSnapshot()
     return [...infos.keys()].filter(id => {
       const info = infos.get(id)
+      if (capabilities.getSnapshot()?.agentHost) return !isArchived(id) && !info.running && info.unread
       if (isArchived(id) || info.running || !Object.hasOwn(values, id)) return false
       return values[id] === null || (!info.blank && !checkingPrompts.has(info)
         && info.hasPrompts !== false && values[id] < Date.parse(info.updatedAt))
@@ -110,7 +115,9 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     workspaceList.set({ items: [...groups.values()], phase,
       state: catalogError ? 'error' : phase === 'pending' ? 'loading' : 'idle',
       error: catalogError, archivedSessionIds: rows.filter(row => isArchived(row.id)).map(row => row.id),
-      pinnedSessionIds: pinned.getSnapshot().filter(id => infos.has(id)) })
+      pinnedSessionIds: capabilities.getSnapshot()?.agentHost
+        ? rows.filter(row => infos.get(row.id).pinned).map(row => row.id)
+        : pinned.getSnapshot().filter(id => infos.has(id)) })
     list.set({ ids: rows.map(row => row.id), byId: Object.fromEntries(rows.map(row => [row.id, row])), phase, projectionsBySession: {} })
   }
 
@@ -379,15 +386,24 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     },
     archiveSession: id => setArchived(id, true),
     unarchiveSession: id => setArchived(id, false),
-    pinSession: async id => toggle(pinned, id, true),
-    unpinSession: async id => toggle(pinned, id, false),
+    pinSession: async id => capabilities.getSnapshot()?.agentHost ? action(id, 'pin', { value: true }) : toggle(pinned, id, true),
+    unpinSession: async id => capabilities.getSnapshot()?.agentHost ? action(id, 'pin', { value: false }) : toggle(pinned, id, false),
   }
   // 无活动会话时原生目录也能在别处变化，重新聚焦后立即核对。
   if (typeof window !== 'undefined') {
     const update = () => { if (document.visibilityState === 'visible') void refresh().catch(() => {}) }
     window.addEventListener('focus', update, { signal })
-    const timer = setInterval(update, 30000)
-    signal.addEventListener('abort', () => clearInterval(timer), { once: true })
+    if (agent.connection === 'agent-host') {
+      watchSubscription(open, 'acp', new URLSearchParams({ agentId: agent.id, catalog: '1' }), signal,
+        async () => {
+          // 不丢失正在拉清单时到达的另一端更新。
+          await refreshWork?.catch(() => {})
+          await refresh()
+        }, () => {})
+    } else {
+      const timer = setInterval(update, 30000)
+      signal.addEventListener('abort', () => clearInterval(timer), { once: true })
+    }
   }
   if (nativeWorkspaces) ctx.effect(() => nativeWorkspaces.list.subscribe(publish))
   return {
@@ -398,7 +414,8 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     async loadSession(id, requestSignal) {
       requestSignal?.throwIfAborted()
       if (!infos.has(id)) await waitForRead(refresh(), requestSignal)
-      if (!infos.has(id)) throw new Error('找不到 ACP 会话。')
+      if (!infos.has(id)) throw new Error(agent.connection === 'agent-host'
+        ? 'Grok 原生目录中没有该会话，旧版会话可切回 ACP 查看。' : '找不到 ACP 会话。')
     },
   }
 }

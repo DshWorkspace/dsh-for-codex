@@ -116,7 +116,7 @@
 
 在普通版或极简版的「设置 → ACP Agents → 添加 Agent」选择 Grok、Claude Code、Antigravity 或自定义。预设会填好名称、启动命令和参数，可以编辑后再添加。选择自定义会打开空表单。
 
-- **Grok** 使用 `grok`，在 DSH Host 运行用户的环境中安装并登录 Grok Build。 [Grok ACP 入口](https://docs.x.ai/build/cli/headless-scripting#acp)
+- **Grok** 使用 `grok`，在 DSH Host 运行用户的环境中安装并登录 Grok Build。新版 Grok 预设默认使用 Agent Host。 [Grok ACP 入口](https://docs.x.ai/build/cli/headless-scripting#acp)
 - **Claude Code** 使用 `claude-agent-acp`，在 Host 上安装适配器并按其说明配置认证。 [Claude Agent ACP 安装说明](https://github.com/agentclientprotocol/claude-agent-acp#standalone-executables)
 - **Antigravity** 使用 `agy acp`。在 DSH Host 上安装 Antigravity CLI 1.5.0 或更新版本。尚未登录时，以 Host 运行用户执行 `agy acp --login`。 [Antigravity ACP 说明](https://antigravity.google/docs/cli/acp/)
 
@@ -129,6 +129,14 @@ Grok、Claude Code 和 Antigravity 会话共用输入栏的额度圆环。可用
 同一 Profile 的 ACP 会话由本机服务托管。关掉页面、热更新插件或重启 DSH Web 时，已提交的轮次和队列会继续执行。离线期间的审批会等待你重新连接，Agent 自身的超时和撤销规则仍然有效。点击停止只取消当前会话的轮次。DSH Web 停机期间不会触发新计划。
 
 服务或 CLI 崩溃、系统关机或外层作业强制清理进程时，未完成的工作可能中断。重新连接后先核对原生历史，避免重复发送。若提示旧服务协议不兼容，使用兼容的插件处理剩余工作，待旧服务空闲退出后再切换。
+
+#### Grok 终端与网页同步
+
+安装 Grok Build 2 后，已有 Grok 来源可以在「设置 → ACP Agents → 编辑」打开「使用 Grok Agent Host」。原来的来源 ID、工作区偏好和 ACP 启动参数都会保留。等待进行中的工作结束，再按提示刷新页面。原生模式使用 Grok 自己的启动参数。遇到旧记录缺失或协议不兼容，可关闭这个开关切回 ACP。两种方式不会自动互相重试。
+
+终端和 DSH 需要使用同一台机器、同一个用户和相同的 Grok 数据目录。网页可跟随终端正在进行的回答、继续输入、停止当前轮次、处理待答请求。网页发出的消息进入 Grok 原生队列，置顶和未读标记也由 Grok 保存。外部终端退出可能中断它持有的工作。遇到连接中断，请先核对原会话再决定是否需要重新发送。
+
+DSH 管理的原生会话默认按规则询问，沿用可识别的 Grok 权限规则，工作区沙箱限制网络访问。终端中的会话保留原有执行环境。原生方式支持 stdio 和 HTTP MCP 配置。依赖 SSE、Grok 插件市场或反馈提交时可继续使用 ACP。已验证的环境为 Linux 上的 Grok Build 2.0.21。
 
 #### 在 ACP 会话里操作
 
@@ -144,7 +152,7 @@ Grok、Claude Code 和 Antigravity 会话共用输入栏的额度圆环。可用
 | 来源 | 额外入口和限制 |
 | --- | --- |
 | Antigravity | 支持模型和模式切换、运行中插话、分支、工具审查信息和套餐信息。浏览本机终端会话时，输入栏上方显示计划，会话面板显示仍在运行的后台命令。模型等待后台任务时会话保持进行中。进度随 CLI 写入记录更新，未必逐字同步。终端占用时保持只读，审批和停止操作留在原终端。退出终端会话后，打开输入栏模型菜单或使用 `/model` 即可连接原会话，在发送前选择模型。当前核对的版本没有声明原生改名和删除。侧栏检索标题和已加载的消息。 |
-| Grok | 支持原生历史搜索、计划模式、目标、问答和文件差异。会话面板可查看后台任务及可用的子 Agent。设置中可打开「Grok 插件」和「Grok MCP」，只读历史要先连接才可执行相应写操作。使用 `/feedback` 或回复评分按钮会打开反馈草稿，提交前会提示 Grok 可能附送的信息。 |
+| Grok（ACP） | 支持原生历史搜索、计划模式、目标、问答和文件差异。会话面板可查看后台任务及可用的子 Agent。设置中可打开「Grok 插件」和「Grok MCP」，只读历史要先连接才可执行相应写操作。使用 `/feedback` 或回复评分按钮会打开反馈草稿，提交前会提示 Grok 可能附送的信息。 |
 | Claude Code | 支持增量读取、搜索、归档、写入占用保护、子任务和表单。适配器提供的 `/plugin` 和 `/mcp` 受原生策略限制。默认协商 ACP v1 扩展，需要 v2 时可设置 `CLAUDE_AGENT_ACP_PROTOCOL=v2`。当前适配器仅在 v1 扩展中提供原生回退和目标控制，回退还要求该位置可回退。 |
 
 #### 给 Agent 提供 MCP 服务

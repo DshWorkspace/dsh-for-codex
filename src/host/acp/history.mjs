@@ -202,6 +202,12 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     transport.signal.throwIfAborted()
     record.capabilities = capabilities
     if (record.running || writing.has(record) || users.has(record)) return
+    if (capabilities.agentHost && readOnly && !record.transport) {
+      const log = await transport.read(record.info, signal)
+      if (!record.transport) record.applyHistory(transport, log)
+      keepRecent(record)
+      return
+    }
     const home = localHistory(transport, record, capabilities)
     if (home && record.transport === transport && !record.busy) {
       // 终端可在网页保持打开时接手。旧进程的 close 可能把缓存的摘要写回，不能对它执行关闭。

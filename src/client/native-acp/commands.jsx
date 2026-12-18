@@ -21,6 +21,7 @@ function directoryFor(session, t) {
     ...(command.input && { input: { hint: command.input.hint ?? '', attachments: true } }),
   }]))
   const add = (name, hint) => rows.set(name, { name, description: t(name + '.description'), ...(hint && { input: { hint } }) })
+  if (caps?.agentHost && rows.has('compact')) add('compact')
   if (caps?.grok) rows.set('feedback', { name: 'feedback', description: t('feedback'), input: { hint: '' } })
   add('status')
   add('export')
@@ -36,7 +37,7 @@ function SessionStatus({ session, t, ...props }) {
   const [showChanges, setShowChanges] = useState(false)
   const options = useSyncExternalStore(session.acpConfigOptions.subscribe, session.acpConfigOptions.getSnapshot)
   const { usage, tier, acpManagement } = useSyncExternalStore(session.subscribe, session.getSnapshot)
-  const grok = acpManagement?.grok && acpManagement.attached
+  const grok = (acpManagement?.grok || acpManagement?.agentHost) && acpManagement.attached
   useEffect(() => {
     if (!grok) return
     const owner = new AbortController()
@@ -71,6 +72,10 @@ async function execute(scope, session, line, attachments) {
   const [token] = line.trim().split(/\s+/)
   const args = line.slice(token.length).trim()
   const caps = session.getSnapshot().acpCapabilities
+  if (token === '/compact' && caps?.agentHost && !args) {
+    await session.manage({ operation: 'compact' })
+    return { ok: true }
+  }
   if (token === '/feedback' && caps?.grok) return openGrokFeedback(session, args)
   if (!args && (token === '/status' || token === '/export')) session.commandDialog.set(token.slice(1))
   else if (token === '/rename' && acpHistorySupport(caps).rename) {

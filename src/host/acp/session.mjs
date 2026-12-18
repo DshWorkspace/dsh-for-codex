@@ -14,9 +14,9 @@ function contentDigest(content) {
   return createHash('sha256').update(JSON.stringify(content)).digest('hex')
 }
 
-export function acpSessionInfo({ sessionId, cwd, title, updatedAt, archived, running, worktree, model, additionalDirectories, blank, firstPromptId }) {
+export function acpSessionInfo({ sessionId, cwd, title, updatedAt, archived, running, worktree, model, additionalDirectories, blank, firstPromptId, pinned, unread }) {
   const info = { sessionId, cwd }
-  for (const [key, value] of Object.entries({ title, updatedAt, archived, running, worktree, model, additionalDirectories, blank, firstPromptId })) {
+  for (const [key, value] of Object.entries({ title, updatedAt, archived, running, worktree, model, additionalDirectories, blank, firstPromptId, pinned, unread })) {
     if (value != null) info[key] = value
   }
   return info
@@ -29,6 +29,8 @@ export class AcpSession {
   created = false
   recoveryGeneration = 0
   capabilities = {}
+  nativeInputs
+  #native
   #queue = new AcpQueue()
   #commands
   #tier
@@ -60,19 +62,25 @@ export class AcpSession {
     return this.#running !== undefined
   }
 
-  get busy() { return this.running || this.#permissions.size > 0 }
+  get busy() {
+    return this.running || this.#permissions.size > 0
+      || Boolean(this.#native?.pending || this.#native?.queue.length || this.#native?.interactions.length)
+  }
 
   // 外部终端的只读历史也可显示运行中。只有本连接收到的实时任务需要保留进程。
   get hasBackgroundTasks() {
-    return Boolean(this.transport && liveTasks(this.capabilities, this.#log).length)
+    return Boolean(this.#native?.tasks.length || this.transport && liveTasks(this.capabilities, this.#log).length)
   }
 
-  get hasQueue() { return this.#queue.items.length > 0 }
+  get hasQueue() { return Boolean(this.#native?.queue.length) || this.#queue.items.length > 0 }
 
   get revision() { return this.#revision }
 
   /** 计划可能在原生回放替换日志后才恢复。只保留根轮次能确认的最终结论。 */
-  scheduledResult(requestId) { return this.#scheduledResults.get(requestId) }
+  scheduledResult(requestId) {
+    if (this.#native?.pending?.requestId === requestId) return 'pending'
+    return this.#scheduledResults.get(requestId)
+  }
 
   #rememberDelivery() {
     const { entry, start } = this.#running
@@ -87,6 +95,7 @@ export class AcpSession {
   releaseHistory() {
     if (this.transport || this.busy || this.#opening || this.#listeners.size || this.#queue.items.length) return
     this.#log = []
+    this.nativeInputs?.clear()
     this.#observedTasks = undefined
     this.#configOptions = []
     this.#commands = undefined
@@ -97,16 +106,18 @@ export class AcpSession {
 
   get snapshot() {
     // Grok 不会回传当前审批策略。单独附加请求值，避免模型目录更新覆盖它。
-    const configOptions = this.capabilities.grok && ['idle', 'running'].includes(this.#status)
+    const configOptions = (this.capabilities.grok || this.capabilities.agentHost) && ['idle', 'running'].includes(this.#status)
       ? [...this.#configOptions, { ...grokApproval, currentValue: this.#requestedApproval,
         defaultOnly: !this.capabilities.grokSessionApproval }]
       : this.#configOptions
     return {
       info: this.info, status: this.#status, revision: this.#revision, log: this.#log,
       capabilities: this.capabilities, commands: this.#commands ?? this.capabilities.commands ?? [],
-      acpManagement: acpManagement(this.capabilities, this.#log, Boolean(this.transport), this.#observedTasks), tier: this.#tier,
-      queue: this.#queue.items, queuePaused: this.#queue.paused,
-      permissions: Array.from(this.#permissions.values(), ({ view }) => view),
+      acpManagement: this.#native ? { attached: true, agentHost: true, tasks: this.#native.tasks }
+        : acpManagement(this.capabilities, this.#log, Boolean(this.transport), this.#observedTasks),
+      tier: this.#tier,
+      queue: this.#native?.queue ?? this.#queue.items, queuePaused: this.#native ? false : this.#queue.paused,
+      permissions: this.#native?.interactions.map(item => item.view) ?? Array.from(this.#permissions.values(), ({ view }) => view),
       configOptions, acceptedRequestIds: Array.from(this.#receipts.keys()),
       ...(this.#error && { error: this.#error }),
     }
@@ -122,11 +133,12 @@ export class AcpSession {
     for (const listener of this.#listeners) listener()
   }
 
-  #setInfo({ title = this.info.title, updatedAt, archived, running, model, worktree }) {
+  #setInfo({ title = this.info.title, updatedAt, archived, running, model, worktree, unread, pinned }) {
     const incomingTime = Date.parse(updatedAt)
     // 原生目录可能晚于会话流写入，仅采纳至少同样新的时间。
     if (Number.isNaN(incomingTime) || incomingTime < Date.parse(this.info.updatedAt)) updatedAt = this.info.updatedAt
     const info = acpSessionInfo({ ...this.info, title, updatedAt, archived: archived ?? this.info.archived,
+      unread: unread ?? this.info.unread, pinned: pinned ?? this.info.pinned,
       running: running ?? this.info.running, model: model ?? this.info.model, worktree: worktree ?? this.info.worktree })
     if (Object.keys({ ...info, ...this.info }).every(key => info[key] === this.info[key])) return false
     this.info = info
@@ -163,6 +175,8 @@ export class AcpSession {
       this.#queue.paused = true
       this.cancelPermissions(false)
     }
+    this.#native?.close()
+    this.#native = undefined
     this.transport = undefined
     this.#requestedApproval = undefined
     this.#status = archived ? 'idle' : 'opening'
@@ -223,6 +237,21 @@ export class AcpSession {
       transport.signal.throwIfAborted()
       const { sessionId, cwd } = this.info
       this.capabilities = capabilities
+      if (capabilities.agentHost) {
+        this.nativeInputs ??= new Map()
+        const response = await transport.attach(this)
+        if (transport.signal.aborted || this.transport !== transport) {
+          response.live.close()
+          throw new AcpHostError('Grok 会话连接已变更。', 409)
+        }
+        this.#log = response.log
+        this.#requestedApproval = response.approval
+        this.#native = response.live
+        this.info = { ...this.info, blank: response.log.length ? false : this.info.blank }
+        this.#ready(response, capabilities)
+        response.live.start()
+        return
+      }
       const { additionalDirectories } = this.info
       const input = { sessionId, cwd, mcpServers: transport.mcpServers?.(capabilities) ?? [], ...(additionalDirectories && { additionalDirectories }),
         ...(capabilities.grok && { _meta: { askUserQuestion: true } }) }
@@ -254,6 +283,42 @@ export class AcpSession {
       throw failure
     }
   }
+
+  // 原生流已经包含两端输入。只在回显时建立轮次，不在网页提交时再插一行。
+  nativeEntry(entry) {
+    if (entry.kind === 'prompt') {
+      this.info = { ...this.info, blank: false }
+      if (this.#running) {
+        this.#running.entry = entry
+        this.#running.start = this.#log.length
+      }
+    }
+    this.#log.push(entry)
+    this.#recordActivity(entry.time)
+    this.#publish()
+  }
+
+  nativeAnchor(head) {
+    const index = this.#log.findLastIndex(item => item.kind === 'prompt')
+    if (index < 0 || this.#log[index].requestId !== head.requestId) return
+    this.#log = this.#log.slice()
+    this.#log[index] = { ...this.#log[index], before: head.before, nativeTurn: head.nativeTurn }
+    // 历史流以末项对象判断可否追加，修改已发布轮次须发完整快照。
+    this.#log[this.#log.length - 1] = { ...this.#log.at(-1) }
+    this.#publish()
+  }
+
+  nativePreview(log) {
+    this.#log = log
+    this.#publish()
+  }
+
+  nativeChanged() {
+    this.#publish()
+    this.#onTurnEnded()
+  }
+
+  get nativeSession() { return this.#native }
 
   applyOptions(transport, response) {
     if (transport.signal.aborted || this.transport) return
@@ -300,12 +365,15 @@ export class AcpSession {
       if (['running', 'requires_action'].includes(update.state) && !this.#running) {
         this.#running = { cancelling: false }
         this.#status = 'running'
+        if (this.#native) this.info = { ...this.info, running: true }
       }
     }
     if (!replay || infoChanged) this.#publish()
   }
 
   #unavailable(message) {
+    this.#native?.close()
+    this.#native = undefined
     this.transport = undefined
     this.#requestedApproval = undefined
     this.#queue.paused = true
@@ -346,7 +414,21 @@ export class AcpSession {
     if (!['idle', 'running'].includes(this.#status)) throw new AcpHostError('当前 ACP 会话尚未就绪。', 409)
     this.transport.signal.throwIfAborted()
     const entry = { requestId, content, ...(mode === 'scheduled' && { scheduled: true }) }
-    if (mode === 'steer') {
+    if (this.#native) {
+      const digest = contentDigest(submitted)
+      const pending = this.#steering.get(requestId)
+      if (pending) {
+        if (pending.digest !== digest) throw new AcpHostError('Grok 提交 ID 冲突。', 409)
+        return pending.promise
+      }
+      if (this.nativeInputs.has(requestId) || this.#log.some(item => item.requestId === requestId)) {
+        throw new AcpHostError('Grok 已收到或可能已收到此消息，请核对会话。', 409)
+      }
+      const promise = this.#native.send(entry, mode === 'steer')
+      this.#steering.set(requestId, { digest, promise })
+      try { await promise } finally { this.#steering.delete(requestId) }
+      this.#confirmPrompt({ entry })
+    } else if (mode === 'steer') {
       const pending = this.#steering.get(requestId)
       if (pending) {
         if (pending.digest !== contentDigest(submitted)) throw new AcpHostError('ACP 插话 ID 已经用于不同内容。', 409)
@@ -367,6 +449,7 @@ export class AcpSession {
   #confirmPrompt(running) {
     const entry = running?.entry
     if (!this.created || this.info.firstPromptId || !entry || entry.scheduled || entry.goal) return false
+    if (this.#native && !this.nativeInputs.has(entry.requestId)) return false
     this.info = { ...this.info, firstPromptId: entry.requestId }
     return true
   }
@@ -395,7 +478,8 @@ export class AcpSession {
 
   #finish(running, result) {
     if (this.#running !== running) return
-    if (!result.error && !result.rejected) this.#confirmPrompt(running)
+    if (!this.#native && !result.error && !result.rejected) this.#confirmPrompt(running)
+    if (this.#native) this.info = { ...this.info, running: false }
     this.#appendTurnActivity({ kind: 'done', ...result })
     this.#rememberDelivery()
     this.#running = undefined
@@ -455,6 +539,7 @@ export class AcpSession {
   }
 
   async changeQueue(id, action, prepare) {
+    if (this.#native) return this.#native.changeQueue(id, action)
     if (action?.kind === 'resume') this.#queue.paused = false
     else await this.#queue.change(this, id, action, prepare)
     if (!this.running && !this.#queue.paused && this.#queue.waiting.length) this.#start(this.#queue.waiting.shift())
@@ -484,6 +569,11 @@ export class AcpSession {
   }
 
   settlePermission(requestId, optionId, answer) {
+    if (this.#native) {
+      const item = this.#native.interactions.find(item => item.view.requestId === requestId)
+      if (!item) throw new AcpHostError('Grok 审批已结束。', 409)
+      return item.answer(optionId, answer)
+    }
     const pending = this.#permissions.get(requestId)
     if (!pending) throw new AcpHostError('ACP 审批已结束。', 404)
     pending.settle(pending.answer(optionId, answer))
@@ -502,6 +592,7 @@ export class AcpSession {
   }
 
   async cancel() {
+    if (this.#native) return this.#native.cancel()
     const running = this.#running
     if (!this.transport && this.#status === 'running') throw new AcpHostError('此轮正在终端运行，请在终端停止。', 409)
     if ((!running && !this.#permissions.size) || running?.cancelling) return
@@ -546,6 +637,14 @@ export class AcpSession {
 
   async #configure(transport, configId, value) {
     if (!transport || this.transport !== transport) throw new AcpHostError('ACP Agent 连接已断开。', 503)
+    if (this.#native) {
+      const response = await this.#native.configure(configId, value)
+      if (this.transport !== transport) return
+      if (configId === grokApproval.id) this.#requestedApproval = value
+      this.#configOptions = response.configOptions
+      this.#publish()
+      return
+    }
     if (this.capabilities.grok && configId === grokApproval.id) {
       await requestGrokApproval(transport, this.info.sessionId, value)
       if (this.transport === transport) {

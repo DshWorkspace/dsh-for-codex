@@ -1,0 +1,179 @@
+import { randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { AcpHostError } from '../transport.mjs'
+import { grokApproval } from '../grok-approval.mjs'
+import { grokDaemons } from './daemon.mjs'
+import { grokHistory } from './history.mjs'
+import { attachGrok } from './live.mjs'
+import { readPolicy, setApproval } from './permissions.mjs'
+
+const modes = ['default', 'ask', 'plan']
+const unavailable = () => new AcpHostError('Grok Agent Host 不支持此操作。', 409)
+
+function options(catalog, live) {
+  const options = [{ id: 'mode', name: 'Mode', category: 'mode', type: 'select', currentValue: modes[live.mode - 1],
+    options: modes.map(value => ({ value, name: value === 'default' ? 'Agent' : value[0].toUpperCase() + value.slice(1) })) }]
+  if (catalog.models?.length) {
+    options.unshift({ id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: live.model,
+      options: catalog.models.map(model => ({ value: model.modelId, name: model.displayName || model.modelId })) })
+    const model = catalog.models.find(model => model.modelId === live.model)
+    const effort = model?.parameters?.find(item => /^(reasoning[_-]?effort|thinking|effort)$/iu.test(item.id))
+    if (effort?.options?.length) options.push({ id: effort.id, name: effort.displayName, category: 'thought_level',
+      type: 'select', currentValue: live.parameters.find(p => p.id === effort.id)?.value,
+      options: effort.options.map(item => ({ value: item.value, name: item.displayName || item.value })) })
+  }
+  return options
+}
+
+function serverConfig(server) {
+  const { name, command, args, env, url, headers } = server
+  const fields = entries => Object.fromEntries(entries.map(({ name, value }) => [name, value]))
+  if (server.type === 'sse') throw new AcpHostError('Grok Agent Host 不支持此 SSE 服务，请使用 ACP。', 409)
+  return command ? { name, stdio: { command, args, env: fields(env) } } : { name, http: { url, headers: fields(headers) } }
+}
+
+/** 与独立服务共享来源、生命周期和客户端契约。所有原生请求都限定为本机已核对的会话操作。 */
+export function openGrokTransport(subprocess, config, owner, directoryChanged) {
+  const lifetime = new AbortController()
+  const signal = AbortSignal.any([owner, lifetime.signal])
+  const close = error => lifetime.abort(error)
+  const instances = new Map()
+  const clientInstanceId = randomUUID()
+  const configured = new Map()
+  const home = config.env.GROK_HOME || join(config.env.HOME || homedir(), '.grok')
+  let hosts, policy, catalog
+  function changed(peer, row) {
+    if (signal.aborted) return
+    if (hosts?.main.closed) return close(new AcpHostError('Grok Agent Host 已断开。', 503))
+    const live = instances.get(row?.sessionId)
+    if (live && live.peer === peer && row.queueRevision !== live.queueRevision) {
+      live.queueRevision = row.queueRevision
+      void live.refreshQueue().catch(() => {})
+    }
+    directoryChanged()
+  }
+  async function initialize() {
+    policy = await readPolicy(home)
+    hosts = await grokDaemons(subprocess, config, signal, changed)
+    const { main } = hosts
+    await main.call('RegisterAgentHostClient', { clientInstanceId })
+    catalog = await main.call('ListModels', {})
+    return { agentHost: true, loadSession: true, steering: true, grokSessionApproval: true,
+      sessionCapabilities: { list: {}, resume: {}, close: {}, title: {}, delete: {}, archive: {}, fork: {}, additionalDirectories: {} },
+      promptCapabilities: { image: true, embeddedContext: true } }
+  }
+  const ready = initialize().catch(error => {
+    const reason = error instanceof AcpHostError ? error : new AcpHostError('Grok Agent Host 初始化失败，请核对登录和运行配置。', 503)
+    close(reason)
+    throw reason
+  })
+  async function setup(sessionId, peer, value, resuming = false) {
+    const params = { sessionId, clientInstanceId }
+    if (config.mcpServers?.length) {
+      const result = await peer.call('PushAgentHostSessionMcpServers', { ...params, servers: config.mcpServers.map(serverConfig) })
+      if (!result.accepted) throw new AcpHostError('Grok 未确认 MCP 配置。', 409)
+    }
+    await setApproval(peer, sessionId, clientInstanceId, policy, value ?? policy.initial, resuming)
+    configured.set(sessionId, value ?? policy.initial)
+  }
+
+  async function create({ cwd, additionalDirectories = [] }, defaults) {
+    const sessionId = randomUUID()
+    const sessionOptions = { workspacePaths: [cwd, ...additionalDirectories] }
+    await hosts.main.call('CreateSession', { sessionId, sessionOptions, local: {}, clientInstanceId })
+    await setup(sessionId, hosts.main, defaults?.[grokApproval.id])
+    return { sessionId }
+  }
+  async function read(info, stop) {
+    await ready
+    const { sessionId, cwd } = info
+    const { peer } = await hosts.locate(sessionId, cwd)
+    const { checkpoint } = await peer.call('ReadSession', { sessionId }, stop)
+    if (!checkpoint?.conversationState) throw unavailable()
+    return grokHistory(peer, sessionId, checkpoint.conversationState, undefined, stop)
+  }
+  async function attach(record) {
+    const { sessionId, cwd } = record.info
+    const { peer, row } = await hosts.locate(sessionId, cwd)
+    const own = peer === hosts.main && (configured.has(sessionId) || hosts.managed && !row.runningTurnId)
+    const client = own ? clientInstanceId : undefined
+    const verify = async () => {
+      const current = await hosts.locate(sessionId, cwd)
+      if (current.peer !== peer) {
+        const error = new AcpHostError('Grok 会话已转移，请重新连接后核对。', 409)
+        record.disconnect(error)
+        throw error
+      }
+      if (own && !configured.has(sessionId)) await setup(sessionId, peer, undefined, true)
+    }
+    const { state, log, live } = await attachGrok(record, peer, signal, client, verify, record.nativeInputs)
+    live.mode = { AGENT_MODE_AGENT: 1, AGENT_MODE_ASK: 2, AGENT_MODE_PLAN: 3 }[state.mode]
+    live.model = row.requestedModel?.modelId || row.modelId || catalog.defaultModelId
+    live.parameters = row.requestedModel?.parameters ?? []
+    live.configure = async (configId, value) => {
+      const option = options(catalog, live).find(item => item.id === configId)
+      if (configId === grokApproval.id) {
+        if (own && !configured.has(sessionId)) await setup(sessionId, peer, value, true)
+        else {
+          await setApproval(peer, sessionId, client, policy, value)
+          if (own) configured.set(sessionId, value)
+        }
+      } else {
+        if (!option?.options.some(item => item.value === value)) throw unavailable()
+        if (configId === 'mode') live.mode = modes.indexOf(value) + 1
+        else {
+          const modelId = configId === 'model' ? value : live.model
+          const parameters = configId === 'model' ? [] : [...live.parameters.filter(p => p.id !== configId), { id: configId, value }]
+          await peer.call('SetSessionModel', { sessionId, requestedModel: { modelId, parameters } })
+          live.parameters = parameters
+          live.model = modelId
+        }
+      }
+      return { configOptions: options(catalog, live) }
+    }
+    instances.get(sessionId)?.close()
+    instances.set(sessionId, live)
+    live.signal.addEventListener('abort', () => {
+      if (instances.get(sessionId) === live) instances.delete(sessionId)
+    }, { once: true })
+    return { live, log, approval: own ? configured.get(sessionId) : undefined, configOptions: options(catalog, live),
+      availableCommands: peer.localLoop ? [{ name: 'compact' }] : [] }
+  }
+
+  async function request(method, params, { cancellationSignal } = {}) {
+    await ready
+    const { sessionId, cwd, title } = params
+    if (method === 'session/list') return { sessions: await hosts.list(cwd, cancellationSignal) }
+    if (method === 'session/close') {
+      const live = instances.get(sessionId)
+      live?.close()
+      instances.delete(sessionId)
+      if (live?.clientInstanceId && hosts.managed && !live.pending) {
+        configured.delete(sessionId)
+        await live.peer.call('UnloadSession', { sessionId }).catch(() => {})
+      }
+      return {}
+    }
+    const { peer } = await hosts.locate(sessionId, cwd)
+    switch (method) {
+      case 'session/set_title': return peer.call('SetSessionTitle', { sessionId, title })
+      case 'session/archive':
+      case 'session/unarchive': return peer.call('SetSessionArchived', { sessionId, archived: method === 'session/archive' })
+      case 'session/delete': {
+        const result = await peer.call('DeleteSession', { sessionId })
+        configured.delete(sessionId)
+        return result
+      }
+      case 'session/pin': return peer.call('SetSessionPinned', { sessionId, pinned: params.value })
+      case 'session/unread': return peer.call('SetSessionUnread', { sessionId, unread: params.value })
+      case 'session/fork': return peer.call('ForkSession', { sessionId, baseHistoryBlobId: params.baseHistoryBlobId,
+        throughTurnId: params.throughTurnId, forkSessionId: randomUUID() })
+      case '_session/rewind':
+        await peer.call('RewindSession', { sessionId, baseHistoryBlobId: params.cursorId })
+        return { rewound: true }
+      default: throw unavailable()
+    }
+  }
+  return { ready, signal, close, attach, create, read, agent: { request }, mcpServers: () => [] }
+}

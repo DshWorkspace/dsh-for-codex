@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import pkg from '../../../package.json' with { type: 'json' }
 
 // 握手协议独立于插件发行版本。服务代码相异但协议相同的实例仍能收尾。
-export const protocol = 1
+export const protocol = 2
 export const identity = 'dsh-acp'
 export const transportOptions = {
   // 只协商预共享密钥套件，双方持有同一 Profile 的随机密钥才能完成握手。
@@ -26,7 +26,7 @@ export function serviceBuild() {
     // 本地重新打包允许沿用原版本号。按实际执行代码识别需要换代的服务。
     const hash = createHash('sha256').update(JSON.stringify([pkg.version, pkg.dependencies]))
     const dir = new URL('./', import.meta.url)
-    const files = (await readdir(dir)).filter(file => file.endsWith('.mjs')).sort()
+    const files = (await readdir(dir, { recursive: true })).filter(file => file.endsWith('.mjs')).sort()
     files.push('../acp-settings.mjs', '../acp-configuration.mjs', '../subscription-quota.mjs', '../subscription-quota-providers.mjs',
       '../../shared/acp-history.js', '../../shared/acp-presets.js', '../../shared/acp-files.js')
     for (const content of await Promise.all(files.map(file => readFile(new URL(file, dir))))) hash.update(content)

@@ -11,7 +11,7 @@ export function acpHistorySupport(capabilities = {}) {
     delete: Boolean(grok || methods?.delete),
     archive: Boolean(methods?.archive || air.includes('sessionArchive')),
     fork: Boolean(grok || methods?.fork),
-    rewind: Boolean(grok || (!capabilities.v2 && air.includes('sessionRewind'))),
+    rewind: Boolean(capabilities.agentHost || grok || (!capabilities.v2 && air.includes('sessionRewind'))),
   }
 }
 
@@ -84,6 +84,13 @@ export function createAcpTurnIndex() {
         if (id) current.userId = id
         if (Number.isSafeInteger(marker) && marker >= 0) current.promptIndex = marker
         if (entry.kind === 'prompt') {
+          if (entry.nativeTurn) current.fork = { throughTurnId: entry.nativeTurn }
+          if (entry.before) {
+            current.rewind = { cursorId: entry.before }
+            // 原生运行 ID 只在当前 daemon 有效。下一条输入的历史引用才是持久的上一轮末尾。
+            const previous = turns[current.index - 1]
+            if (previous) previous.fork = { baseHistoryBlobId: entry.before }
+          }
           current.sent = true
           current.content = entry.content ?? []
         } else if (!current.sent && update.content) {

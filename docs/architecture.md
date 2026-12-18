@@ -52,6 +52,12 @@ Web 模式菜单和地址使用同一个入口解析。单个 ACP 模式按配�
 
 安装支持注册 API 的 `dsh-search-everywhere` 后，聚合页通过可选的 `searchEverywhere.register` 注册目录来源说明、按工作区新建和跨来源模型。全局搜索按控制器的实际目录更新，覆盖 Agents 隐藏和已归档的主会话。当前来源继续使用输入栏模型。跨来源先通过显式 preset 打开目标工作区的草稿，等待绑定可用并重查选择后才应用模型。ACP 尚未公布选项时仅提供显式新建后选模型的入口。详见[聚合搜索与工作区偏好](superpowers/specs/2026-12-16-aggregate-search-and-workspace-preferences-design.md)。
 
+### Grok Agent Host
+
+[Grok 原生接入](superpowers/specs/2026-12-18-grok-agent-host-design.md)在现有独立服务里按来源选择连接方式。`connection: agent-host` 通过 Grok 本机 daemon 读写原生会话。未指定时保持 ACP。共用现有来源 ID、网页模式、工作区、队列展示、订阅、审批和计划投递。更换连接方式等在途任务收尾，禁止失败后切换协议重发。独立服务协议 2 防止旧版服务把原生配置当作 stdio 命令执行。
+
+Grok CLI 定位运行时。目录订阅从多个 daemon 合并同一条历史，按实际持有者选择会话。终端持有的会话直接附着，DSH 只撤销自己的订阅。原生会话先按历史快照中有序的内容引用分页读取，再处理实时输入、工具、交互、队列和轮次状态。Grok 的消息回显决定聊天条目，原始 messageId 用于提交去重，turnId 用于停止，持久化历史位置用于分支与对话回退。浏览器只取得已有会话投影和可用操作。
+
 ### ACP 来源
 
 ACP 的发送进度由 DSH 输入栏负责。空闲会话等待 Host 受理时保持空闲，受理回执或运行快照到达后才进入运行状态。向已在运行的轮次追加消息时仍可停止原轮次。

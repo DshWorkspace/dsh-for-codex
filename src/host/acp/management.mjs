@@ -3,6 +3,7 @@ import { join, relative } from 'node:path'
 import { readWorktreeOptions, requireWorktreeDestination, resolveWorktreeCwd, validateWorktreeSelection } from '../git-worktrees.mjs'
 import { grokRequest } from './extensions.mjs'
 import { submitGrokFeedback } from './feedback.mjs'
+import { manageGrokHost } from './grok/management.mjs'
 import { liveTasks, manageTasks } from './managed-tasks.mjs'
 import { AcpHostError } from './transport.mjs'
 
@@ -140,6 +141,7 @@ async function worktrees(request, cwd, input, signal) {
 export async function manageAcpSession(record, input, signal) {
   const { info: { sessionId, cwd }, transport, capabilities } = record
   signal?.throwIfAborted()
+  if (record.nativeSession && input?.operation !== 'worktrees') return manageGrokHost(record, input, signal)
   if (['tasks', 'inspect', 'message', 'stop'].includes(input?.operation)) return manageTasks(record, input, signal)
   const request = (method, params) => grokRequest(transport, method, params, signal)
   if (input?.operation === 'worktrees') return worktrees(capabilities.grok ? request : undefined, cwd, input, signal)

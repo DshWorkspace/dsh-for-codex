@@ -1,0 +1,59 @@
+/** 实时事件和落盘步骤共用相同的消息、工具和文件差异映射。仅投影可显示字段。 */
+export function userEntry(message, time, submitted) {
+  const { text, messageId, selectedContext, turnSteer } = message
+  const content = submitted ?? [
+    ...(text ? [{ type: 'text', text }] : []),
+    ...(selectedContext?.selectedImages ?? []).map(({ data, mimeType }) => data
+      ? { type: 'image', data, mimeType } : { type: 'text', text: '[图片]' }),
+    ...(selectedContext?.files ?? []).map(file => ({ type: 'text', text: file.path })),
+  ]
+  return { kind: turnSteer ? 'steer' : 'prompt', time: Number(message.startedAtMs) || time, requestId: messageId, content }
+}
+
+export function toolUpdate(call, done, callId) {
+  const field = Object.keys(call).find(key => key.endsWith('ToolCall'))
+  const name = field?.slice(0, -8) || 'Grok'
+  const { args = {}, result = {} } = call[field] ?? {}
+  const { command, path, query, pattern, description } = args
+  const todos = name === 'updateTodos' && done && args.todos?.map(item => ({
+    id: item.id, content: item.content, status: typeof item.status === 'number'
+      ? ['pending', 'pending', 'in_progress', 'completed', 'cancelled'][item.status]
+      : item.status?.replace('TODO_STATUS_', '').toLowerCase(),
+  }))
+  const success = result.success
+  const failure = Object.keys(result).some(key => /denied|reject|error|fail|timeout|notfound/i.test(key))
+  const content = []
+  if (success && name === 'edit') {
+    content.push({ type: 'diff', path: success.path || path, oldText: success.beforeFullFileContent,
+      newText: success.afterFullFileContent })
+  }
+  const output = success?.interleavedOutput || success?.content || [success?.stdout, success?.stderr].filter(Boolean).join('\n')
+    || Object.values(result).find(value => value?.error)?.error
+  const kind = { shell: 'execute', edit: 'edit', read: 'read', delete: 'delete', glob: 'search', grep: 'search' }[name] ?? 'other'
+  return { sessionUpdate: done ? 'tool_call_update' : 'tool_call', toolCallId: call.toolCallId || callId,
+    title: command || description || [name, path || pattern || query].filter(Boolean).join(' '), kind,
+    rawInput: { command, path, query, pattern, description }, content, rawOutput: output,
+    ...(todos && { todos, merge: args.merge }),
+    status: !done ? 'in_progress' : failure ? 'failed' : 'completed' }
+}
+
+export function stepEntry(update, time) {
+  const { textDelta, thinkingDelta, toolCallStarted, toolCallCompleted, summaryStarted, summaryCompleted } = update
+  let value
+  if (textDelta || thinkingDelta) {
+    value = { sessionUpdate: thinkingDelta ? 'agent_thought_chunk' : 'agent_message_chunk',
+      content: { type: 'text', text: (textDelta ?? thinkingDelta).text } }
+  } else if (toolCallStarted || toolCallCompleted) {
+    const { toolCall, callId } = toolCallCompleted ?? toolCallStarted
+    if (toolCall) value = toolUpdate(toolCall, Boolean(toolCallCompleted), callId)
+  } else if (summaryStarted || summaryCompleted) {
+    value = { sessionUpdate: summaryStarted ? 'auto_compact_started' : 'auto_compact_completed' }
+  }
+  if (value) return { kind: 'update', update: value, time: Number(update.messageStartedAtMs) || time }
+}
+
+export function stopReason(status = '') {
+  if (/INTERRUPT|CANCEL|ABORT/u.test(status)) return 'cancelled'
+  if (/FAIL|ERROR/u.test(status)) return 'error'
+  return 'end_turn'
+}

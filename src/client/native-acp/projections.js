@@ -12,7 +12,7 @@ export function createAcpProjections() {
   let goal
   let usage
   let goalRevision = 0
-  return ({ queue = [], log }, attachments, from) => {
+  return ({ queue = [], log, capabilities }, attachments, from) => {
     for (let index = from; index < log.length; index++) {
       const entry = log[index]
       const update = entry.update
@@ -32,6 +32,14 @@ export function createAcpProjections() {
           break
         case 'turn_completed':
           if (update.usage) usage = update.usage
+          break
+        case 'tool_call_update':
+          if (capabilities?.agentHost && update.todos) {
+            const previous = update.merge ? plans.get('plan') ?? [] : []
+            const tasks = new Map(previous.map(row => [row.id, row]))
+            for (const row of update.todos) tasks.set(row.id, row)
+            plans.set('plan', [...tasks.values()].filter(row => row.status !== 'cancelled'))
+          }
           break
         case 'plan':
           plans.set('plan', update.entries)

@@ -68,6 +68,10 @@ const searchBatch = 6
 async function savedMessages(transport, info, record, signal) {
   let cache = searchCaches.get(transport)
   if (!cache) searchCaches.set(transport, cache = { entries: new Map(), size: 0 })
+  if (transport.read) {
+    const log = await transport.read(info, signal)
+    return loadedMessages({ snapshot: { log } })
+  }
   const revision = record?.revision
   const key = info.sessionId
   const previous = cache.entries.get(key)
@@ -142,7 +146,7 @@ export async function searchHistory(transport, catalog, records, request, signal
     if (items.has(sessionId) || !matchesFilter(info)) continue
     const match = contains(info.title) ? info.title : loadedMessages(records.get(sessionId)).find(contains)
     if (match) add(info, match)
-    else if (air?.includes('sessionTranscriptText')) missing.push(info)
+    else if (transport.read || air?.includes('sessionTranscriptText')) missing.push(info)
   }
   // AIR 每次只能读取一条会话。分批按目录顺序收集，已满足结果上限就不再启动下一批。
   let failure, completed = 0

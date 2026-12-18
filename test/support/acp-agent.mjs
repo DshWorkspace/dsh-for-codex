@@ -207,8 +207,8 @@ export function acpRequests(t, routes, owner) {
     assert.equal(response.status, status)
     return response.json()
   }
-  async function watch(sessionId, agentId = 'fixture', signal = owner.signal, delta = false) {
-    const response = await fetch('watch', { agentId, sessionId, cwd, ...(delta && { delta: 1 }) }, { signal })
+  async function watch(sessionId, agentId = 'fixture', signal = owner.signal, delta = false, directory = cwd) {
+    const response = await fetch('watch', { agentId, sessionId, cwd: directory, ...(delta && { delta: 1 }) }, { signal })
     assert.equal(response.status, 200)
     assert.match(response.headers.get('content-type'), /^text\/event-stream/)
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()

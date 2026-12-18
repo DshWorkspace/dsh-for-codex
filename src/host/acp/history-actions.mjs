@@ -25,6 +25,13 @@ async function fork(transport, capabilities, record, body, signal) {
     }, signal)
     return { sessionId: response.newSessionId, cwd: response.newCwd ?? cwd }
   }
+  if (capabilities.agentHost && target && body.turn === body.turnCount - 1) {
+    if (record.busy || record.info.running) changed()
+    const log = await transport.read(record.info, signal)
+    const latest = acpHistoryTurns(log, capabilities)
+    if (latest.length !== body.turnCount || !isDeepStrictEqual(latest.at(-1)?.fork, target)) changed()
+    return { sessionId: (await transport.agent.request('session/fork', { sessionId, cwd })).sessionId, cwd }
+  }
   const anchor = target?.messageId ? {
     _meta: { jetbrains: { air: { fork: { version: 1, messageId: target.messageId } } } },
   } : target

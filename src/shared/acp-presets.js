@@ -1,5 +1,5 @@
 export const acpAgentPresets = [
-  { id: 'grok', name: 'Grok', command: 'grok', args: ['--no-auto-update', 'agent', '--no-leader', 'stdio'], help: 'grokHelp' },
+  { id: 'grok', name: 'Grok', connection: 'agent-host', command: 'grok', args: ['--no-auto-update', 'agent', '--no-leader', 'stdio'], help: 'grokHelp' },
   { id: 'claude', name: 'Claude Code', command: 'claude-agent-acp', args: [], help: 'claudeHelp' },
   { id: 'antigravity', name: 'Antigravity', command: 'agy', args: ['acp'], help: 'antigravityHelp' },
 ]

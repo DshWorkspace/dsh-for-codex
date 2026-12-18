@@ -65,7 +65,7 @@ async function serve(profile, location) {
     if (isDeepStrictEqual(next, draining)) return
     draining = next
     for (const stream of observers) stream.write(JSON.stringify(next) + '\n')
-  })
+  }, location.id)
   const routes = new Map(runtime.routes.map(route => [route.path, route]))
 
   function idle() {

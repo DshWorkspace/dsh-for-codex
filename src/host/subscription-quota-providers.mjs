@@ -62,14 +62,14 @@ function leaderArgs(args) {
 
 async function readGrok(subprocess, startup, signal, requestBilling) {
   try {
-    return grokWindows(await requestBilling(signal))
+    if (startup.connection !== 'agent-host') return grokWindows(await requestBilling(signal))
   } catch (error) {
     if (error.code === -32000 || unavailable(error.message)) return []
     // 旧的 Agent 可能只通过后台服务的 CLI 命令公开这一份额度。
     if (error.code !== -32601) throw error
   }
   const stdout = await readCommand(subprocess, startup.env, signal,
-    [startup.command, '--no-auto-update', 'usage', '--json', ...leaderArgs(startup.args)])
+    [startup.command, '--no-auto-update', 'usage', '--json', ...leaderArgs(startup.connection === 'agent-host' ? [] : startup.args)])
   return stdout && !unavailable(stdout) ? grokWindows(JSON.parse(stdout)) : []
 }
 
@@ -140,7 +140,7 @@ export function acpQuotaWindows(status) {
 }
 
 export async function readSubscriptionQuota(subprocess, startup, signal, requestGrokBilling, readAcpQuota) {
-  switch (acpAgentBrand(startup.command)) {
+  switch (startup.connection === 'agent-host' ? 'grok' : acpAgentBrand(startup.command)) {
     case 'grok': return readGrok(subprocess, startup, signal, requestGrokBilling)
     case 'antigravity': {
       const stdout = await readCommand(subprocess, startup.env, signal, [startup.command, 'usage', '--json'])

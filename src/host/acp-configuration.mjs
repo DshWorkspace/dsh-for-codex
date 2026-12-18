@@ -11,9 +11,10 @@ export function readAcpAgents(configured, warn) {
   }
   const ids = new Set(['dsh', 'codex'])
   return configured.flatMap((agent, index) => {
-    const { id, name, command, args = [], env = {}, enabled } = agent ?? {}
+    const { id, name, command, args = [], env = {}, enabled, connection } = agent ?? {}
     const mcpServers = readMcpServers(agent?.mcpServers)
-    if (!mcpServers || typeof id !== 'string' || !sourceId.test(id) || ids.has(id)
+    if ((connection !== undefined && !['acp', 'agent-host'].includes(connection)) || !mcpServers
+      || typeof id !== 'string' || !sourceId.test(id) || ids.has(id)
       || typeof name !== 'string' || !name.trim()
       || typeof command !== 'string' || !command.trim()
       || !Array.isArray(args) || args.some(value => typeof value !== 'string')
@@ -24,14 +25,16 @@ export function readAcpAgents(configured, warn) {
       return []
     }
     ids.add(id)
-    return [{ id, name, command, args, env, ...(mcpServers.length && { mcpServers }), ...(enabled !== undefined && { enabled }) }]
+    return [{ id, name, command, args, env, ...(connection && { connection }),
+      ...(mcpServers.length && { mcpServers }), ...(enabled !== undefined && { enabled }) }]
   })
 }
 
 /** 浏览器只能获得展示来源，不接收进程的命令、参数或环境。 */
-export function acpAgentSource({ id, name, command }) {
-  const brand = acpAgentBrand(command)
-  return { id, name, ...(brand && { brand }) }
+export function acpAgentSource({ id, name, command, connection }) {
+  const native = connection === 'agent-host'
+  const brand = native ? 'grok' : acpAgentBrand(command)
+  return { id, name, ...(native && { connection }), ...(brand && { brand }) }
 }
 
 export function acpAgentMetadata(agents) {

@@ -35,7 +35,7 @@ async function skills(sessions, sessionId, signal) {
   const { commands = [], acpManagement } = session.getSnapshot()
   // 命令目录已处理技能别名和重名。未提供技能元数据的 Grok 版本再读取当前目录的技能。
   const published = commands.filter(command => command.skill)
-  if (published.length || !acpManagement?.grok) return published
+  if (published.length || !(acpManagement?.grok || acpManagement?.agentHost)) return published
   return (await session.manage({ operation: 'skills' }, signal)).skills
 }
 
@@ -68,6 +68,7 @@ function registerSettings(scope, session) {
     ['acp-mcp', mcpLocale, IconApiOutlineMedium,
       ({ t }) => <McpInventory key={session.sessionId} threadId={session.sessionId} {...{ t, read, write }} canToggle defer={!useAttached()} />],
   ]
+  if (session.getSnapshot().acpManagement?.agentHost) entries.shift()
   const stops = entries.flatMap(([id, locale, Icon, component], index) => {
     const t = scope.locale.bind(locale)
     const name = 'settings.section'
@@ -88,7 +89,7 @@ function watchSettings(scope, ownsSession) {
   function update() {
     const current = session?.getSnapshot()
     if (current?.openState === 'loading') return
-    const enabled = current?.acpManagement?.grok && current.openState === 'open'
+    const enabled = (current?.acpManagement?.grok || current?.acpManagement?.agentHost) && current.openState === 'open'
     if (enabled && !remove) remove = registerSettings(scope, session)
     if (!enabled && remove) { remove(); remove = undefined }
   }

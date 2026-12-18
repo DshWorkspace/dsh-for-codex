@@ -2,7 +2,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { Button, IconApiOutlineMedium, IconPlusOutlineRegular, Input, Menu, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import css from '@deepseek-ai/dsh-client-ui-settings-models/src/client/ModelsSection.module.css'
 import { useEffect, useId, useState, useSyncExternalStore } from 'react'
-import { acpAgentPresets } from '../../shared/acp-presets.js'
+import { acpAgentBrand, acpAgentPresets } from '../../shared/acp-presets.js'
 import { leaveBlock } from '../web-mode.jsx'
 import { AcpDefaults } from './defaults.jsx'
 import { permissionLabels } from './permissions.jsx'
@@ -12,6 +12,7 @@ const locale = 'acp.settings'
 const labels = {
   zh: {
     ...permissionLabels.zh,
+    native: '使用 Grok Agent Host（关闭时使用 ACP）',
     title: 'ACP Agents', loading: '正在读取 ACP Agent 设置…', empty: '尚未配置 ACP Agent。', retry: '重试',
     add: '添加 Agent', adding: '正在添加…', custom: '自定义', edit: '编辑', done: '完成', cancel: '取消', remove: '移除 Agent',
     removeTitle: '移除 {name}？', removeHelp: '此操作会从当前实例移除该来源。会话仍保存在 Agent 中。',
@@ -32,6 +33,7 @@ const labels = {
   },
   en: {
     ...permissionLabels.en,
+    native: 'Use Grok Agent Host (ACP when off)',
     title: 'ACP Agents', loading: 'Reading ACP Agent settings…', empty: 'No ACP Agents are configured.', retry: 'Retry',
     add: 'Add Agent', adding: 'Adding…', custom: 'Custom', edit: 'Edit', done: 'Done', cancel: 'Cancel', remove: 'Remove Agent',
     removeTitle: 'Remove {name}?', removeHelp: 'This removes the source from this instance. Sessions remain with the Agent.',
@@ -146,6 +148,13 @@ function EnvironmentEditor({ keys, apply, disabled, t }) {
   </>
 }
 
+function GrokConnection({ checked, disabled, t, onChange }) {
+  return <div className={css.rowHead}>
+    <span className={css.fieldLabel}>{t('native')}</span>
+    <Switch label={t('native')} {...{ checked, disabled, onChange }} />
+  </div>
+}
+
 function AgentRow({ agent, mutate, disabled, t }) {
   const editorId = useId()
   const [open, setOpen] = useState(false)
@@ -182,8 +191,11 @@ function AgentRow({ agent, mutate, disabled, t }) {
           apply={name => update({ name })} />
         <AutoField label={t('command')} value={agent.command} hint={t('commandHelp')} invalid={t('required')}
           disabled={disabled} apply={command => update({ command })} />
-        <AutoField label={t('arguments')} value={JSON.stringify(agent.args)} parse={parseAcpArguments} hint={t('argsHelp')}
-          invalid={t('invalidArguments')} disabled={disabled} apply={args => update({ args })} />
+        {(agent.connection || acpAgentBrand(agent.command) === 'grok') &&
+          <GrokConnection checked={agent.connection === 'agent-host'} {...{ disabled, t }}
+            onChange={native => void update({ connection: native ? 'agent-host' : 'acp' })} />}
+        {agent.connection !== 'agent-host' && <AutoField label={t('arguments')} value={JSON.stringify(agent.args)} parse={parseAcpArguments} hint={t('argsHelp')}
+          invalid={t('invalidArguments')} disabled={disabled} apply={args => update({ args })} />}
         <AcpDefaults agent={agent} t={t} />
         <McpServersField names={agent.mcpServerNames} apply={mcpServers => update({ mcpServers })} {...{ disabled, t }} />
         <EnvironmentEditor keys={agent.envKeys} apply={env => update({ env })} {...{ disabled, t }} />
@@ -214,6 +226,7 @@ function AddAgentMenu({ choose, disabled, t }) {
 function AddAgent({ preset, mutate, close, disabled, t }) {
   const [name, setName] = useState(preset?.name ?? '')
   const [command, setCommand] = useState(preset?.command ?? '')
+  const [native, setNative] = useState(preset?.connection === 'agent-host')
   const [argsText, setArgsText] = useState(preset ? JSON.stringify(preset.args) : '')
   const [serversText, setServersText] = useState('')
   const [enabled, setEnabled] = useState(true)
@@ -232,7 +245,7 @@ function AddAgent({ preset, mutate, close, disabled, t }) {
     event.preventDefault()
     if (unavailable || invalid) return
     setAdding(true)
-    const added = await mutate({ action: 'add', name: name.trim(), command: command.trim(), args, enabled,
+    const added = await mutate({ action: 'add', name: name.trim(), command: command.trim(), args, enabled, ...(native && { connection: 'agent-host' }),
       ...(mcpServers?.length && { mcpServers }),
       ...(env.length && { env: Object.fromEntries(env.map((entry, index) => [keys[index], entry.value])) }) })
     if (added) close()
@@ -244,8 +257,9 @@ function AddAgent({ preset, mutate, close, disabled, t }) {
     <TextField label={t('name')} value={name} disabled={unavailable} required onChange={event => setName(event.target.value)} />
     <TextField label={t('command')} value={command} hint={t(preset?.help ?? 'commandHelp')} disabled={unavailable} required
       onChange={event => setCommand(event.target.value)} />
-    <TextField label={t('arguments')} value={argsText} hint={t('argsHelp')} invalid={!args ? t('invalidArguments') : undefined}
-      disabled={unavailable} onChange={event => setArgsText(event.target.value)} />
+    {preset?.id === 'grok' && <GrokConnection checked={native} disabled={unavailable} t={t} onChange={setNative} />}
+    {!native && <TextField label={t('arguments')} value={argsText} hint={t('argsHelp')} invalid={!args ? t('invalidArguments') : undefined}
+      disabled={unavailable} onChange={event => setArgsText(event.target.value)} />}
     <McpServersField value={serversText} disabled={unavailable} t={t} onChange={event => setServersText(event.target.value)} />
     <div className={css.rowHead}>
       <span className={css.fieldLabel}>{t('enabled')}</span>
