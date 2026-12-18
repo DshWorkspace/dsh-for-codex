@@ -2,6 +2,7 @@ import { cloneElement, useCallback, useLayoutEffect, useRef, useState, useSyncEx
 import { createPortal } from 'react-dom'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { Button, IconChevronDownOutlineRegular, Menu } from '@deepseek-ai/dsh-client-ui-primitives'
+import rows from '@deepseek-ai/dsh-client-ui-workspace/src/client/rows/Rows.module.css'
 import { selectSessionScheduleFacts } from '../../../forks/dsh-schedule-for-codex/client/session-schedule-state.ts'
 import { createAggregateDraftPicker, installDraftWorkspaceNavigation } from './aggregate-draft-picker.js'
 import { adaptChildren } from './element-tree.js'
@@ -89,7 +90,7 @@ function HarnessSourceIcon({ picker, sessionId, useClockCatalog }) {
 
 function SourceHover({ picker, sessionId }) {
   const source = useSyncExternalStore(picker.subscribe, () => picker.sourceForSession(sessionId))
-  return source && <span>{source.name}</span>
+  return source && <span className={rows.hoverTime}>{source.name}</span>
 }
 
 /** 按 DSH 最终显示顺序去重，避免重做筛选、置顶、拖动和嵌套工作区的排序。 */

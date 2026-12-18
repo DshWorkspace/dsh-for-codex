@@ -27,6 +27,7 @@ const hook = registerHooks({
         }`,
       'react/jsx-runtime': 'export const Fragment = Symbol(), jsx = (type, props) => ({ type, props }), jsxs = jsx',
       'react-dom': 'export const createPortal = null',
+      '@deepseek-ai/dsh-client-ui-workspace/src/client/rows/Rows.module.css': 'export default { hoverTime: "hover-time" }',
       '@deepseek-ai/dsh-client-ui-primitives': 'export const Toast = null, Button = null, IconChevronDownOutlineRegular = null, Menu = null',
       './source-brand.jsx': 'export const SourceMark = null, sourceArtwork = () => undefined',
       './stats-view.jsx': 'export const statsLabels = {}; export function CodexStats() {}',
@@ -48,7 +49,7 @@ const { installModelPicker } = await import('../src/client/native-dsh/model-pick
 const { installPermissions } = await import('../src/client/native-dsh/permissions.js')
 const { installAcpPermissionPicker } = await import('../src/client/native-acp/permissions.jsx')
 const { installTurnViews } = await import('../src/client/native-dsh/turn-views.jsx')
-const { syncSessionSourceMarks, withWorkspaceSourceMenu } = await import('../src/client/native-dsh/harness-picker.jsx')
+const { installHarnessPicker, syncSessionSourceMarks, withWorkspaceSourceMenu } = await import('../src/client/native-dsh/harness-picker.jsx')
 hook.deregister()
 const { createSnapshotStore } = await import(storeModule)
 
@@ -78,6 +79,27 @@ function sessionRow(group, id, source, rowKey = 'session:' + id) {
     visible: () => mark && attrs.get('display') !== 'none',
   }
 }
+
+test('悬停卡片的来源名称沿用原生时间行样式，未知来源不占行', () => {
+  let hover
+  const ctx = {
+    effect() {}, inject() {}, locale: { bind() {} },
+    slots: {
+      inject(name, register) { if (name === 'sidebar.session.row.hover') register() },
+      register(options, component) { hover = sessionId => component({ ...options.inject(), sessionId }) },
+    },
+  }
+  installHarnessPicker(ctx, [{ id: 'codex', name: 'Codex' }, { id: 'grok', name: 'Grok' }], {
+    sessions: { list: createSnapshotStore({ byId: {} }) },
+    sessionIdentity: id => ({ sourceId: id.split(':')[0] }),
+  })
+  for (const [id, name] of [[displayId, 'Codex'], ['grok:old', 'Grok']]) {
+    const { props } = hover(id)
+    assert.equal(props.children, name)
+    assert.equal(props.className, 'hover-time')
+  }
+  assert.equal(hover('unknown:id'), undefined)
+})
 
 test('角标按工作区内当前可见的连续来源去重，筛选和拖动后恢复新的段首', () => {
   const a = sessionRow('one', 'codex:a', 'codex')
