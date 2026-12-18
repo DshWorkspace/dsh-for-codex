@@ -15,6 +15,12 @@ function itemIsOlder(previous, item) {
     || (isSettled(previous.status) && item.status === 'inProgress')
 }
 
+// thread/resume 可重放插话前被打断的消息，保留其原始开始时间。只在确认用户输入更晚时丢弃残句。
+function canPreview(record, itemId, startedAtMs) {
+  return record.turn.status === 'inProgress' && !record.ids.has(itemId)
+    && (startedAtMs == null || startedAtMs >= record.latestUserAt)
+}
+
 /** 按原生 ID 合并会话持有的轮次。条目数组随更新复用，变更结果保留被替换的条目及其最早位置。 */
 export function createLiveTranscript() {
   const byId = new Map()
@@ -24,7 +30,7 @@ export function createLiveTranscript() {
   /** 文字可能先于轮首记录到达。只缓存预览，直到历史确认轮次后才允许投影和交互。 */
   function receiveText({ turnId, itemId, startedAtMs, text, delta }) {
     const record = byId.get(turnId)
-    if (record && (record.turn.status !== 'inProgress' || record.ids.has(itemId))) return
+    if (record && !canPreview(record, itemId, startedAtMs)) return
     const pending = previews.get(turnId)
     if (text === '') {
       if (!pending?.delete(itemId)) return
@@ -80,6 +86,7 @@ export function createLiveTranscript() {
     }
 
     let firstChanged = Infinity
+    let latestUserAt = record?.latestUserAt ?? -Infinity
     try {
       for (const update of updates) {
         const item = nativeItem(update)
@@ -90,6 +97,10 @@ export function createLiveTranscript() {
         firstChanged = Math.min(firstChanged, index)
         ids.set(item.id, index)
         items[index] = item
+        if (item.type === 'userMessage') {
+          // 详情从后往前补页，较早的输入不能把时间边界往回移。
+          latestUserAt = Math.max(latestUserAt, item.startedAtMs ?? item.completedAtMs ?? -Infinity)
+        }
       }
       if (record && !changes.size && !prefixIds && JSON.stringify(next) === JSON.stringify(previous)) return
       // 摘要中的最终答复先于详情到达。以原生详情顺序重排已读前缀，同时保留摘要和实时尾部。
@@ -103,12 +114,6 @@ export function createLiveTranscript() {
         if (moved !== -1) firstChanged = Math.min(firstChanged, moved)
       }
       const merged = { ...next, items: orderedItems }
-      // 正式记录按原生 ID 接管文字。暂存旧集合，投影失败时和原生条目一起撤回。
-      if (pending) {
-        const remaining = next.status === 'inProgress' ? new Map([...pending].filter(([id]) => !ids.has(id))) : undefined
-        if (remaining?.size) previews.set(turn.id, remaining)
-        else previews.delete(turn.id)
-      }
       const changed = [...changes].map(([index, previous]) => ({ item: items[index], previous }))
       let questions = record?.questions
       const questionsChanged = changed.some(({ item, previous }) => questionItem(item) || questionItem(previous))
@@ -119,7 +124,14 @@ export function createLiveTranscript() {
           questionHistory = undefined
         }
       }
-      byId.set(turn.id, { turn: merged, ids: orderedIds, questions })
+      const updated = { turn: merged, ids: orderedIds, latestUserAt, questions }
+      // 轮次详情可能晚于预览补齐插话。保留原集合，投影失败时随该轮的输入时间一起回滚。
+      if (pending) {
+        const remaining = new Map([...pending].filter(([id, message]) => canPreview(updated, id, message.startedAtMs)))
+        if (remaining.size) previews.set(turn.id, remaining)
+        else previews.delete(turn.id)
+      }
+      byId.set(turn.id, updated)
       return { turn: merged, firstChanged, changes: changed, questionsChanged, rollback }
     } catch (error) {
       rollback()

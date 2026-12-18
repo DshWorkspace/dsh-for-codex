@@ -2396,6 +2396,28 @@ test('同轮插话撤掉被中断的实时文字，后续工具和新窗口都�
   assert.deepEqual(replayed, [answer.text])
 })
 
+test('插话后重新加入时，原生流重放的旧半句不会挤到新回复和工具后面', async t => {
+  const source = mockTransport(t)
+  const { events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const emit = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const steer = { ...ask, id: 'steer', startedAtMs: 100_200 }
+  const tool = { type: 'dynamicToolCall', id: 'cmd', status: 'completed' }
+  const current = turn('active', 'inProgress', [ask, steer, tool])
+  const preview = { type: 'assistant-text', turnId: current.id }
+  const partial = () => events.getSnapshot().entries.filter(e => e.type === 'transient').map(e => e.event.data.chunk.text)
+  await emit({ type: 'snapshot', mode: 'live', page: { data: [current] } })
+  // 0.179.0 在 thread/resume 后重放两条 item/started，保留各自原始起点，不重放中间的用户输入。
+  await emit({ ...preview, itemId: 'old', startedAtMs: 100_100, text: '被打断的半句' })
+  assert.deepEqual(partial(), [])
+  await emit({ ...preview, itemId: answer.id, startedAtMs: 100_300, text: '新的' })
+  await emit({ ...preview, itemId: answer.id, startedAtMs: 100_300, delta: '回复' })
+  assert.deepEqual(partial(), ['新的', '回复'])
+  await emit({ type: 'change', turn: { id: current.id }, items: [answer] })
+  assert.deepEqual(partial(), [])
+  const entries = events.getSnapshot().entries
+  assert.deepEqual(entries, projectCodexTurns([{ ...current, items: [...current.items, answer] }], { firstSeq: entries[0].event.seq }))
+})
+
 test('实时文字能先于轮次到达，断线、回退和异常终态移除未确认预览', async t => {
   const source = mockTransport(t)
   const { events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })

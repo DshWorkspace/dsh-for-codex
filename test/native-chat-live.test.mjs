@@ -21,6 +21,28 @@ test('keeps native item position while publishing only the turn touched by an up
   assert.strictEqual(history.reconcile(JSON.parse(JSON.stringify(next))), undefined)
 })
 
+test('轮次详情晚到时只撤回早于插话的预览，回滚后仍按原时间判断', () => {
+  const history = createLiveTranscript()
+  const turnId = 'active'
+  history.reconcile({ id: turnId, itemsView: 'summary', items: [user] })
+  const previews = () => [...history.previewsFor(turnId)].map(message => message.itemId)
+  const old = { turnId, itemId: 'old', startedAtMs: 100, text: '中断' }
+  history.receiveText(old)
+  history.receiveText({ turnId, itemId: 'new', startedAtMs: 200, text: '同毫秒开始' })
+  history.receiveText({ turnId, itemId: 'untimed', text: '无时间' })
+  const input = { ...user, id: 'steer', completedAtMs: 200 }
+  const update = () => history.reconcile({ id: turnId }, [input], [user.id, input.id])
+  const { rollback } = update()
+  assert.deepEqual(previews(), ['new', 'untimed'])
+  rollback()
+  assert.deepEqual(previews(), ['old', 'new', 'untimed'])
+  assert.ok(history.receiveText(old))
+  update()
+  history.reconcile({ id: turnId }, [{ ...user, id: 'earlier', startedAtMs: 50 }])
+  assert.equal(history.receiveText(old), undefined)
+  assert.deepEqual(previews(), ['new', 'untimed'])
+})
+
 test('keeps settled timestamps, visible reasoning only, and terminal status across stale observations', () => {
   const history = createLiveTranscript()
   const reasoning = { id: 'reason', type: 'reasoning', summary: ['visible'], content: ['hidden'] }
