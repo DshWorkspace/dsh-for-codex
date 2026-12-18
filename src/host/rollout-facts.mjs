@@ -106,15 +106,22 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
   }
 
   // 将套餐和模型系列映射到本会话内的系数下标。后台校准完成后只补发系数，不重发调用历史。
-  function attachWeight(row, turn) {
-    if (!turn || !row.plan || !(row.weight > 0)) return
-    const key = JSON.stringify([row.account, row.plan])
+  function attachWeight(row, turn, fallback) {
+    const source = fallback ?? row
+    if (!turn || !source.plan || !(row.weight > 0)) return
+    const key = JSON.stringify([source.account, source.plan])
     const index = plans.get(key)?.index ?? plans.size * 2
-    plans.set(key, { index, row })
+    plans.set(key, { index, row: source })
     const call = turn.modelCalls.at(-1)
-    call.weekly = [index + row.family, row.weight]
-    turn.callsFrom = Math.min(turn.callsFrom ?? Infinity, call.index)
-    pendingTurns.set(turn.id, turn)
+    function update(weekly) {
+      if (weekly) call.weekly = weekly
+      else delete call.weekly
+      turn.callsFrom = Math.min(turn.callsFrom ?? Infinity, call.index)
+      pendingTurns.set(turn.id, turn)
+    }
+    update([index + row.family, row.weight])
+    // 后续调用可能仍在本轮，撤回时必须指向原响应，且不能恢复已回退的轮次。
+    if (fallback) return () => { if (turns.includes(turn)) update() }
   }
 
   function consume(text, location) {

@@ -81,6 +81,83 @@ async function directory(t) {
   return home
 }
 
+const summary = tokens(242156, 241506, 2464)
+const compressed = (turn, id = 'summary') => [
+  response(id, 'gpt-6.3-astra', summary, turn),
+  record('compacted', { compaction_response_id: id }),
+  event('token_count', { rate_limits: null, info: { last_token_usage: { ...tokens(0), total_tokens: 29081 } } }),
+]
+
+test('生成摘要没上报额度时立即按之前的套餐估算，后续确认同档则保留，校准仍断段', async t => {
+  const file = join(await directory(t), 'thread.jsonl')
+  const usage = tokens(125000)
+  const before = snapshot(38, usage)
+  before.payload.rate_limits.primary.resets_at = Math.ceil(now / 1000) + 3600
+  const compact = compressed('b')
+  compact[0].payload.thread_token_usage = tokens(367156, 241506, 2464)
+  const rows = [meta(), start('a'), response('one', astra, usage, 'a'), before, event('task_complete', { turn_id: 'a' }),
+    start('b'), ...compact, event('task_complete', { turn_id: 'b', duration_ms: 56620 })]
+  await writeFile(file, lines(...rows))
+  const reader = createRolloutFacts(file, t.signal, 'thread', null, false, () => new Map([['pro', [0.136]]]))
+  const initial = await reader.read()
+  const calls = new Map(Object.entries(initial.turnModelCalls))
+  const stats = applyUsageFrame(undefined, initial, calls)
+  assert.equal(formatWeekly(stats.byTurn.get('b').weekly), '≈0.009%')
+  assert.equal(formatWeekly(weeklyTotal(stats, initial.tokenUsage)), '≈0.145%')
+  await appendFile(file, lines(start('c'), response('two', astra, usage, 'c'), snapshot(39, usage),
+    response('three', astra, usage, 'c'), snapshot(12, usage, 'prolite')))
+  const next = await reader.read()
+  assert.deepEqual(next.turnModelCalls.b, initial.turnModelCalls.b)
+  const points = []
+  const consume = createWeeklyReader(row => points.push(row))
+  for (const row of rows) consume(row)
+  assert.equal(points.length, 2)
+  assert.equal(points[1].plan, undefined)
+})
+
+test('压缩后第一次套餐记录换档，跨轮和同轮的临时估算都撤回，保留各档已确认的调用', async t => {
+  const file = join(await directory(t), 'thread.jsonl')
+  const usage = tokens(125000)
+  const plans = new Map([['pro', [1]], ['prolite', [2]]])
+  const reader = createRolloutFacts(file, t.signal, 'thread', null, false, () => plans)
+  await writeFile(file, lines(meta(), start('a'), response('one', astra, usage, 'a'), snapshot(38, usage),
+    start('b'), ...compressed('b'), start('c'), ...compressed('c', 'second')))
+  const initial = await reader.read()
+  const calls = new Map(Object.entries(initial.turnModelCalls))
+  const stats = applyUsageFrame(undefined, initial, calls)
+  assert.ok(weeklyTotal(stats) > 1)
+  await appendFile(file, lines(response('next', astra, usage, 'c'), snapshot(10, usage, 'prolite')))
+  const patch = await reader.read({ changesOnly: true })
+  for (const [id, suffix] of Object.entries(patch.turnModelCalls)) calls.set(id, calls.get(id).slice(0, suffix[0].index).concat(suffix))
+  const changed = applyUsageFrame(stats, patch, calls)
+  assert.equal(changed.byTurn.get('a').weekly, 1)
+  assert.equal(changed.byTurn.get('b').weekly, undefined)
+  assert.equal(calls.get('c')[0].weekly, undefined)
+  assert.equal(weeklyCall(calls.get('c')[1], changed.weeklyRates), 2)
+  assert.equal(weeklyTotal(changed), undefined)
+})
+
+test('只对能归属的压缩响应暂估，不能把缺失的快照配给下次调用，也不能恢复已回退的轮次', async t => {
+  const file = join(await directory(t), 'thread.jsonl')
+  const usage = tokens(125000)
+  const expired = snapshot(38, usage)
+  expired.payload.rate_limits.primary.resets_at = Math.floor(now / 1000)
+  const reader = createRolloutFacts(file, t.signal, 'thread', null, false, () => new Map([['pro', [1]]]))
+  const [call, compact, empty] = compressed('t', 'missing')
+  await writeFile(file, lines(meta(), start('t'), expired, ...compressed('t', 'expired'), snapshot(5, usage),
+    response('ordinary', astra, usage), empty,
+    response('other', astra, usage), compact, empty,
+    call, compact, response('next', astra, usage), empty,
+    start('remove'), ...compressed('remove')))
+  const initial = await reader.read()
+  assert.ok(initial.turnModelCalls.remove[0].weekly)
+  assert.deepEqual(initial.turnModelCalls.t.map(call => call.weekly), Array(5).fill(undefined))
+  await appendFile(file, lines(event('thread_rolled_back', { num_turns: 1 })))
+  assert.equal((await reader.read({ changesOnly: true })).turnModelCalls.remove, null)
+  await appendFile(file, lines(snapshot(10, usage, 'prolite')))
+  assert.equal((await reader.read({ changesOnly: true }))?.turnModelCalls, undefined)
+})
+
 test('后台从活跃与归档日志共同校准，补发只含系数，后续读数复用结果', { timeout: 10000 }, async t => {
   const home = await directory(t)
   const sessions = join(home, 'sessions')
