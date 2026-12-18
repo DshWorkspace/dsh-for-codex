@@ -5,17 +5,18 @@ import { Button, IconEditOutlineRegular, IconGoalOutlineRegular, InlineEditor, M
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { writeThreadAction } from '../api.js'
+import { adaptSlot } from './slot-adapter.js'
 
 const locale = 'codex.message.edit'
 const chatNode = 'conversation.chat.node'
 const historyContent = 'conversation.chat.user.content'
 const overlay = 'shell.overlay'
 const labels = {
-  zh: { edit: '编辑消息', cancel: '取消', send: '发送', sending: '正在发送…',
+  zh: { edit: '编辑消息', cancel: '取消', send: '发送',
     warning: '发送会替换这一轮及之后的对话记录。', unarchiveWarning: '发送会取消归档，并替换这一轮及之后的对话记录。',
     unarchiveAndSend: '取消归档并发送',
     failed: '无法提交编辑', copy: '复制修改后的消息', copied: '已复制', close: '关闭', sentAsGoal: '作为目标发送' },
-  en: { edit: 'Edit message', cancel: 'Cancel', send: 'Send', sending: 'Sending…',
+  en: { edit: 'Edit message', cancel: 'Cancel', send: 'Send',
     warning: 'Sending replaces this turn and all later conversation history.',
     unarchiveWarning: 'Sending unarchives this session and replaces this turn and all later conversation history.',
     unarchiveAndSend: 'Unarchive and send',
@@ -24,7 +25,9 @@ const labels = {
 
 function EditableUserMessage({ Native, session, threadId, reportFailure, tEdit, ...props }) {
   const { node, renderFactorySlot } = props
-  const { archived, canAcceptDirectInput, historyMode, live, subagent, running, openState } = useSyncExternalStore(session.subscribe, session.getSnapshot)
+  const { archived, canAcceptDirectInput, historyMode, live, subagent, running, openState, pendingSubmissions } =
+    useSyncExternalStore(session.subscribe, session.getSnapshot)
+  const pending = pendingSubmissions.find(item => item.editKey === node.key)
   const source = node.kind === 'user' && !subagent && (historyMode === 'paginated' || session.rewindHistory)
     ? session.editableInput(node.location.turn?.turn, node.data.seq) : undefined
   const editable = session.rewindHistory ? !running && openState === 'open' : ['idle', 'notLoaded'].includes(live.status?.type) && canAcceptDirectInput !== false
@@ -32,8 +35,7 @@ function EditableUserMessage({ Native, session, threadId, reportFailure, tEdit, 
   const headAtEdit = useRef(null)
   const [chrome, setChrome] = useState(null)
   const [draft, setDraft] = useState(null)
-  const [saving, setSaving] = useState(false)
-  const editing = draft !== null
+  const editing = draft !== null || Boolean(pending)
   const t = tEdit
   const goalMessage = node.data.source?.codexGoal === true
   const hasActions = Boolean(source || goalMessage)
@@ -46,62 +48,67 @@ function EditableUserMessage({ Native, session, threadId, reportFailure, tEdit, 
 
   useLayoutEffect(() => {
     if (!chrome || !editing) return
-    // 编辑区已提供自己的操作栏。保留原生复制行并在退出编辑时恢复。
+    // 编辑区有自己的操作栏，原生复制行仍指向旧正文，重发期间也要隐藏。
     const display = chrome.style.display
     chrome.style.display = 'none'
     return () => { chrome.style.display = display }
   }, [chrome, editing])
 
   function cancel() {
-    if (!saving) setDraft(null)
+    setDraft(null)
   }
 
-  const canSend = source && editable && !saving && (draft?.trim() || source.hasAttachments)
+  const canSend = source && editable && !pending && (draft?.trim() || source.hasAttachments)
   async function send() {
     if (!canSend) return
     const { beforeTurnId, itemId } = source
     const modelDraft = session.modelDraft?.getSnapshot()
     const permissionDraft = session.permissionDraft?.getSnapshot()
     const before = permissionDraft && session.projections.faceOf('permissions').getSnapshot()
-    setSaving(true)
+    let observed = false
+    const { requestId, abandon } = session.beginSubmission({ edit: node, text: draft, onAccept: () => { observed = true } })
+    setDraft(null)
     try {
       if (session.rewindHistory) {
-        await session.rewindHistory(headAtEdit.current, draft)
-        setDraft(null)
+        await session.rewindHistory(headAtEdit.current, draft, requestId)
         return
       }
       const result = await writeThreadAction({ threadId, action: 'edit', beforeTurnId, itemId, text: draft, headTurnId: headAtEdit.current,
-        modelDraft, permissionDraft, ...(archived && { unarchive: true }) })
+        clientUserMessageId: requestId, modelDraft, permissionDraft, ...(archived && { unarchive: true }) })
       session.acceptSubmittedSettings(modelDraft, permissionDraft, before, result)
-      setDraft(null)
     } catch (failure) {
+      // 历史可能早于 HTTP 回执接手，此时断线也不能恢复成可再次发送的草稿。
+      if (observed) return
+      abandon()
+      setDraft(draft)
       // 回退后原消息可能已移出视图。把草稿交给页面弹窗，供复制或核对发送结果。
       reportFailure({ text: draft, message: failure.message })
-    } finally {
-      setSaving(false)
     }
   }
 
   function renderContent(name, input, ...args) {
     if (name !== historyContent) return renderFactorySlot(name, input, ...args)
-    if (!editing || !source) {
+    if (!editing || (!pending && !source)) {
       if (!goalMessage) return renderFactorySlot(name, input, ...args)
       // 原生 ui-goal 只高亮已确认执行的范围。目标正文里的其他 /goal 保持原样。
       const start = input.content.text.search(/\S/u)
       const facts = { ...input.facts, commands: [{ start, end: start + 5, name: 'goal' }] }
       return renderFactorySlot(name, { ...input, facts }, ...args)
     }
-    const originalWithAttachments = { ...input, content: { ...input.content, text: '', extraBlocks: [] } }
+    const preview = renderFactorySlot(name, {
+      ...input, content: { ...input.content, text: pending?.text ?? '', extraBlocks: [] },
+    }, ...args)
+    if (pending) return preview
     return <>
-      {renderFactorySlot(name, originalWithAttachments, ...args)}
-      <div className={message.userRow} data-codex-unsaved-edit data-codex-pending-edit={saving || undefined}>
-        <InlineEditor label={t('edit')} value={draft} onChange={value => { if (!saving) setDraft(value) }}
+      {preview}
+      <div className={message.userRow} data-codex-unsaved-edit>
+        <InlineEditor label={t('edit')} value={draft} onChange={setDraft}
           onSave={send} onCancel={cancel} />
         <div className={message.attachmentRow}>
           <small className={message.referenceSummary}>{t(archived ? 'unarchiveWarning' : 'warning')}</small>
           <div className={message.attachmentRow}>
-            <Button size="sm" variant="ghost" disabled={saving} onClick={cancel}>{t('cancel')}</Button>
-            <Button size="sm" variant="primary" disabled={!canSend} onClick={send}>{t(saving ? 'sending' : archived ? 'unarchiveAndSend' : 'send')}</Button>
+            <Button size="sm" variant="ghost" onClick={cancel}>{t('cancel')}</Button>
+            <Button size="sm" variant="primary" disabled={!canSend} onClick={send}>{t(archived ? 'unarchiveAndSend' : 'send')}</Button>
           </div>
         </div>
       </div>
@@ -109,7 +116,7 @@ function EditableUserMessage({ Native, session, threadId, reportFailure, tEdit, 
   }
 
   return <>
-    {hasActions && <span ref={anchor} hidden />}
+    {hasActions && <span ref={anchor} hidden data-codex-pending-edit={pending ? '' : undefined} />}
     <Native {...props} renderFactorySlot={renderContent} />
     {chrome && !editing && createPortal(<>
       {goalMessage && <Tooltip label={t('sentAsGoal')} side="bottom">
@@ -142,6 +149,16 @@ export function installMessageEdit(ctx, nativeThreadId = id => id) {
   ctx.effect(() => ctx.locale.register(locale, labels))
   const t = ctx.locale.bind(locale)
   ctx.inject(['sessions'], scope => {
+    // 回退前在原位置显示改稿。原行移除后由 DSH 的待确认气泡接手，避免在末尾重复追加。
+    adaptSlot(scope, 'conversation.chat.flow', () => true, (inject, Native) => ({
+      inject,
+      component({ pendingInputs, ...props }) {
+        const visible = pendingInputs.some(item => item.editKey)
+          ? pendingInputs.filter(item => !item.editKey || !props.entries.some(entry => entry.key === item.editKey))
+          : pendingInputs
+        return <Native {...props} pendingInputs={visible} />
+      },
+    }))
     for (const kind of ['user', 'steering']) scope.effect(() => {
       let native
       let restore

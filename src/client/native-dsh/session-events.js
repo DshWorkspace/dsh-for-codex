@@ -1126,6 +1126,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   } else syncWatch()
   return {
     events,
+    attachments,
     ready,
     activeTurnId: () => state.getSnapshot().running ? state.getSnapshot().live.activeTurnId : undefined,
     queueStore,

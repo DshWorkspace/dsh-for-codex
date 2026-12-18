@@ -52,7 +52,7 @@ async function sourceModule() {
   return import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].text + '\n//# sourceURL=acp-assembly-test.mjs').toString('base64')}`)
 }
 
-async function fixture(t, singleSource = false) {
+async function fixture(t, singleSource = false, agentCapabilities = capabilities) {
   const { createAcpAdapter, createHarnessControllers, installAcpModelPicker, Context, UiConversation, ConversationController, ComposerBlockRegistry,
     registerMessageConversationNode, registerAssistantConversationNode, registerTurnTailConversationNode,
     registerChatConversationView } = await sourceModule()
@@ -73,7 +73,7 @@ async function fixture(t, singleSource = false) {
     const content = options.body === undefined ? undefined : JSON.parse(options.body)
     calls.push([url.pathname, content ?? query])
     if (url.pathname === '/web/api/acp/sessions') {
-      return Response.json({ sessions: [info], capabilities })
+      return Response.json({ sessions: [info], capabilities: agentCapabilities })
     }
     if (url.pathname === '/web/api/acp/watch') {
       const body = new ReadableStream({ start: ready.resolve })
@@ -338,6 +338,39 @@ test('ACP 会话经 DSH 普通输入发送，实时记录与旧 CLI 历史共用
   assert.equal(calls.filter(([path]) => path.endsWith('/sessions')).length, 1)
   await aggregate.sessions.refresh()
   assert.equal(row().updatedAt, Date.parse(updatedAt))
+})
+
+test('ACP 编辑重发从提交到原生消息接手持续显示气泡，失败时撤销', async t => {
+  const caps = { ...capabilities, grok: true }
+  const { aggregate, emit, conversation, calls } = await fixture(t, false, caps)
+  const reference = aggregate.sessions.retain(displayId, { source: 'mainView', facets: { conversation: true } })
+  t.after(() => reference.release())
+  const original = update('user_message_chunk', '旧消息', true)
+  original.update._meta = { promptIndex: 0 }
+  await emit([original, done('end_turn')], 'idle', { capabilities: caps })
+  const { session } = await reference.ready
+  const chat = conversation.binding(displayId)
+  chat.activate('chat')
+  const view = () => chat.target('chat').getSnapshot()
+  const user = () => view().order.map(key => view().nodes.get(key)).find(node => node.kind === 'user')
+  const edit = user()
+  const target = session.editableInput(1, edit.data.seq).beforeTurnId
+  const text = '编辑后的消息'
+  const pending = () => session.getSnapshot().pendingSubmissions
+  const first = session.beginSubmission({ edit, text })
+  assert.equal(pending()[0]?.text, text)
+  first.abandon()
+  assert.deepEqual(pending(), [])
+  const { requestId } = session.beginSubmission({ edit, text })
+  assert.notEqual(requestId, first.requestId)
+  await session.rewindHistory(target, text, requestId)
+  assert.equal(calls.find(([, body]) => body.action === 'rewind')[1].requestId, requestId)
+  await emit([], 'idle', { capabilities: caps })
+  assert.equal(user(), undefined)
+  assert.equal(pending()[0].editKey, edit.key)
+  await emit([{ kind: 'prompt', time: 1002, requestId, content: [{ type: 'text', text }] }], 'running', { capabilities: caps })
+  assert.equal(user().data.source.rpcId, requestId)
+  assert.deepEqual(pending(), [])
 })
 
 test('增量追加保留已完成轮次的事件身份，同一轮分片与整体替换的结果一致', async t => {

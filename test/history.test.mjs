@@ -3143,14 +3143,18 @@ test('编辑原生用户消息保留附件，回退后才发送，且只接受�
   })
   const edit = (itemId, headTurnId = 'latest') => get('/api/codex/thread-action', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: 'edit', threadId: thread.id, beforeTurnId: 'selected', itemId, headTurnId, text: 'edited\nmessage' }),
+    body: JSON.stringify({ action: 'edit', threadId: thread.id, beforeTurnId: 'selected', itemId, headTurnId,
+      text: 'edited\nmessage', clientUserMessageId: 'edit-request' }),
   })
+  assert.equal((await postCodex(get, 'thread-action', { action: 'edit', threadId: thread.id, beforeTurnId: 'selected',
+    itemId: 'opening', headTurnId: 'latest', text: 'edited', clientUserMessageId: {} })).status, 400)
   assert.equal((await edit('later')).status, 400)
   assert.equal((await edit('opening', 'stale')).status, 409)
   assert.deepEqual((await (await edit('opening')).json()).turn, { id: 'replacement' })
   assert.deepEqual(messages.filter(({ method }) => method === 'thread/revert' || method === 'turn/start').map(({ method, params }) => [method, params]), [
     ['thread/revert', { threadId: thread.id, beforeTurnId: 'selected' }],
-    ['turn/start', { threadId: thread.id, input: [image, { type: 'text', text: 'edited\nmessage', text_elements: [] }, mention] }],
+    ['turn/start', { threadId: thread.id, clientUserMessageId: 'edit-request',
+      input: [image, { type: 'text', text: 'edited\nmessage', text_elements: [] }, mention] }],
   ])
   rejectSend = true
   const failed = await edit('opening')

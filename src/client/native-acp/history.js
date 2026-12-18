@@ -1,4 +1,3 @@
-import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { acpHistorySupport, acpHistoryTurns } from '../../shared/acp-history.js'
 import { messageAnchor } from '../native-dsh/message-anchor.js'
 import { searchResultLimit } from '../thread-search.js'
@@ -90,11 +89,11 @@ export function attachAcpHistory(binding, capabilities, action, restore) {
       return anchor(byReply.get(id), 'rewind')
     },
     latestTurnId: () => turns.length,
-    async rewindHistory(target, text) {
+    async rewindHistory(target, text, requestId) {
       const original = turns[target.turn]
       if (target.turnCount !== turns.length || !original) throw new Error('历史已更新，请重新选择轮次。')
       if (text !== undefined) await restore()
-      await action('rewind', { ...target, ...(text !== undefined && { text, requestId: randomUUID() }) })
+      await action('rewind', { ...target, ...(text !== undefined && { text, requestId }) })
     },
   })
   return (log, parsed) => {

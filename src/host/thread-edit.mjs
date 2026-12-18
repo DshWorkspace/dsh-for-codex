@@ -20,11 +20,11 @@ export async function readEditableInput(request, threadId, turnId, itemId) {
 }
 
 /** 回退已提交时单独报告发送结果，避免让界面重新执行破坏性的回退。 */
-export async function sendAfterRevert(request, threadId, input, signal) {
+export async function sendAfterRevert(request, threadId, input, signal, clientUserMessageId) {
   try {
     const { thread } = await request('thread/read', { threadId })
     if (thread.status?.type !== 'idle') return { error: '历史已回退。会话状态已变化，请复制修改后的消息并在 CLI 中发送。' }
-    const sent = await request('turn/start', { threadId, input })
+    const sent = await request('turn/start', { threadId, input, clientUserMessageId })
     await waitForThreadActivity(request, threadId, signal)
     return sent
   } catch (error) {

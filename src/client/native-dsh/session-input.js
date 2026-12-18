@@ -1,5 +1,6 @@
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { readPage, writeCommandAction, writeConversationAction } from '../api.js'
+import { submissionAttachments } from '../native-chat/attachments.js'
 import { remoteFailure } from './catalog.js'
 import { goalCommandObjective, planCommandText, replaceUserInputText, userInputText } from '../../shared/user-input.js'
 import { threadReferencesIn } from '../../shared/thread-references.js'
@@ -319,7 +320,15 @@ export function createSessionInput(ctx, threadId, history, modelDraft, permissio
         observed: () => submission.observed === true,
       }
     },
-    beginSubmission({ mode, text, attachments, onAccept, onRetire }) {
+    beginSubmission({ mode, text, attachments, onAccept, onRetire, edit }) {
+      // 编辑只替换原消息正文，不能触发输入栏的命令、目标模式或待发队列。
+      if (edit) {
+        const requestId = randomUUID()
+        const echo = { requestId, time: Date.now(), placement: 'transcript', text, editKey: edit.key,
+          attachments: submissionAttachments(edit.data.content, history.attachments) }
+        return trackSubmission(requestId, { echo, onAccept, onRetire,
+          model: modelDraft.getSnapshot(), permission: permissionDraft?.getSnapshot() })
+      }
       const { running, archived, blank } = session.getSnapshot()
       const worktree = blank && !archived ? worktreeDraft?.getSnapshot() : undefined
       const goal = goalDraft?.getSnapshot()

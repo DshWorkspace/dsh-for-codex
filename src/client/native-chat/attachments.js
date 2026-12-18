@@ -6,6 +6,15 @@ export function inlineAttachmentId(itemId, index) {
   return `codex:${itemId}:${index}`
 }
 
+/** 待发插话和历史重发沿用已解码的预览，原生队列或历史被移除后仍可显示。 */
+export function submissionAttachments(content, images) {
+  return content.flatMap(part => {
+    if (part.type === 'image') return [{ type: 'image', value: { previewUrl: images.get(part.attachment.attachmentId).url } }]
+    if (part.type === 'file') return [{ type: 'file', value: part.attachment }]
+    return []
+  })
+}
+
 async function imageDimensions(url) {
   const image = new Image()
   image.src = url

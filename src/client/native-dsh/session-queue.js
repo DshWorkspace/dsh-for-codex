@@ -1,5 +1,5 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import { readInlineUserImages } from '../native-chat/attachments.js'
+import { readInlineUserImages, submissionAttachments } from '../native-chat/attachments.js'
 import { projectUserContent } from '../native-chat/events.js'
 import { userInputText } from '../../shared/user-input.js'
 
@@ -19,11 +19,7 @@ export function createSessionQueue(threadId, signal, enqueue, publishQuestions) 
       projectUserContent(`queue:${id}`, input, queueImages, { threadId, queuedSubmissionId: id })
     const queuedSteers = steers.map(({ item, status }) => {
       const content = projectQueuedContent(item)
-      const attachments = content.flatMap(part => {
-        if (part.type === 'image') return [{ type: 'image', value: { previewUrl: queueImages.get(part.attachment.attachmentId).url } }]
-        if (part.type === 'file') return [{ type: 'file', value: part.attachment }]
-        return []
-      })
+      const attachments = submissionAttachments(content, queueImages)
       return { item, status, requestId: item.id, placement: 'queued', text: userInputText(content), attachments }
     })
     inbox.set({ 'next-turn': submissions.map(item => ({ id: item.id, role: 'user',

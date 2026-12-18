@@ -37,7 +37,8 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
       if (contentType !== 'application/json') return json({ error: '只接受 JSON 请求。' }, 415)
       const input = await request.json().catch(() => null)
       const { threadId, action, expectedRevision, name, pinned, provider, model, reasoningEffort,
-        stopActivity, lastTurnId, beforeTurnId, itemId, text, headTurnId, modelDraft, permissionDraft, processId } = input ?? {}
+        stopActivity, lastTurnId, beforeTurnId, itemId, text, headTurnId, clientUserMessageId,
+        modelDraft, permissionDraft, processId } = input ?? {}
       if (typeof threadId !== 'string' || !threadId.trim()) return json({ error: '缺少 Codex 线程 ID。' }, 400)
       const signal = ownerSignal ? AbortSignal.any([request.signal, ownerSignal]) : request.signal
       let method
@@ -63,6 +64,9 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
       } else if ((action === 'revert' || (action === 'edit' && typeof itemId === 'string' && itemId.trim()
         && typeof text === 'string')) && typeof headTurnId === 'string' && headTurnId.trim()
         && typeof beforeTurnId === 'string' && beforeTurnId.trim()) {
+        // 旧页面可能不带提交 ID。新页面的 ID 必须在回退前通过原生参数校验。
+        if (action === 'edit' && clientUserMessageId !== undefined
+          && (typeof clientUserMessageId !== 'string' || !clientUserMessageId.trim())) return json({ error: '无效的消息 ID。' }, 400)
         method = 'thread/revert'
         params = { threadId, beforeTurnId }
       } else if (action !== 'model' || typeof provider !== 'string' || !provider || typeof model !== 'string' || !model
@@ -150,7 +154,7 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
               if (error instanceof CodexRpcError && [-32602, -32601, -32600].includes(error.code)) throw error
               return json({ error: '无法确认回退是否完成。请先核对当前会话。' }, 409)
             }
-            const sent = await sendAfterRevert(request, threadId, revised, signal)
+            const sent = await sendAfterRevert(request, threadId, revised, signal, clientUserMessageId)
             if (sent.error) return json({ error: sent.error }, 409)
             if (sent.turn?.id) titles?.schedule(runtime, undefined, sent.turn.id)
             return json(permission ? { ...sent, permission } : sent)

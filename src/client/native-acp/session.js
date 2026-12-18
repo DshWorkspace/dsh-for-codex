@@ -3,6 +3,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { rememberAcpOptions } from './defaults.js'
 import { acpAttachments } from './content.js'
+import { submissionAttachments } from '../native-chat/attachments.js'
 import { createAcpProjections } from './projections.js'
 import { createAcpEventProjector } from './events.js'
 import { createAcpTurnIndex } from '../../shared/acp-history.js'
@@ -68,7 +69,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
       edit?.(next)
       // DSH 单独显示发送进度。只有 Host 已受理的轮次才能停止，追加消息仍可停止原轮次。
       next.running = hostRunning
-      next.pendingSubmissions = [...submissions.values()].filter(item => item.accepted).map(item => item.echo)
+      next.pendingSubmissions = [...submissions.values()].filter(item => item.accepted || item.echo.editKey).map(item => item.echo)
     })
   }
 
@@ -246,13 +247,23 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     replyForm: (requestId, answer) => action('permission', { requestId, answer }),
     setConfigOption: (configId, value) => control('config', { configId, value }),
     cancel: () => control('cancel'),
-    beginSubmission({ mode, text, attachments, onAccept, onRetire }) {
+    beginSubmission({ mode, text, attachments: previews, onAccept, onRetire, edit }) {
       const key = JSON.stringify(text === '' ? [] : [{ type: 'text', text }])
-      const retry = attachments.length === 0 && receipts.get(key)
+      // 重发需要新的身份，不能复用输入栏里相同正文的待核对回执。
+      const retry = !edit && previews.length === 0 && receipts.get(key)
       const requestId = retry && retry !== sending ? retry.requestId : randomUUID()
-      submissions.set(requestId, { echo: { requestId, time: Date.now(), text, attachments,
-        placement: mode === 'steer' ? 'steering' : hostRunning ? 'queued' : 'transcript' }, onAccept, onRetire })
-      return { requestId, abandon: () => retire(requestId, failed) }
+      const echo = { requestId, time: Date.now(), text, attachments: previews,
+        placement: mode === 'steer' ? 'steering' : hostRunning ? 'queued' : 'transcript' }
+      if (edit) {
+        echo.editKey = edit.key
+        echo.attachments = submissionAttachments(edit.data.content, attachments)
+      }
+      submissions.set(requestId, { echo, onAccept, onRetire })
+      if (edit) publishInput()
+      return { requestId, abandon() {
+        retire(requestId, failed)
+        if (edit) publishInput()
+      } }
     },
     async prompt(content, mode, signal, requestId = randomUUID()) {
       const blocks = content.map(part => part.type === 'image'

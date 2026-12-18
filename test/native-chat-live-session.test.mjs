@@ -1152,6 +1152,44 @@ test('局域网 HTTP 下空闲会话提交后立即回显，队列确认与历�
   assert.equal(history.session.projections.faceOf('inbox').getSnapshot()['next-turn'][0]?.id, queuedForLater.id)
 })
 
+test('编辑重发跨越原生回退保留改稿和附件，只由同一次提交接手', async t => {
+  const source = mockTransport(t)
+  mockInsecureWebCrypto(t)
+  const ctx = { effect: install => t.after(install()) }
+  const history = createCodexHistory(ctx, { id: 'thread' })
+  const input = createSessionInput(ctx, 'thread', history, { getSnapshot: () => undefined, clear() {} })
+  const emit = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const file = { attachmentId: 'sha256:' + 'b'.repeat(64), name: '消息.txt', bytes: 5 }
+  const content = [...ask.content, fileAttachmentInput(file, '/stored/消息.txt')]
+  const snapshot = data => emit({ type: 'snapshot', replace: true, page: { data }, mode: 'live', status: { type: 'idle' } })
+  await snapshot([turn('old', 'completed', [{ ...ask, content }, answer])])
+  const original = history.events.getSnapshot().entries.find(({ event }) => event.type === 'user/message').event
+  const edit = { key: 'original', data: original.data }
+  const text = '/plan 按原文重发'
+  const onAccept = t.mock.fn()
+  const { requestId } = input.beginSubmission({ edit, text, onAccept })
+  const pending = () => history.session.getSnapshot().pendingSubmissions
+  const echo = pending()[0]
+  assert.equal(echo.text, text)
+  assert.equal(echo.editKey, edit.key)
+  assert.equal(echo.placement, 'transcript')
+  assert.equal(echo.attachments[0].value.name, file.name)
+  await snapshot([])
+  assert.deepEqual(pending(), [echo])
+  const sent = { ...ask, content: [{ type: 'text', text }] }
+  await emit({ type: 'change', turn: { id: 'new', status: 'inProgress' }, items: [{ ...sent, clientId: 'other' }] })
+  assert.deepEqual(pending(), [echo])
+  await emit({ type: 'change', turn: { id: 'new' }, items: [{ ...sent, id: 'resent', clientId: requestId }] })
+  assert.deepEqual(pending(), [])
+  assert.equal(onAccept.mock.callCount(), 1)
+
+  const rejected = input.beginSubmission({ edit, text: '/goal 保留草稿', onAccept })
+  assert.equal(pending()[0].text, '/goal 保留草稿')
+  rejected.abandon()
+  assert.deepEqual(pending(), [])
+  assert.equal(onAccept.mock.callCount(), 1)
+})
+
 function mockDraftPage(t) {
   const source = mockTransport(t)
   const storage = new Map()
