@@ -1,29 +1,18 @@
+import { turnMessages } from './history-read.mjs'
 import { acpHistoryTurns } from '../../shared/acp-history.js'
+import { acpMessageText } from '../../shared/acp-messages.js'
 
 export function inputText(blocks) {
-  return blocks.filter(block => block.type === 'text').map(block => block.text).join('').trim()
+  return acpMessageText(blocks).trim()
 }
 
 // ACP 续聊会重新分配工具 ID，文字也可能分片。仅在输入已核对的同一轮内按顺序关联。
 function outputs(log, from, end) {
   const answers = []
   const tools = []
-  let answer
-  for (let position = from; position < end; position++) {
-    const update = log[position].update
-    if (!update || update.childSessionId) continue
-    const { sessionUpdate: kind, messageId, content } = update
-    if (kind === 'tool_call') {
-      tools.push(update)
-      answer = undefined
-    } else if (kind === 'agent_message_chunk' || kind === 'agent_message') {
-      if (!answer || answer.messageId !== messageId) {
-        answer = { position, messageId, text: '' }
-        answers.push(answer)
-      }
-      if (kind === 'agent_message') answer.text = inputText(content)
-      else if (content?.type === 'text') answer.text += content.text
-    }
+  for (const item of turnMessages(log, from, end)) {
+    if (item.kind === 'tool') tools.push(item.call)
+    else if (item.kind === 'assistant') answers.push({ position: item.answerPosition, text: inputText(item.blocks) })
   }
   return { answers, tools }
 }

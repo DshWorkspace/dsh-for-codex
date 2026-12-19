@@ -1,21 +1,15 @@
 import { base64ToBytes } from '@deepseek-ai/dsh-util-crypto'
 import { inlineAttachmentId, readInlineUserImages } from '../native-chat/attachments.js'
+import { acpContentParts } from '../../shared/acp-messages.js'
 import { acpFileBlock } from '../../shared/acp-files.js'
 import { scopeTurnFile } from '../native-chat/file-links.js'
 import { toDiffHunks } from '../file-change.js'
-
-function parts(entry) {
-  if (entry.content) return entry.content
-  const part = entry.update?.content
-  if (Array.isArray(part)) return part.map(item => item.type === 'content' ? item.content : item)
-  return part ? [part] : []
-}
 
 /** 用 DSH 现有图片缓存解码内联内容。只为当前快照保留引用，相同位置内容变化时重新解码。 */
 export async function acpAttachments(log, queue, signal, previous, from = 0) {
   const pending = []
   function collect(id, entry) {
-    const content = parts(entry)
+    const content = acpContentParts(entry)
     if (!content.some(part => part?.type === 'image')) return
     pending.push(readInlineUserImages(id, content.map(part => part.type === 'image'
       ? { type: 'image', url: 'data:' + part.mimeType + ';base64,' + part.data } : part), signal, previous))
@@ -31,7 +25,7 @@ export async function acpAttachments(log, queue, signal, previous, from = 0) {
 }
 
 export function contentBlocks(entry, key, attachments) {
-  return parts(entry).flatMap((part, index) => {
+  return acpContentParts(entry).flatMap((part, index) => {
     if (part?.type === 'text') return [{ type: 'text', text: part.text }]
     if (part?.type === 'image') {
       const value = attachments.get(inlineAttachmentId(key, index))

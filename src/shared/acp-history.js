@@ -1,3 +1,5 @@
+import { acpContentParts } from './acp-messages.js'
+
 /** Host 与输入栏按同一组能力判断能否在新连接中打开原会话。 */
 export function canResumeSession(capabilities) {
   return Boolean(capabilities.loadSession || capabilities.sessionCapabilities?.resume != null)
@@ -115,8 +117,7 @@ export function createAcpTurnIndex() {
           current.content = entry.content ?? []
         } else if (!current.sent && update.content) {
           if (kind === 'user_message') current.content = []
-          if (Array.isArray(update.content)) current.content.push(...update.content)
-          else current.content.push(update.content)
+          current.content.push(...acpContentParts(entry))
         }
       } else if (current && acpAnswerUpdate(kind)) {
         current.answered = true

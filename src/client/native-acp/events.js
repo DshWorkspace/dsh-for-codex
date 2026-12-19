@@ -3,13 +3,8 @@ import { parseAcpTool, projectAcpTool } from './tools.js'
 import { projectFileLinks } from '../native-chat/file-links.js'
 import { createTurnEmitter } from '../native-chat/conversation-events.js'
 import { questionMarkdown } from '../native-chat/questions.js'
+import { appendAcpText, mergeAcpMessage } from '../../shared/acp-messages.js'
 import { acpHistoryTurns, acpTurnEnded } from '../../shared/acp-history.js'
-
-function appendChunk(blocks, type, text) {
-  const last = blocks.at(-1)
-  if (last?.type === type) last.text += text
-  else blocks.push({ type, text })
-}
 
 function reasonOf({ stopReason, error, errorCode }) {
   if (stopReason === 'error' && !error) error = 'Agent 未能完成此轮任务。'
@@ -51,7 +46,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
   function textItem(kind, time, type, text) {
     const items = (turn ?? open(time)).items
     if (items.at(-1)?.kind !== kind) items.push({ kind, time, blocks: [] })
-    appendChunk(items.at(-1).blocks, type, text)
+    appendAcpText(items.at(-1).blocks, type, text)
   }
   function emit(type, time, data, surfaceOp) {
     entries.push({ type: 'event', event: { type, time, data, seq: entries.length + 1, ...(surfaceOp && { surfaceOp }) } })
@@ -172,29 +167,9 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
         case 'agent_message_chunk':
         case 'agent_thought':
         case 'agent_thought_chunk': {
-          const user = kind.startsWith('user_')
-          if (user && !entry.replay && turn?.requestId !== undefined) break
-          const role = user ? 'user' : 'assistant'
-          const key = update.messageId && kind.replace(/_chunk$/, '') + ':' + update.messageId
-          let item = key && messages.get(key)
-          const current = turn ?? open(time)
-          if (!item) {
-            const previous = current.items.at(-1)
-            item = !key && previous?.kind === role && !previous.plan ? previous : { kind: role, time, position, blocks: [] }
-            if (item !== previous) current.items.push(item)
-            if (key) messages.set(key, item)
-          }
-          if (!kind.endsWith('_chunk')) item.blocks = []
-          // 没有 messageId 的推理和答复共用一个节点。用第一段正文关联 agy 的模型响应。
-          if (capabilities?.antigravity && kind.startsWith('agent_message') && !item.hasAnswer) {
-            item.position = position
-            item.hasAnswer = true
-          }
+          if (kind.startsWith('user_') && !entry.replay && turn?.requestId !== undefined) break
+          const item = mergeAcpMessage((turn ?? open(time)).items, messages, entry, position, blocks())
           item.model = update._meta?.['_claude/model'] ?? update._meta?.modelId ?? item.model
-          for (const block of blocks()) {
-            if (block.type === 'text') appendChunk(item.blocks, kind.startsWith('agent_thought') ? 'reasoning' : 'text', block.text)
-            else item.blocks.push(block)
-          }
           break
         }
         case 'compaction_update':
@@ -279,7 +254,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           }
           if (usedStep) row.nextStep(item.time)
           row.assistant(item.time, id, content, { kind: 'model', provider, model: item.model ?? '' }, {
-            ...(item.hasAnswer && { acpPosition: item.position }),
+            ...(capabilities?.antigravity && item.answerPosition != null && { acpPosition: item.answerPosition }),
             ...(item.plan && { acpPlan: item.blocks[0].text }),
           })
           usedStep = true

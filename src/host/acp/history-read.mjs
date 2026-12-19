@@ -1,10 +1,38 @@
 import { isDeepStrictEqual } from 'node:util'
+import { acpContentParts, acpMessageText, mergeAcpMessage } from '../../shared/acp-messages.js'
 import { AcpHostError } from './transport.mjs'
 import { grokRequest } from './extensions.mjs'
 
 export function replayEntry(update, timestamp) {
   const time = typeof timestamp === 'number' ? timestamp < 1e11 ? timestamp * 1000 : timestamp : Date.parse(timestamp)
   return { kind: 'update', update, time: Number.isFinite(time) ? time : Date.now(), replay: true }
+}
+
+/**
+ * 搜索和 agy 调用关联只取根轮次正文。沿用聊天的分片归并，不解码附件或构造工具卡片。
+ * 保留工具调用的位置，防止无 ID 的前后两段回复被拼成一条。
+ */
+export function turnMessages(log, from, end) {
+  const messages = new Map()
+  const items = []
+  const sent = log[from]?.kind === 'prompt' && log[from].requestId !== undefined
+  for (let position = from; position < end; position++) {
+    const entry = log[position]
+    const { update } = entry
+    if (update?.childSessionId) continue
+    const kind = update?.sessionUpdate
+    if (entry.kind === 'prompt' || entry.kind === 'steer') {
+      items.push({ kind: 'user', blocks: [{ type: 'text', text: acpMessageText(entry.content ?? []) }] })
+    } else if (kind === 'interjection' && update.text) {
+      items.push({ kind: 'user', blocks: [{ type: 'text', text: update.text }] })
+    } else if (kind === 'tool_call') {
+      items.push({ kind: 'tool', call: update })
+    } else if (kind === 'agent_message_chunk' || kind === 'agent_message'
+      || (kind === 'user_message_chunk' || kind === 'user_message') && (entry.replay || !sent)) {
+      mergeAcpMessage(items, messages, entry, position, acpContentParts(entry))
+    }
+  }
+  return items
 }
 
 /** 通知先入暂存区。取消、失败以及无效游标恢复都不能污染上一份成功的历史。 */

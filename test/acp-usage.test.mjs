@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { acpHistoryTurns } from '../src/shared/acp-history.js'
+import { antigravityActivity } from '../src/host/acp/antigravity-usage.mjs'
 import { acpProjections, createAcpProjections } from '../src/client/native-acp/projections.js'
 import { createAcpEventProjector } from '../src/client/native-acp/events.js'
 import { acpContextTimeline } from '../src/client/native-chat/context-timeline.js'
@@ -11,6 +12,23 @@ const update = (sessionUpdate, fields, time) => ({ kind: 'update', update: { ses
 const done = (time, usage) => ({ kind: 'done', time, usage })
 const usage = (inputTokens, outputTokens, cachedReadTokens) => ({ inputTokens, outputTokens, cachedReadTokens,
   totalTokens: inputTokens + outputTokens })
+
+test('agy 交错分片按消息 ID 归并，完整正文仍关联聊天中的首次输出位置', () => {
+  const log = [
+    update('user_message_chunk', { messageId: 'input', content: message('开始')[0] }, 1),
+    update('agent_message_chunk', { messageId: 'a', content: message('第一')[0] }, 2),
+    update('agent_message_chunk', { messageId: 'b', content: message('预览')[0] }, 3),
+    update('agent_message_chunk', { messageId: 'a', content: message('条')[0] }, 4),
+    update('agent_message', { messageId: 'b', content: message('第二条') }, 5),
+  ]
+  const measurements = new Map(['第一条', '第二条'].map((answer, step) => [step, { step, input: 'input', answer }]))
+  const { calls } = antigravityActivity({ log, measurements }, log)
+  const capabilities = { antigravity: true }
+  const events = createAcpEventProjector('agy', '/work', capabilities)(log, 0, 'idle', new Map(), acpHistoryTurns(log))
+  const positions = events.filter(row => row.event.type === 'assistant/message').map(row => row.event.data.acpPosition)
+  assert.deepEqual(positions, [1, 2])
+  assert.deepEqual(calls[1].map(call => call.messagePosition), positions)
+})
 
 test('agy 的中间答复和压缩不能用部分明细覆盖已结算的整轮用量', () => {
   const capabilities = { antigravity: true }

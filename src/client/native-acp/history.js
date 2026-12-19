@@ -1,4 +1,5 @@
 import { acpHistorySupport, acpHistoryTurns } from '../../shared/acp-history.js'
+import { acpMessageText } from '../../shared/acp-messages.js'
 import { messageAnchor } from '../native-dsh/message-anchor.js'
 import { searchResultLimit } from '../thread-search.js'
 
@@ -12,7 +13,7 @@ export function searchAcpMessages(entries, query, cursor = 0) {
     const target = messageAnchor(event)
     if (!target) continue
     const message = event.data.message ?? event.data
-    const text = message.content.filter(block => block.type === 'text').map(block => block.text).join('')
+    const text = acpMessageText(message.content)
     for (const match of text.matchAll(pattern)) {
       if (count++ < cursor) continue
       if (data.length === searchResultLimit) return { data, nextCursor: count - 1 }
@@ -68,7 +69,7 @@ export function attachAcpHistory(binding, capabilities, action, restore) {
     const content = turn.content
     return {
       beforeTurnId, headTurnId: turns.length,
-      text: content.filter(part => part.type === 'text').map(part => part.text).join(''),
+      text: acpMessageText(content),
       hasAttachments: content.some(part => part.type !== 'text'),
     }
   }

@@ -1182,10 +1182,33 @@ test('Grok 搜索越过被筛掉的分页，按原生提示位置分支且保留
   assert.deepEqual(f.calls.at(-1)[1], { sourceSessionId: sessionId, sourceCwd: cwd, newCwd: cwd, targetPromptIndex: 0 })
 })
 
+test('ACP 全局搜索与会话正文共用消息边界，完整消息替换分片，工具和子会话不串入', async () => {
+  const f = fixture({ v2: true }, assert.fail)
+  const log = [
+    chunk('user', '草稿', 'u'),
+    { sessionUpdate: 'user_message', messageId: 'u', content: [{ type: 'text', text: '已确认' }] },
+    chunk('agent', '第一段', 'a'), chunk('agent', '旧正文', 'b'), chunk('agent', '续写', 'a'),
+    { sessionUpdate: 'agent_message', messageId: 'b', content: [{ type: 'content', content: { type: 'text', text: '修订正文' } }] },
+    { ...chunk('agent', '子会话正文'), childSessionId: 'child' },
+    { sessionUpdate: 'tool_call', toolCallId: 'tool', title: 'test', status: 'completed' },
+    chunk('agent', '工具之后'),
+    chunk('user', '第二轮', 'u'), chunk('agent', '另一轮答复', 'a'),
+  ].map((update, time) => ({ kind: 'update', replay: true, time, update }))
+  f.record.applyHistory(f.transport, log)
+  const entries = projectAcpEvents(log, 'idle', 'test')
+  for (const query of ['已确认', '第一段续写', '修订正文', '工具之后', '另一轮答复']) {
+    assert.equal(searchAcpMessages(entries, query).data.length, 1, query)
+    assert.deepEqual((await f.act('search', { query })).items.map(item => item.snippet), [query])
+  }
+  for (const query of ['草稿', '旧正文', '第一段旧正文', '子会话正文', '修订正文工具之后']) {
+    assert.deepEqual((await f.act('search', { query })).items, [], query)
+  }
+})
+
 test('v2 完整消息覆盖增量内容，保留用户附件和精确的助手消息锚点', () => {
   const file = { type: 'resource_link', uri: 'file:///workspace/ref', name: 'ref' }
   const log = [chunk('user', 'partial', 'u'), {
-    sessionUpdate: 'user_message', messageId: 'u', content: [{ type: 'text', text: 'full' }, file],
+    sessionUpdate: 'user_message', messageId: 'u', content: [{ type: 'content', content: { type: 'text', text: 'full' } }, file],
   }, { sessionUpdate: 'agent_message', messageId: 'a', content: [{ type: 'text', text: 'answer' }] }]
     .map(update => ({ kind: 'update', update, replay: true }))
   const [turn] = acpHistoryTurns(log, { ...claude, v2: true })

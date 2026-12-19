@@ -1,3 +1,6 @@
+import { acpHistoryTurns } from '../../shared/acp-history.js'
+import { acpMessageText } from '../../shared/acp-messages.js'
+import { turnMessages } from './history-read.mjs'
 import { AcpHostError } from './transport.mjs'
 import { grokRequest } from './extensions.mjs'
 import { acpSessionInfo } from './session.mjs'
@@ -39,23 +42,19 @@ export async function listHistory(transport, cwd, signal) {
   return [...sessions.values()]
 }
 
-function loadedMessages(record) {
+function loadedMessages(log) {
+  if (!log?.length) return []
   const messages = []
-  let kind
-  for (const { content, update } of record?.snapshot.log ?? []) {
-    if (content) {
-      messages.push(content.map(part => part.text ?? '').join(''))
-      kind = undefined
+  const turns = acpHistoryTurns(log)
+  // 旧记录可能从助手消息开始。保留这段前缀，每遇到根输入就重置消息身份。
+  let from = 0
+  for (let index = 0; index <= turns.length; index++) {
+    const end = turns[index]?.start ?? log.length
+    if (from === end) continue
+    for (const item of turnMessages(log, from, end)) {
+      if (item.kind !== 'tool') messages.push(acpMessageText(item.blocks))
     }
-    if (['user_message', 'agent_message'].includes(update?.sessionUpdate) && Array.isArray(update.content)) {
-      messages.push(update.content.map(part => part.text ?? '').join(''))
-      kind = undefined
-      continue
-    }
-    if (update?.content?.type !== 'text' || !['user_message_chunk', 'agent_message_chunk'].includes(update.sessionUpdate)) continue
-    if (kind === update.sessionUpdate) messages[messages.length - 1] += update.content.text
-    else messages.push(update.content.text)
-    kind = update.sessionUpdate
+    from = end
   }
   return messages
 }
@@ -94,7 +93,7 @@ async function savedMessages(transport, info, record, signal) {
   }
   let messages
   if (transport.read) {
-    messages = loadedMessages({ snapshot: { log: await transport.read(info, signal) } })
+    messages = loadedMessages(await transport.read(info, signal))
   } else {
     // AIR 的批量元数据可同时请求多个 ID，正文快照却要求只传一个 ID 及其原始 cwd。
     const result = await transport.agent.request('_session/batch_get', {
@@ -162,7 +161,7 @@ export async function searchHistory(transport, catalog, records, request, signal
     signal.throwIfAborted()
     if (items.size > limit) break
     if (items.has(sessionId) || !matchesFilter(info)) continue
-    const match = contains(info.title) ? info.title : loadedMessages(records.get(sessionId)).find(contains)
+    const match = contains(info.title) ? info.title : loadedMessages(records.get(sessionId)?.snapshot.log).find(contains)
     if (match) add(info, match)
     else if ((transport.read && !records.get(sessionId)?.nativeSession) || air?.includes('sessionTranscriptText')) missing.push(info)
   }
