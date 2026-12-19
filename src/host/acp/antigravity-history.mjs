@@ -146,7 +146,7 @@ function projectTool(row, state, sessionId, emit) {
     const todos = planItems(rawInput?.steps)
     if (todos) {
       state.hasPlan = todos.length > 0
-      emit({ ...result, title: 'todo_write', rawInput: { todos } })
+      emit({ ...result, todos })
       emit({ sessionUpdate: 'plan', entries: todos })
       return
     }
@@ -156,11 +156,11 @@ function projectTool(row, state, sessionId, emit) {
     const label = job.kind === 'task' ? rawInput?.toolSummary : job.command
     state.jobs.set(job.id, { ...job, input: state.input, label })
     if (job.kind === 'task') {
-      if (call.agyTruncated?.includes('CommandLine')) {
+      if (!rawInput?.CommandLine || call.agyTruncated?.includes('CommandLine')) {
         // 保留后台配对标记，不把半截命令交给终端卡的复制操作。
         result.rawInput = { ...rawInput, run_in_background: true }
       } else {
-        result.title = 'bash'
+        result.kind = 'execute'
         result.rawInput = { command: job.command, description: label || job.command, run_in_background: true }
       }
     }

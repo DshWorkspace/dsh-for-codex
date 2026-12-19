@@ -1,6 +1,6 @@
 const locationKey = 'codexFileChanges'
 
-/** 复用 DSH 的轮次数据投影，聚合同一轮次内已成功保存的 Codex 文件改动。 */
+/** 复用 DSH 的轮次数据投影，聚合同一轮次内已成功保存的文件改动。 */
 export const codexTurnChanges = {
   kind: locationKey,
   match(event) {

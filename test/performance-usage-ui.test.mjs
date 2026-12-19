@@ -56,6 +56,7 @@ const hook = registerHooks({
   },
 })
 const { installPerformanceUsage } = await import('../src/client/native-dsh/performance-usage.jsx')
+const { installToolRows } = await import('../src/client/native-dsh/tool-rows.jsx')
 const { installModelCalls } = await import('../src/client/native-dsh/model-calls.jsx')
 const { toolDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/tool.ts')
 const { ToolCallTree } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/ToolCallTree.tsx')
@@ -342,23 +343,28 @@ test('工具节点使用 conversation 词典时，模型调用仍按 chat 词典
   assert.doesNotMatch(html, /number\.groupSeparator/)
 })
 
-test('Codex 失败工具行显示工具名和实际原因，展开仍保留完整参数和结构化结果', () => {
+test('Codex 和 ACP 共用失败与操作对象摘要，展开仍保留完整参数和结构化结果', () => {
   const tool = { options: { key: 'tool-call' }, inject: () => ({}), component: ToolCallTree }
-  installModelCalls({
+  const ctx = {
     effect: install => install(), on: () => () => {}, locale: { register() {}, bind: () => key => key },
     slots: { entries: slot => slot === 'conversation.chat.node' ? [tool] : [] },
-  }, id => id === 'codex')
+  }
+  installToolRows(ctx, id => id === 'codex' || id === 'acp')
+  installModelCalls(ctx, id => id === 'codex')
   const result = { content: [{ type: 'text', text: "An error occurred invoking 'search_files': 本机查询正忙，请稍后重试。" }],
     structuredContent: null, _meta: null }
   const item = { id: 'mcp', type: 'mcpToolCall', tool: 'search_files', status: 'failed', arguments: { text: '燕云十六声' }, result }
   const entries = projectCodexTurns([{ id: 'turn', status: 'completed', items: [item] }])
-  let state
-  for (const { event } of entries) {
-    const match = toolDefinition.match(event)
-    if (match) state = match.role === 'start' ? toolDefinition.start({}, { event }) : toolDefinition.update({ state }, { event })
+  function row(entries) {
+    let state
+    for (const { event } of entries) {
+      const match = toolDefinition.match(event)
+      if (match) state = match.role === 'start' ? toolDefinition.start({}, { event }) : toolDefinition.update({ state }, { event })
+    }
+    return { location: { turn: { start: entries[0].event } }, data: { root: state.root } }
   }
-  const node = { location: { turn: { start: entries[0].event } }, data: { root: state.root } }
-  function render(expanded, sessionId = 'codex') {
+  const native = row(entries)
+  function render(expanded, sessionId = 'codex', node = native) {
     return renderToStaticMarkup(createElement(tool.component, {
       node, sessionId, t: key => conversation[key], useDisclosure: () => ({ expanded }), useProjection: () => undefined,
       useContextMenu: () => ({}), useHostInfo: () => undefined, usePresentation: () => false,
@@ -372,8 +378,14 @@ test('Codex 失败工具行显示工具名和实际原因，展开仍保留完�
   assert.match(expanded, /燕云十六声/)
   assert.match(expanded, /An error occurred invoking/)
   assert.match(expanded, /structuredContent/)
-  assert.deepEqual(JSON.parse(state.root.content[0].text), result)
+  assert.deepEqual(JSON.parse(native.data.root.content[0].text), result)
   assert.doesNotMatch(render(false, 'other'), /本机查询正忙/)
+  const acp = status => row(projectAcpEvents([{ kind: 'update', time: 1, update: {
+    sessionUpdate: 'tool_call', toolCallId: 'id', title: 'search_files', rawInput: item.arguments, rawOutput: result, status,
+  } }], 'idle', 'custom'))
+  assert.match(render(false, 'acp', acp('failed')), /search_files · 本机查询正忙，请稍后重试。/)
+  assert.match(render(true, 'acp', acp('failed')), /structuredContent/)
+  assert.match(render(false, 'acp', acp('completed')), /search_files · 燕云十六声/)
 })
 
 test('DSH 简洁与详细模式显示各自的读数，其他来源保留原生速度和轮尾', () => {

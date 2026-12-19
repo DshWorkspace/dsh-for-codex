@@ -27,12 +27,18 @@ export function toolUpdate(call, done, callId) {
     content.push({ type: 'diff', path: success.path || path, oldText: success.beforeFullFileContent,
       newText: success.afterFullFileContent })
   }
-  const output = success?.interleavedOutput || success?.content || [success?.stdout, success?.stderr].filter(Boolean).join('\n')
+  // Grok 把非零退出放在 failure。保留原生失败状态，网页用明确的退出码区分命令退出和调用失败。
+  const shell = name === 'shell' ? success ?? result.failure : undefined
+  const receipt = shell ?? success
+  const output = receipt?.interleavedOutput || receipt?.content || [receipt?.stdout, receipt?.stderr].filter(Boolean).join('\n')
     || Object.values(result).find(value => value?.error)?.error
   const kind = { shell: 'execute', edit: 'edit', read: 'read', delete: 'delete', glob: 'search', grep: 'search' }[name] ?? 'other'
   return { sessionUpdate: done ? 'tool_call_update' : 'tool_call', toolCallId: call.toolCallId || callId,
-    title: command || description || [name, path || pattern || query].filter(Boolean).join(' '), kind,
-    rawInput: { command, path, query, pattern, description }, content, rawOutput: output,
+    title: command || description || [name, path || pattern || query].filter(Boolean).join(' '), kind, name,
+    ...(Number.isSafeInteger(shell?.exitCode) && { exitCode: shell.exitCode }),
+    ...(Number.isFinite(shell?.executionTime) && { durationMs: shell.executionTime }),
+    rawInput: { command, path, query, pattern, description, ...(shell?.workingDirectory && { workdir: shell.workingDirectory }) },
+    content, rawOutput: output,
     ...(todos && { todos, merge: args.merge }),
     status: !done ? 'in_progress' : failure ? 'failed' : 'completed' }
 }

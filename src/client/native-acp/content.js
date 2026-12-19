@@ -53,7 +53,7 @@ export function acpChanges(content, cwd) {
         const diffs = toDiffHunks({ path, kind: { type: 'update' }, diff: patch.text })
         return [{ path, diffs: diffs ?? [], ...(!diffs && { raw: patch.text }) }]
       }
-      if (typeof item.newText === 'string') return [{ path, diffs: [{ path, oldText: item.oldText ?? null, newText: item.newText }] }]
+      if (typeof change.newText === 'string') return [{ path, diffs: [{ path, oldText: change.oldText ?? null, newText: change.newText }] }]
       return [{ path, diffs: [], raw: path }]
     })
   })
@@ -63,10 +63,21 @@ export function acpChanges(content, cwd) {
 export function observeTerminal(terminals, update) {
   const id = update.terminalId
   if (!id) return
+  // v2 可以只补退出状态。空快照清空正文，缺少正文的通知保留此前的分片。
+  const terminal = terminals.get(id) ?? {}
   const data = update.output?.data ?? update.data
-  if (typeof data !== 'string') return
-  try {
-    const previous = update.sessionUpdate === 'terminal_update' ? '' : terminals.get(id) ?? ''
-    terminals.set(id, previous + new TextDecoder().decode(Uint8Array.from(atob(data), char => char.charCodeAt(0))))
-  } catch { /* 无效的终端帧不影响工具原生输出。 */ }
+  if (typeof data === 'string') {
+    try {
+      const snapshot = update.sessionUpdate === 'terminal_update'
+      const bytes = Uint8Array.from(atob(data), char => char.charCodeAt(0))
+      if (snapshot || !terminal.decoder) terminal.decoder = new TextDecoder()
+      terminal.output = (snapshot ? '' : terminal.output ?? '') + terminal.decoder.decode(bytes, { stream: true })
+    } catch { /* 无效的终端帧不影响工具原生输出。 */ }
+  }
+  if (update.exitStatus) {
+    terminal.exitCode = update.exitStatus.exitCode
+    if (terminal.decoder) terminal.output += terminal.decoder.decode()
+    terminal.decoder = undefined
+  }
+  terminals.set(id, terminal)
 }

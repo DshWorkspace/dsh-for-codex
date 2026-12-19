@@ -1,7 +1,7 @@
 import { acpChanges, contentBlocks, observeTerminal } from './content.js'
-import { antigravityTool } from './antigravity-tools.js'
+import { parseAcpTool, projectAcpTool } from './tools.js'
 import { projectFileLinks } from '../native-chat/file-links.js'
-import { projectQuestionReply } from '../native-chat/tools.js'
+import { createTurnEmitter } from '../native-chat/conversation-events.js'
 import { questionMarkdown } from '../native-chat/questions.js'
 import { acpHistoryTurns, acpTurnEnded } from '../../shared/acp-history.js'
 
@@ -20,18 +20,9 @@ function reasonOf({ stopReason, error, errorCode }) {
   return { kind: 'completed' }
 }
 
-function toolOutput(call, terminals) {
-  const terminal = call.content?.find(item => item.type === 'terminal')
-  const output = call._meta?.terminal_output?.data ?? terminals.get(terminal?.terminalId)
-  if (output) return output
-  const text = call.content?.flatMap(item =>
-    item.type === 'content' && item.content?.type === 'text' ? [item.content.text] : []).join('\n')
-  return text || (call.rawOutput === undefined ? '' : typeof call.rawOutput === 'string' ? call.rawOutput : JSON.stringify(call.rawOutput))
-}
-
 /** 把 Agent 重放及在线更新交给同一原生 DSH 对话投影，按请求 ID 合并网页输入与 Agent 回显。 */
-export function projectAcpEvents(log, status, provider, attachments = new Map(), cwd, history = acpHistoryTurns(log)) {
-  return createAcpEventProjector(provider, cwd)(log, 0, status, attachments, history)
+export function projectAcpEvents(log, status, provider, attachments = new Map(), cwd, capabilities) {
+  return createAcpEventProjector(provider, cwd, capabilities)(log, 0, status, attachments, acpHistoryTurns(log, capabilities))
 }
 
 /** 只转换新增日志。已发布的事件不可变，重投影从仍在变化的最早轮次开始。 */
@@ -233,10 +224,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           }
           if (entry.answers) item.answers = entry.answers
           // 按工具更新解析一次，避免后续每个文字分片都重新处理整段文件和命令输出。
-          if (capabilities?.antigravity) {
-            const { call } = item
-            item.card = antigravityTool(call, cwd, entry.replay, call.rawOutput?.output ?? toolOutput(call, terminals))
-          }
+          item.card = parseAcpTool(item.call, cwd, entry.replay, capabilities)
           if (item.call.status === 'in_progress' && item.call.rawInput?.run_in_background && item.call.rawOutput) {
             backgroundTools.set(id, item)
           } else backgroundTools.delete(id)
@@ -253,10 +241,10 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
       const end = turns[index].end ?? (status === 'idle' && index === turns.length - 1
         ? { time: log.at(-1)?.time, reason: { kind: 'completed' } } : undefined)
       const turn = index + 1
-      let step = 1
+      const row = createTurnEmitter(emit, turn)
       let usedStep = false
-      emit('turn/start', time, { turn, codexTurnId: String(turn) })
-      emit('step/start', time, { turn, step })
+      row.start(time, String(turn))
+      row.nextStep(time)
       for (let index = 0; index < items.length; index++) {
         const item = items[index]
         const id = `acp:${turn}:${index}`
@@ -266,13 +254,9 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           if (!item.blocks.length) continue
           const rpcId = item.rpcId ?? requestId
           const message = { id, role: 'user', content: item.blocks.map(block => ({ ...block })), source: { kind: 'user', acpPosition: item.position, ...(rpcId && { rpcId }) } }
-          if (item.steer) {
-            emit('agent/inbox/spliced', item.time, { target: 'next-step', start: 0, inserted: [message] })
-            emit('agent/inbox/spliced', item.time, { target: 'next-step', start: 0, removedCount: 1, inserted: [] })
-          }
-          emit('user/message', item.time, message, 'append')
+          row.user(item.time, message, item.steer)
         } else if (item.kind === 'compact') {
-          emit(item.start ? 'compaction/start' : 'compaction/end', item.time, { turn, step, compactionId: 'acp:' + turn })
+          row.compact(item.time, 'acp:' + turn, item.start)
         } else if (item.kind === 'assistant' || waiting) {
           const content = waiting ? [{ type: 'text', text: questionMarkdown(item.questions.map(q =>
             ({ title: q.question, options: q.options.map(option => option.label) }))) }] : item.blocks.map(block => ({ ...block }))
@@ -280,51 +264,31 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           if (!waiting && cwd) for (const block of content) {
             if (block.type === 'text' && block.text.includes(']')) block.text = projectFileLinks(block.text, cwd)
           }
-          if (usedStep) {
-            emit('step/end', item.time, { turn, step })
-            emit('step/start', item.time, { turn, step: ++step })
-          }
-          emit('assistant/message', item.time, { turn, step, stream: [],
+          if (usedStep) row.nextStep(item.time)
+          row.assistant(item.time, id, content, { kind: 'model', provider, model: item.model ?? '' }, {
             ...(item.hasAnswer && { acpPosition: item.position }),
             ...(item.plan && { acpPlan: item.blocks[0].text }),
-            message: { id, role: 'assistant', content, source: { kind: 'model', provider, model: item.model ?? '' } },
-          }, 'append')
+          })
           usedStep = true
         } else {
           const { call } = item
           const callId = `acp:${turn}:${call.toolCallId}`
-          const changes = item.card?.changes ?? acpChanges(call.content, cwd)
-          const diffs = changes.flatMap(change => change.diffs)
-          const meta = changes.length ? { codexFileChanges: changes, ...(diffs.length && { diffs }) } : item.card?.meta
           // 只有已配对的成功回执才能打开「查看回答」。失败和残缺回执仍可检查原始输入输出。
           const answers = call.status === 'completed' ? item.answers : undefined
           const question = item.questions && (answers || ['pending', 'in_progress'].includes(call.status))
             ? { toolCallId: call.toolCallId, questions: item.questions, answers } : undefined
-          const reply = question ? projectQuestionReply(question) : item.card
-          const name = reply?.name ?? (changes.length ? 'edit' : call.title ?? call.name ?? call.toolCallId)
           const terminal = ['completed', 'failed', 'cancelled'].includes(call.status)
           const task = !terminal && item.task
-          const args = task ? { ...reply?.args, run_in_background: true }
-            : reply?.args ?? call.rawInput ?? (call.locations ? { locations: call.locations } : {})
-          emit('tool/call', item.time, { turn, step, callId, name, arguments: JSON.stringify(args),
-            ...(question && { acpQuestion: question }) })
           // DSH 的后台命令在启动时返回任务回执。缺少回执会被下一步视为中断。
           const launched = backgroundTools.get(call.toolCallId) === item
-          if (launched || terminal || task) {
-            const text = task ? task.output ?? task.id : reply?.output ?? toolOutput(call, terminals)
-            const content = [{ type: 'text', text }]
-            emit('tool/result', item.updatedAt, { turn, step, ...(meta && { meta }),
-              ...(item.timed && item.updatedAt > item.time && { acpCompletedAtMs: item.updatedAt }), message: {
-              id, role: 'tool', source: { kind: 'tool', callId }, toolCallId: callId, content, isError: task ? ['failed', 'cancelled'].includes(task.status) : !launched && call.status !== 'completed',
-            } }, 'append')
-          }
+          const card = projectAcpTool(item, terminals, launched, task, question)
+          const result = (launched || terminal || task) && { id, time: item.updatedAt,
+            ...(item.timed && item.updatedAt > item.time && { acpCompletedAtMs: item.updatedAt }) }
+          row.tool(item.time, callId, card, result, question && { acpQuestion: question })
           usedStep = true
         }
       }
-      if (end) {
-        emit('step/end', end.time, { turn, step })
-        emit('turn/end', end.time, { turn, reason: end.reason })
-      }
+      if (end) row.end(end.time, end.reason)
     }
     return entries
   }

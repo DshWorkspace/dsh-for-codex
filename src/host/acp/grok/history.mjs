@@ -35,9 +35,14 @@ message EditCall { Path args = 1; EditResult result = 2; }
 message EditResult { Edit success = 1; bytes writePermissionDenied = 4; bytes rejected = 6; bytes error = 7; }
 message Edit { string path = 1; string beforeFullFileContent = 6; string afterFullFileContent = 7; }
 message ShellCall { Command args = 1; ShellResult result = 2; }
-message Command { string command = 1; }
-message ShellResult { Output success = 1; bytes failure = 2; bytes timeout = 3; bytes rejected = 4; bytes permissionDenied = 7; }
-message Output { string stdout = 5; string stderr = 6; string interleavedOutput = 10; }
+message Command { string command = 1; string description = 15; }
+message ShellResult { Output success = 1; ShellFailure failure = 2; bytes timeout = 3; bytes rejected = 4; bytes permissionDenied = 7; }
+// 两种回执的合并输出字段不同。只有失败回执实际记录了非零退出码。
+message Output { string workingDirectory = 2; string stdout = 5; string stderr = 6; uint64 executionTime = 7; string interleavedOutput = 10; }
+message ShellFailure {
+  string workingDirectory = 2; int32 exitCode = 3; string stdout = 5; string stderr = 6;
+  uint64 executionTime = 7; string interleavedOutput = 9;
+}
 message ShellOutput { string stdout = 1; string stderr = 2; }
 `)
 

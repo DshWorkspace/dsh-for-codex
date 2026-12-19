@@ -31,6 +31,7 @@ const hook = registerHooks({
   resolve(specifier, context, next) {
     if (specifier === '@deepseek-ai/dsh-client-store') return { shortCircuit: true, url: storeModule }
     if (specifier === './live-watch.js' || specifier === '../live-watch.js') return { shortCircuit: true, url: liveWatchModule }
+    if (specifier.endsWith('/chat/StatsPills.tsx')) return { shortCircuit: true, url: 'data:text/javascript,export const formatDuration = null' }
     if (specifier.endsWith('/components/ToolRow.tsx')) return { shortCircuit: true, url: 'data:text/javascript,export const ToolRow = null' }
     const source = {
       '@deepseek-ai/dsh-client-ui-primitives': `export const Button = null, DisclosureRow = null, IconApiOutlineMedium = null,
@@ -3094,7 +3095,7 @@ for (const type of ['snapshot', 'change']) {
     const stringify = JSON.stringify
     let failOnce = true
     t.mock.method(JSON, 'stringify', (value, ...options) => {
-      if (failOnce && value?.description === command.command) {
+      if (failOnce && value?.command === command.command) {
         failOnce = false
         throw new Error('工具投影失败')
       }

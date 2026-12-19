@@ -8,6 +8,7 @@ import { loadCodexThread } from './native-dsh/catalog.js'
 import { installLiveStatus } from './native-dsh/live-status.jsx'
 import { installMessageSearch } from './native-dsh/message-search.jsx'
 import { installArchiveView } from './native-dsh/archive-view.jsx'
+import { installToolRows } from './native-dsh/tool-rows.jsx'
 import { installTurnChanges } from './native-dsh/turn-changes.jsx'
 import { installImageViews } from './native-dsh/image-view.jsx'
 import { installTurnFork } from './native-dsh/turn-fork.jsx'
@@ -99,6 +100,7 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
       installLiveStatus(ctx, catalog.store, aggregate)
       installMessageSearch(ctx, nativeThreadId)
       installArchiveView(ctx, deleteSession, nativeThreadId)
+      installToolRows(ctx, ownsWorkspace)
       installTurnChanges(ctx)
       installImageViews(ctx)
       installVisualizePreview(ctx, nativeThreadId)

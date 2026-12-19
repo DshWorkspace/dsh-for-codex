@@ -1,5 +1,7 @@
 import { inlineAttachmentId } from './attachments.js'
-import { cancelledToolId, projectQuestionReply, projectTool } from './tools.js'
+import { cancelledToolId, projectTool } from './tools.js'
+import { projectQuestionReply } from './tool-cards.js'
+import { createTurnEmitter } from './conversation-events.js'
 import { projectQuestionHistory, questionMarkdown, questionReplyContent, turnQuestions } from './questions.js'
 import { projectFileLinks } from './file-links.js'
 import { projectVisualizeReferences } from './visualize.js'
@@ -241,21 +243,18 @@ function turnEvents(turn, number, {
         content: [textBlock(`/goal ${goalInput.objective}`)] }
     }
   }
-  const turnIdentity = { turn: number, codexTurnId: turn.id }
   if (startedAt !== previous?.startedAt || goalMessageId !== previous?.goalMessageId) from = 0
-  if (from === 0) emit('turn/start', startedAt, turnIdentity)
 
   // 每条原生记录保存后续投影所需的步号、时间和事件位置。改写时从首条变化恢复。
   let { offset = 0, step = 0, activity = false, hasUserInput = false, hasCompaction = false,
     lastTime = startedAt } = checkpoints?.[from - 1] ?? {}
   if (checkpoints) checkpoints.length = from
-  const coordinates = () => ({ turn: number, step })
+  const row = createTurnEmitter(emit, number, step)
+  if (from === 0) row.start(startedAt, turn.id)
   function beginItem(start, end, startsMessage) {
     // DSH 每步容纳一条助手消息。预览和正式记录共用分步规则，首步保留轮首输入。
-    if (step === 0 || (activity && startsMessage)) {
-      if (step > 0) emit('step/end', lastTime, coordinates())
-      step++
-      emit('step/start', start, coordinates())
+    if (row.step === 0 || (activity && startsMessage)) {
+      row.nextStep(start, lastTime)
       activity = false
     }
     lastTime = end
@@ -283,13 +282,13 @@ function turnEvents(turn, number, {
     beginItem(start, end, isAssistant || isUser)
 
     if (item.type === 'agentRelay') {
-      emit('user/message', end, agentRelay(item), 'append')
+      row.user(end, agentRelay(item))
       return
     }
     if (item.type === 'codexQuestionReply') {
-      emit('user/message', end, { id: item.id, role: 'user', content: [textBlock(JSON.stringify(questionReplyContent(item.replies)))],
+      row.user(end, { id: item.id, role: 'user', content: [textBlock(JSON.stringify(questionReplyContent(item.replies)))],
         source: { kind: 'user-question-reply', callId: item.itemId, outcome: 'answered', rpcId: item.clientId },
-      }, 'append')
+      })
       activity = true
       return
     }
@@ -299,12 +298,7 @@ function turnEvents(turn, number, {
         const content = projectUserContent(item.id, item.content, attachments, fileLocation)
         const message = { id: item.id, role: 'user', content, source: { kind: 'user', ...(item.clientId && { rpcId: item.clientId }),
           ...(goalMessageId && item.id === goalMessageId && { codexGoal: true }) } }
-        if (hasUserInput) {
-          // Codex 的轮内追加已被正式接纳。DSH 用 next-step 的领取记录识别同一个用户气泡为插话。
-          emit('agent/inbox/spliced', start, { target: 'next-step', start: 0, inserted: [message] })
-          emit('agent/inbox/spliced', start, { target: 'next-step', start: 0, removedCount: 1, inserted: [] })
-        }
-        emit('user/message', start, message, 'append')
+        row.user(start, message, hasUserInput)
         hasUserInput = true
         return
       }
@@ -313,47 +307,28 @@ function turnEvents(turn, number, {
     activity = true
     if (isSubagentActivity) {
       const { id, kind, agentThreadId, agentPath } = item
-      emit(subagentActivityEvent, end, { ...coordinates(), id, kind, agentThreadId, agentPath })
+      emit(subagentActivityEvent, end, { ...row.coordinates(), id, kind, agentThreadId, agentPath })
       return
     }
     if (item.type === 'contextCompaction') {
       hasCompaction = true
       // 使用 DSH 自带的压缩行，完成时间来自原生条目。旧记录也可用成功结束的轮次确认完成。
-      const data = { ...coordinates(), compactionId: item.id }
-      emit('compaction/start', start, data)
-      if (item.completedAtMs != null || turn.status === 'completed') emit('compaction/end', end, data)
+      row.compact(start, item.id, true)
+      if (item.completedAtMs != null || turn.status === 'completed') row.compact(end, item.id, false)
       return
     }
     if (isAssistant) {
       const phase = reviewPhase ?? item.phase
-      emit('assistant/message', end, {
-        ...coordinates(),
-        message: { id: item.id, role: 'assistant', content: [block], source },
-        stream: [],
-        ...(phase != null && { codexPhase: phase }),
-      }, 'append')
+      row.assistant(end, item.id, [block], source, phase != null ? { codexPhase: phase } : undefined)
       return
     }
 
-    const { name, args, output, meta, isError } = replies ? projectQuestionReply(replies, item.clientId)
+    const card = replies ? projectQuestionReply(replies, item.clientId)
       : projectTool(item, cwd, turnImageViews?.[turn.id]?.[item.id], turn.id)
     // 事件时间可借用相邻条目的时间。统计归属和计时只认工具自己的原生时间。
     const codexTool = { id: item.id, type: item.type, startedAtMs: item.startedAtMs }
-    emit('tool/call', start, { ...coordinates(), callId: item.id, name, arguments: JSON.stringify(args), codexTool })
-    if (item.status === 'inProgress') return
-    emit('tool/result', end, {
-      ...coordinates(),
-      codexCompletedAtMs: item.completedAtMs,
-      message: {
-        id: item.id,
-        role: 'tool',
-        content: [textBlock(output)],
-        source: { kind: 'tool', callId: item.id },
-        toolCallId: item.id,
-        isError,
-      },
-      ...(meta && { meta }),
-    }, 'append')
+    const result = item.status !== 'inProgress' && { id: item.id, time: end, codexCompletedAtMs: item.completedAtMs }
+    row.tool(start, item.id, card, result, { codexTool })
   }
 
   if (from === 0 && syntheticGoal) projectItem(syntheticGoal)
@@ -362,7 +337,7 @@ function turnEvents(turn, number, {
   for (let index = from; index < items.length; index++) {
     const item = items[index]
     projectItem(item)
-    checkpoints?.push({ offset: offset + events.length, step, activity, hasUserInput, hasCompaction, lastTime })
+    checkpoints?.push({ offset: offset + events.length, step: row.step, activity, hasUserInput, hasCompaction, lastTime })
     if (item.type === 'contextCompaction' && item.completedAtMs == null) openCompactionIndex = Math.min(openCompactionIndex, index)
   }
   if (checkpoints && turn.status === 'inProgress') {
@@ -373,20 +348,18 @@ function turnEvents(turn, number, {
   if (previews) {
     for (const { itemId, startedAtMs, text } of previews) {
       beginItem(startedAtMs, startedAtMs, true)
-      emit('assistant/live-chunk', startedAtMs, { ...coordinates(), attemptId: itemId, chunk: textDelta(text) })
+      emit('assistant/live-chunk', startedAtMs, { ...row.coordinates(), attemptId: itemId, chunk: textDelta(text) })
       activity = true
     }
   }
   if (turn.status !== 'inProgress') {
-    if (step > 0) emit('step/end', lastTime, coordinates())
-    emit('turn/end', milliseconds(turn.completedAt) ?? lastTime, {
-      ...turnIdentity,
-      reason: turnEndReason(turn),
+    row.end(milliseconds(turn.completedAt) ?? lastTime, turnEndReason(turn), {
+      codexTurnId: turn.id,
       ...(hasCompaction && turn.status === 'completed' && { codexCompacted: true }),
       ...(turn.durationMs != null && { codexDurationMs: turn.durationMs }),
       ...(goalCompletion && { codexGoalCompletion: goalCompletion }),
       ...(turn.error && { codexError: turn.error }),
-    })
+    }, lastTime)
   }
   return { offset, events }
 }
