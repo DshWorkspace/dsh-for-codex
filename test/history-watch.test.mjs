@@ -3,7 +3,9 @@ import { EventEmitter, once } from 'node:events'
 import { watch } from 'node:fs'
 import { appendFile, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
+import { createCatalogActivityMonitor } from '../src/host/catalog-activity.mjs'
 import { watchNativeHistory } from '../src/host/history-watch.mjs'
 import { readAntigravityHistory, watchAntigravity } from '../src/host/acp/antigravity-history.mjs'
 import { terminal, input, step, sessionId } from './support/acp-history.mjs'
@@ -66,6 +68,103 @@ async function fixture(t) {
   })
   return { directory, controller }
 }
+
+function activityIndex(directory) {
+  const db = new DatabaseSync(join(directory, 'thread_history_1.sqlite'))
+  db.exec(`PRAGMA journal_mode = WAL;
+    CREATE TABLE thread_history_projection_state (thread_id TEXT PRIMARY KEY, next_rollout_ordinal INTEGER NOT NULL);
+    CREATE TABLE thread_items (thread_id TEXT, rollout_ordinal INTEGER, created_at_ms INTEGER, item_type TEXT,
+      PRIMARY KEY (thread_id, rollout_ordinal));`)
+  return db
+}
+
+test('目录活动首次核对让出事件循环，后续单行变化不向 Host 返回整个检查点列表', { timeout: 5000 }, async t => {
+  const { directory, controller } = await fixture(t)
+  using db = activityIndex(directory)
+  db.exec(`WITH RECURSIVE threads(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM threads WHERE n < 2000)
+      INSERT INTO thread_history_projection_state SELECT cast(n AS TEXT), 1 FROM threads;`)
+  const append = db.prepare("INSERT INTO thread_items VALUES (?, ?, ?, 'agentMessage')")
+  const advance = db.prepare('UPDATE thread_history_projection_state SET next_rollout_ordinal = ? WHERE thread_id = ?')
+  const time = Date.now() + 10000
+  append.run('1', 0, time)
+  const prepare = DatabaseSync.prototype.prepare
+  let rows = 0, reader
+  // 统计实际从 SQLite 返回给 JS 的记录数，不依赖查询文本或机器速度。
+  t.mock.method(DatabaseSync.prototype, 'prepare', function (...args) {
+    const statement = prepare.apply(this, args)
+    if (this === db) return statement
+    reader = this
+    const { all, iterate } = statement
+    statement.all = function (...args) {
+      const result = all.apply(this, args)
+      rows += result.length
+      return result
+    }
+    statement.iterate = function* (...args) {
+      for (const row of iterate.apply(this, args)) {
+        rows++
+        yield row
+      }
+    }
+    return statement
+  })
+  const watch = createCatalogActivityMonitor()
+  let next = Promise.withResolvers()
+  const seen = []
+  watch(directory, value => { seen.push(value.entries); next.resolve() }, controller.signal)
+  const initial = rows
+  await next.promise
+  assert.deepEqual(seen, [[['1', time]]])
+  assert.ok(initial < 2000, '首次读取不应同步处理全部会话')
+  next = Promise.withResolvers()
+  rows = 0
+  db.exec('BEGIN')
+  append.run('2', 1, time + 1)
+  advance.run(2, '2')
+  db.exec('COMMIT')
+  await next.promise
+  assert.deepEqual(seen[1], [['2', time + 1]])
+  assert.ok(rows < 10, '单次更新返回了 ' + rows + ' 行')
+  controller.abort()
+  assert.equal(reader.isOpen, false)
+})
+
+test('目录活动快速重连仍能收到首帧，删除、重建和检查点回退后继续跟随', { timeout: 5000 }, async t => {
+  const { directory, controller } = await fixture(t)
+  using db = activityIndex(directory)
+  const watch = createCatalogActivityMonitor()
+  const time = Date.now() + 1000
+  const message = db.prepare("INSERT OR REPLACE INTO thread_items VALUES (?, ?, ?, 'agentMessage')")
+  const cursor = db.prepare('INSERT OR REPLACE INTO thread_history_projection_state VALUES (?, ?)')
+  const first = new AbortController()
+  message.run('a', 1, time)
+  cursor.run('a', 2)
+  watch(directory, () => {}, first.signal)
+  first.abort()
+  const received = new EventEmitter()
+  const initial = once(received, 'activity')
+  watch(directory, frame => received.emit('activity', Object.fromEntries(frame.entries)), controller.signal)
+  assert.deepEqual(await initial, [{ a: time }])
+  const removed = once(received, 'activity')
+  db.exec("BEGIN; DELETE FROM thread_history_projection_state WHERE thread_id = 'a'")
+  message.run('b', 2, time + 1)
+  cursor.run('b', 3)
+  db.exec('COMMIT')
+  assert.deepEqual(await removed, [{ b: time + 1 }])
+  const returned = once(received, 'activity')
+  db.exec('BEGIN')
+  message.run('a', 1, time + 2)
+  cursor.run('a', 2)
+  cursor.run('b', 1)
+  db.exec('COMMIT')
+  assert.deepEqual(await returned, [{ a: time + 2 }])
+  const after = once(received, 'activity')
+  db.exec('BEGIN')
+  message.run('b', 1, time + 3)
+  cursor.run('b', 2)
+  db.exec('COMMIT')
+  assert.deepEqual(await after, [{ b: time + 3 }])
+})
 
 test('监听配置的 SQLite 目录，包括新建和替换后的历史 WAL', async t => {
   const { directory, controller } = await fixture(t)
