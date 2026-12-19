@@ -147,16 +147,18 @@ export function createQuestionBridge(socketPath, ownerSignal) {
     }
     const state = watched.get(threadId)
     state.listeners.add(listener)
-    state.text.replay(listener)
-    for (const type of new Set([...state.requests.values()].map(entry => entry.type))) {
-      listener(frame(state, type))
-    }
+    // 重放也会占用发送队列，超限时会在 listener 内同步取消当前观察。
     lifetime.addEventListener('abort', () => {
       state.listeners.delete(listener)
       if (state.listeners.size) return
       watched.delete(threadId)
       release(state)
     }, { once: true })
+    state.text.replay(value => { if (!lifetime.aborted) listener(value) })
+    for (const type of new Set([...state.requests.values()].map(entry => entry.type))) {
+      if (lifetime.aborted) break
+      listener(frame(state, type))
+    }
     return {
       update(status) {
         if (!lifetime.aborted) update(state, status)

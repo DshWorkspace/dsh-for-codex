@@ -133,6 +133,33 @@ test('实时文字在运行时共享原生连接，中途加入补齐开头，�
   await closed
 })
 
+test('同步重放时取消只移除当前查看者，最后一位离开后释放原生连接', { timeout: 3000 }, async t => {
+  const native = await nativeQuestions(t, { approvals: [requests.command] })
+  const bridge = createQuestionBridge(native.socketPath, t.signal)
+  const first = new AbortController()
+  const ready = Promise.withResolvers()
+  const changed = Promise.withResolvers()
+  bridge.observe(threadId, frame => {
+    if (frame.type === 'questions') (frame.requests.length ? ready : changed).resolve()
+  }, first.signal).update(waiting)
+  await ready.promise
+  const [client] = native.sockets.clients
+  const second = new AbortController()
+  const received = []
+  bridge.observe(threadId, frame => {
+    received.push(frame.type)
+    // 发送队列超限会在回调返回前取消观察，此时仍有其他类型的请求等待重放。
+    second.abort()
+  }, second.signal).update(waiting)
+  native.resolved(client, 42)
+  await changed.promise
+  assert.deepEqual(received, ['approvals'])
+  const closed = once(client, 'close')
+  first.abort()
+  bridge.observe(threadId, () => assert.fail('已关闭的连接不能再重放请求'), t.signal)
+  await closed
+})
+
 test('实时文字断线后撤掉残句，重连从原生重放的前缀续接', { timeout: 5000 }, async t => {
   const status = { type: 'active', activeFlags: [] }
   const native = await nativeQuestions(t, { status, questions: [] })
