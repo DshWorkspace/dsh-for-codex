@@ -1175,6 +1175,71 @@ test('局域网 HTTP 下空闲会话提交后立即回显，队列确认与历�
   assert.equal(history.session.projections.faceOf('inbox').getSnapshot()['next-turn'][0]?.id, queuedForLater.id)
 })
 
+test('空轮次中断只撤下已接纳的对应提交，迟到的回执也能核对已结束的轮次', async t => {
+  const source = mockTransport(t)
+  const ctx = { effect: install => t.after(install()) }
+  const history = createCodexHistory(ctx, { id: 'thread' })
+  const input = createSessionInput(ctx, 'thread', history, { getSnapshot: () => undefined, clear() {} })
+  const emit = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const pending = () => history.session.getSnapshot().pendingSubmissions.map(item => item.requestId)
+  const status = { type: 'idle' }
+  const previous = turn('previous', 'interrupted', [])
+  await emit({ type: 'snapshot', page: { data: [previous] }, mode: 'live', status })
+  const response = Promise.withResolvers()
+  globalThis.fetch = () => response.promise
+  const onRetire = t.mock.fn()
+  const { requestId } = input.beginSubmission({ mode: 'queue', text: '继续', attachments: [], onRetire })
+  const content = [{ type: 'text', text: '继续' }]
+  const sending = input.prompt(content, 'queue', undefined, requestId)
+  const queued = { id: 'queued', clientUserMessageId: requestId, input: content }
+  await emit({ type: 'queue', submissions: [queued] })
+  await emit({ type: 'change', turn: turn('other', 'interrupted', []) })
+  await emit({ type: 'queue', submissions: [] })
+  assert.deepEqual(pending(), [requestId])
+  response.resolve(Response.json({ queuedSubmission: queued, turn: { id: 'ours' } }))
+  assert.equal((await sending).ok, true)
+  assert.deepEqual(pending(), [requestId])
+  const unsent = input.beginSubmission({ mode: 'queue', text: '继续', attachments: [] })
+  await emit({ type: 'change', turn: turn('ours', 'interrupted', []) })
+  assert.deepEqual(pending(), [unsent.requestId])
+  assert.equal(onRetire.mock.callCount(), 1)
+
+  const reply = Promise.withResolvers()
+  globalThis.fetch = () => reply.promise
+  const next = input.prompt(content, 'queue', undefined, unsent.requestId)
+  await emit({ type: 'change', turn: turn('late', 'interrupted', []) })
+  await emit({ type: 'change', turn: turn('later', 'completed', [ask, answer]) })
+  assert.deepEqual(pending(), [unsent.requestId])
+  reply.resolve(Response.json({ queuedSubmission: { id: 'auto', clientUserMessageId: unsent.requestId } }))
+  assert.equal((await next).ok, true)
+  assert.deepEqual(pending(), [])
+})
+
+test('已接纳的插话随目标轮中断撤下，回落待发的消息交由原生队列保留', async t => {
+  const source = mockTransport(t)
+  const ctx = { effect: install => t.after(install()) }
+  const history = createCodexHistory(ctx, { id: 'thread' })
+  const input = createSessionInput(ctx, 'thread', history, { getSnapshot: () => undefined, clear() {} })
+  const emit = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const status = { type: 'active', activeFlags: [] }
+  const current = turn('current', 'inProgress', [ask])
+  await emit({ type: 'snapshot', page: { data: [current] }, mode: 'live', status })
+  const content = [{ type: 'text', text: '补充' }]
+  async function submit(result) {
+    globalThis.fetch = () => Response.json(result)
+    const { requestId } = input.beginSubmission({ mode: 'steer', text: '补充', attachments: [] })
+    assert.equal((await input.prompt(content, 'steer', undefined, requestId)).ok, true)
+    return requestId
+  }
+  await submit({ turnId: current.id })
+  const waiting = await submit({ queuedForLater: true })
+  await emit({ type: 'snapshot', page: { data: [{ ...current, status: 'interrupted' }] }, mode: 'live', status: { type: 'idle' } })
+  assert.deepEqual(history.session.getSnapshot().pendingSubmissions.map(item => item.requestId), [waiting])
+  await emit({ type: 'queue', submissions: [{ id: 'kept', clientUserMessageId: waiting, input: content }] })
+  assert.deepEqual(history.session.getSnapshot().pendingSubmissions, [])
+  assert.equal(history.session.projections.faceOf('inbox').getSnapshot()['next-turn'][0].id, 'kept')
+})
+
 test('编辑重发跨越原生回退保留改稿和附件，只由同一次提交接手', async t => {
   const source = mockTransport(t)
   mockInsecureWebCrypto(t)
@@ -1211,6 +1276,12 @@ test('编辑重发跨越原生回退保留改稿和附件，只由同一次提�
   rejected.abandon()
   assert.deepEqual(pending(), [])
   assert.equal(onAccept.mock.callCount(), 1)
+
+  const stopped = input.beginSubmission({ edit, text, onAccept })
+  await snapshot([turn('edited', 'interrupted', [])])
+  stopped.confirm({ turn: { id: 'edited' } })
+  assert.deepEqual(pending(), [])
+  assert.equal(onAccept.mock.callCount(), 2)
 })
 
 function mockDraftPage(t) {
@@ -1758,7 +1829,7 @@ test('补页读到原题后更新已显示的答复和只读面板，回退后�
   assert.deepEqual(settled(), [])
 })
 
-test('问答面板提交后立即显示答案，原生异步历史接手，实时答复保留遮罩', async t => {
+function questionSession(t) {
   const source = mockTransport(t)
   const ctx = { effect: install => t.after(install()) }
   const history = createCodexHistory(ctx, { id: 'questions' })
@@ -1773,6 +1844,57 @@ test('问答面板提交后立即显示答案，原生异步历史接手，实�
     } })
   const emit = frame => source().onmessage({ data: JSON.stringify(frame) })
   const asyncItem = { id: 'async', type: 'agentMessage', questions: [{ title: '部署到哪里？', options: ['测试环境'] }] }
+  return { history, session, remote, emit, asyncItem }
+}
+
+test('异步答复被自动领取后立即中断，空轮次撤下回显，重连和后续回复不再显示旧答案', async t => {
+  const { history, session, remote, emit, asyncItem } = questionSession(t)
+  const original = turn('original', 'completed', [ask, asyncItem])
+  const status = { type: 'idle' }
+  const snapshot = data => emit({ type: 'snapshot', page: { data }, mode: 'live', status })
+  await snapshot([original])
+  const echoes = () => session.getSnapshot().pendingSubmissions
+  const response = Promise.withResolvers()
+  globalThis.fetch = () => response.promise
+  const sending = remote.answer('questions', asyncItem.id, { answers: [
+    { id: '["request_user_input_async","async",0]', selected: ['测试环境'] },
+  ] })
+  assert.equal(echoes()[0].placement, 'transcript')
+  response.resolve(Response.json({ submitted: true }))
+  await sending
+  await emit({ type: 'change', turn: turn('empty', 'inProgress', []) })
+  assert.equal(echoes().length, 1)
+  const stopped = turn('empty', 'interrupted', [])
+  await emit({ type: 'change', turn: stopped })
+  assert.deepEqual(echoes(), [])
+  await snapshot([turn('later', 'completed', [ask, answer]), stopped, original])
+  assert.deepEqual(echoes(), [])
+  assert.deepEqual(session.projections.faceOf('userQuestions').getSnapshot().settled, [])
+  assert.equal(history.events.getSnapshot().entries.filter(({ event }) => event.type === 'user/message').length, 2)
+})
+
+test('队列已确认异步答复但 HTTP 回执丢失，队首离开后仍按原生中断状态撤下回显', async t => {
+  const { session, remote, emit, asyncItem } = questionSession(t)
+  const original = turn('original', 'completed', [ask, asyncItem])
+  await emit({ type: 'snapshot', page: { data: [original] }, mode: 'live', status: { type: 'idle' } })
+  const response = Promise.withResolvers()
+  globalThis.fetch = () => response.promise
+  const sending = remote.answer('questions', asyncItem.id, { answers: [
+    { id: '["request_user_input_async","async",0]', selected: ['测试环境'] },
+  ] })
+  const echoes = () => session.getSnapshot().pendingSubmissions
+  const queued = { id: 'brief', clientUserMessageId: echoes()[0].requestId, input: [{ type: 'text', text: '测试环境' }] }
+  await emit({ type: 'queue', submissions: [queued] })
+  await emit({ type: 'queue', submissions: [] })
+  response.resolve(Response.json({ error: '未收到回执' }, { status: 503 }))
+  assert.equal((await sending).value, true)
+  assert.equal(echoes().length, 1)
+  await emit({ type: 'change', turn: turn('empty', 'interrupted', []) })
+  assert.deepEqual(echoes(), [])
+})
+
+test('问答面板提交后立即显示答案，原生异步历史接手，实时答复保留遮罩', async t => {
+  const { history, session, remote, emit, asyncItem } = questionSession(t)
   const status = { type: 'active', activeFlags: ['waitingOnUserInput'] }
   await emit({ type: 'snapshot', page: { data: [turn('current', 'inProgress', [ask, asyncItem])] }, mode: 'live', status })
   const echoes = () => session.getSnapshot().pendingSubmissions

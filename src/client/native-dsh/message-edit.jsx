@@ -66,7 +66,7 @@ function EditableUserMessage({ Native, session, threadId, reportFailure, tEdit, 
     const permissionDraft = session.permissionDraft?.getSnapshot()
     const before = permissionDraft && session.projections.faceOf('permissions').getSnapshot()
     let observed = false
-    const { requestId, abandon } = session.beginSubmission({ edit: node, text: draft, onAccept: () => { observed = true } })
+    const { requestId, abandon, confirm } = session.beginSubmission({ edit: node, text: draft, onAccept: () => { observed = true } })
     setDraft(null)
     try {
       if (session.rewindHistory) {
@@ -76,6 +76,7 @@ function EditableUserMessage({ Native, session, threadId, reportFailure, tEdit, 
       const result = await writeThreadAction({ threadId, action: 'edit', beforeTurnId, itemId, text: draft, headTurnId: headAtEdit.current,
         clientUserMessageId: requestId, modelDraft, permissionDraft, ...(archived && { unarchive: true }) })
       session.acceptSubmittedSettings(modelDraft, permissionDraft, before, result)
+      confirm(result)
     } catch (failure) {
       // 历史可能早于 HTTP 回执接手，此时断线也不能恢复成可再次发送的草稿。
       if (observed) return

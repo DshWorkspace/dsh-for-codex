@@ -86,7 +86,7 @@ test('异步提问保留 CLI 已回答项，向运行轮次插话，冷会话则
   const batch = [{ index: 0, answer: '生产' }, { index: 1, answer: '中午' }, { index: 2, answer: '  先备份\n保留日志  ' }]
   const result = await post(batch)
   assert.equal(result.status, 200, JSON.stringify(await result.clone().json()))
-  assert.deepEqual(await result.json(), { submitted: true })
+  assert.deepEqual(await result.json(), { submitted: true, turnId })
   assert.deepEqual(questionReplies(accepted[0].input), [reply(2, '先备份\n保留日志')])
   assert.equal(accepted[0].expectedTurnId, turnId)
   assert.equal(frames.some(frame => frame.method === 'thread/resume' || frame.method === 'thread/queue/add'), false)
@@ -147,7 +147,7 @@ test('原生拒绝插话后仅在提问轮次仍是最后一轮时排队', async
       assert.equal(Boolean(add), queued)
       if (add) {
         assert.equal(add.params.clientUserMessageId, steer.params.clientUserMessageId)
-        assert.deepEqual(await response.json(), { submitted: true, ...(active && { queuedForLater: true }) })
+        assert.deepEqual(await response.json(), { submitted: true, ...(active ? { queuedForLater: true } : { turn: { id: 'next-turn' } }) })
       }
       const start = frames.find(frame => frame.method === 'thread/queue/start')
       assert.equal(start?.params.queuedSubmissionId, queued && !active ? 'queued' : undefined)

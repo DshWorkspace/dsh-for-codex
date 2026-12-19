@@ -98,7 +98,7 @@ async function submit(request, threadId, turnId, itemId, answers, unarchive, sig
   if (latest.status === 'inProgress') {
     try {
       await steerTurn(request, { threadId, clientUserMessageId, input, expectedTurnId: turnId })
-      return json({ submitted: true })
+      return json({ submitted: true, turnId })
     } catch (error) {
       // 原生明确拒绝才允许排队。重新确认最近轮次，避免把旧题的答复提交给新的轮次。
       if (error.data?.reason !== 'steer-unavailable') throw error
@@ -108,10 +108,10 @@ async function submit(request, threadId, turnId, itemId, answers, unarchive, sig
   }
   if (thread.status?.type !== 'notLoaded') await submissionRuntime(request, thread, {}, signal, undefined, models)
   const { queuedSubmission } = await request('thread/queue/add', { threadId, clientUserMessageId, input })
-  const { queuedForLater } = queuedSubmission?.id
+  const { turn, queuedForLater } = queuedSubmission?.id
     ? await startOnlyQueuedMessage(request, threadId, queuedSubmission.id, Boolean(requestId)) : {}
   if (thread.status?.type === 'notLoaded') await waitForThreadActivity(request, threadId, signal)
-  return json({ submitted: true, ...(queuedForLater && { queuedForLater }) })
+  return json({ submitted: true, turn, queuedForLater })
 }
 
 /** 从已保存的原生问题构建答复。网页并发只限制同一条提问的提交。 */

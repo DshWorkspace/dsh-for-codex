@@ -1148,6 +1148,18 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     attachments,
     ready,
     activeTurnId: () => state.getSnapshot().running ? state.getSnapshot().live.activeTurnId : undefined,
+    /** 显式启动和插话有原生轮次 ID。自动领取只返回队列收据，只检查提交边界后紧邻的无输入轮次。 */
+    interruptedSubmission(turnId, afterTurnId) {
+      let id = turnId
+      if (!turnId) {
+        const previous = rowsById.get(afterTurnId)
+        if (afterTurnId !== null && !previous) return false
+        id = rows[previous ? rows.lastIndexOf(previous) + 1 : 0]?.id
+      }
+      const turn = transcript.getTurn(id)
+      if (turn?.status !== 'interrupted' && turn?.status !== 'failed') return false
+      return Boolean(turnId) || !turn.items.some(item => item.type === 'userMessage')
+    },
     queueStore,
     captureQueueView,
     updateState: edit => state.update(edit),

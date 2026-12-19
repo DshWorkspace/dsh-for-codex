@@ -95,7 +95,7 @@ export function installNativeQuestions(ctx, nativeThreadId = id => id) {
             const result = await writeAsyncQuestionAnswer({ threadId, turnId, itemId, answers, clientUserMessageId: echo.requestId,
               ...(session.getSnapshot().archived && { unarchive: true }) })
             if (!result.submitted) echo.abandon()
-            else if (result.queuedForLater) echo.queuedForLater()
+            else echo.confirm(result)
             receipt.set({ id: ++receiptId, label: result.submitted ? 'queued' : 'alreadyAnswered' })
           } else {
             await writeQuestionAnswer({ threadId, requestId: request.requestId, answers })
@@ -106,7 +106,7 @@ export function installNativeQuestions(ctx, nativeThreadId = id => id) {
             echo.abandon()
             throw error
           }
-          echo.queuedForLater()
+          echo.confirm({ queuedForLater: true })
         }
         return { ok: true, value: true }
       }

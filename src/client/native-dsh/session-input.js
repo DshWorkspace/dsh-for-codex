@@ -84,7 +84,13 @@ export function createSessionInput(ctx, threadId, history, modelDraft, permissio
   function observeSubmission(requestId, submission, entries) {
     submission.settlement ??= historySettlement(requestId, entries)
     const index = queueStore.getSnapshot().findIndex(item => item.clientUserMessageId === requestId)
-    if (!submission.settlement && index < 0) return false
+    if (!submission.settlement && index < 0) {
+      // 原生接纳后可能在记录用户输入前中断。只撤下对应的临时气泡，不能把回答补成历史。
+      if (!submission.confirmed || (!submission.turnId && submission.afterTurnId === undefined)
+        || !history.interruptedSubmission(submission.turnId, submission.afterTurnId)) return false
+      retire(requestId, observedSubmission)
+      return true
+    }
     // 普通发送和插话回落都可能短暂占用队首。原生队列清空前继续屏蔽旧队列行。
     const keepInChat = submission.echo && submission.echo.placement !== 'queued' && index >= 0
       && (submission.settlement || (index === 0 && !submission.queuedForLater))
@@ -111,13 +117,18 @@ export function createSessionInput(ctx, threadId, history, modelDraft, permissio
       if (submission.echo) state.pendingSubmissions.push(submission.echo)
       state.promptAttempted = true
     })
-    return { requestId, abandon: () => retire(requestId, failedSubmission) }
+    return { requestId, abandon: () => retire(requestId, failedSubmission),
+      confirm: result => confirmSubmission(requestId, submission, result) }
   }
 
-  function confirmQueuedForLater(requestId, submission) {
+  /** 回执、队列和轮次可以任意顺序到达，回执晚到时也要核对已发布的轮次。 */
+  function confirmSubmission(requestId, submission, result, entries = []) {
     if (!submission || submissions.get(requestId) !== submission) return
-    submission.queuedForLater = true
-    observeSubmission(requestId, submission, [])
+    // 先等启动回执给出准确轮次。回执丢失时，曾在队列中看到同一提交也可以确认接纳。
+    submission.confirmed = !result.queuedForLater || submission.observed
+    submission.turnId = result.turnId ?? result.turn?.id
+    submission.queuedForLater = result.queuedForLater
+    return observeSubmission(requestId, submission, entries)
   }
 
   function openSubmittedThread(result, requestId) {
@@ -134,7 +145,7 @@ export function createSessionInput(ctx, threadId, history, modelDraft, permissio
       removeSubmission(requestId)
       const nativeId = result.clientUserMessageId ?? result.queuedSubmission?.clientUserMessageId ?? requestId
       // DSH 的回调绑定草稿会话。目标历史从自己的附件引用加载，原回调只释放草稿预览。
-      target.adoptSubmission({ ...submission.echo, requestId: nativeId }, () => submission.onRetire?.(observedSubmission), result.queuedForLater)
+      target.adoptSubmission({ ...submission.echo, requestId: nativeId }, () => submission.onRetire?.(observedSubmission), result)
     })
   }
 
@@ -274,11 +285,11 @@ export function createSessionInput(ctx, threadId, history, modelDraft, permissio
     acceptSubmittedSettings,
     changePlanMode,
     /** 在切换会话时接续原气泡和附件所有权，并核对目标可能已加载的原生历史。 */
-    adoptSubmission(echo, onRetire, queuedForLater) {
+    adoptSubmission(echo, onRetire, result) {
       const { requestId } = echo
-      const submission = { echo, onRetire, observed: true, queuedForLater }
+      const submission = { echo, onRetire, observed: true, afterTurnId: null }
       submissions.set(requestId, submission)
-      observeSubmission(requestId, submission, events.getSnapshot().entries)
+      confirmSubmission(requestId, submission, result, events.getSnapshot().entries)
       if (!submissions.has(requestId)) return
       updateState(state => {
         state.pendingSubmissions.push(displayedEcho(submission))
@@ -314,9 +325,8 @@ export function createSessionInput(ctx, threadId, history, modelDraft, permissio
       const requestId = randomUUID()
       const inTurn = realtime || Boolean(turnId && activeTurnId() === turnId)
       const placement = inTurn ? 'steering' : queueStore.getSnapshot().length ? 'queued' : 'transcript'
-      const submission = { echo: { requestId, placement, time: Date.now(), text, attachments: [] } }
+      const submission = { echo: { requestId, placement, time: Date.now(), text, attachments: [] }, afterTurnId: turnId }
       return { ...trackSubmission(requestId, submission),
-        queuedForLater: () => confirmQueuedForLater(requestId, submission),
         observed: () => submission.observed === true,
       }
     },
@@ -375,6 +385,10 @@ export function createSessionInput(ctx, threadId, history, modelDraft, permissio
           throw new Error('消息包含不支持的附件。')
         })
         const { planRevision } = session.getSnapshot()
+        // 编辑器在提交前可能还要上传附件，以实际发送时的历史末轮为界。
+        if (submission?.echo && !newSession && !worktree && submission.echo.placement !== 'queued') {
+          submission.afterTurnId = session.latestTurnId() ?? null
+        }
         const result = await native('prompt', { input, mode: expectedTurnId ? 'steer' : 'queue', clientUserMessageId: requestId,
           ...(submission?.echo && submission.echo.placement !== 'queued' && { reportQueuedForLater: true }),
           newSession,
@@ -393,18 +407,15 @@ export function createSessionInput(ctx, threadId, history, modelDraft, permissio
           openSubmittedThread(result, requestId)
         } else {
           acceptSubmittedSettings(selection, profileId, before, result)
-          if (result.queuedForLater) confirmQueuedForLater(requestId, submission)
+          confirmSubmission(requestId, submission, result)
         }
         return accepted
       } catch (error) {
         // 如果回显已被原生历史或队列确认，网络错误也不应恢复草稿造成重复发送。
         const entries = events.getSnapshot().entries
         const current = submissions.get(requestId)
-        if (current) {
-          // 回执丢失后，已经可操作的原生队列项接手。条目已离开队列时仍等历史确认。
-          current.queuedForLater = true
-          if (observeSubmission(requestId, current, entries)) return accepted
-        }
+        // 回执丢失后，已经可操作的原生队列项接手。条目已离开队列时仍等历史确认。
+        if (confirmSubmission(requestId, current, { queuedForLater: true }, entries)) return accepted
         if (submission?.observed) return accepted
         if (!current && (historySettlement(requestId, entries) || queueStore.getSnapshot().some(item => item.clientUserMessageId === requestId))) {
           clearDrafts(selection, profileId)

@@ -98,7 +98,9 @@ export async function startOnlyQueuedMessage(request, threadId, queuedSubmission
     let queue = await readHead()
     if (idle && queue.data.length === 1 && queue.data[0].id === queuedSubmissionId && queue.nextCursor == null) {
       try {
-        return { started: await request('thread/queue/start', { threadId, queuedSubmissionId }) }
+        const started = await request('thread/queue/start', { threadId, queuedSubmissionId })
+        // 刚启动就被中断时可能没有 userMessage。回显仍能凭启动回执定位这一轮。
+        return { started, ...(reportQueuedForLater && started.turn?.id && { turn: { id: started.turn.id } }) }
       } catch {
         if (!reportQueuedForLater) return {}
         // 原生也可能刚领取消息。只有重新读到仍在等待的条目才让队列接手气泡。
@@ -318,9 +320,9 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
     const result = await findThreadSubmission(rpc, thread.id, clientUserMessageId)
     const { queuedSubmission, turn } = result ?? {}
     if (queuedSubmission) {
-      const { started, queuedForLater } = await startOnlyQueuedMessage(rpc, thread.id, queuedSubmission.id, reportQueuedForLater)
+      const { started, ...receipt } = await startOnlyQueuedMessage(rpc, thread.id, queuedSubmission.id, reportQueuedForLater)
       scheduleTitle(thread, clientUserMessageId, started?.turn?.id)
-      return { queuedSubmission, ...(queuedForLater && { queuedForLater }) }
+      return { queuedSubmission, ...receipt }
     }
     if (turn) scheduleTitle(thread, clientUserMessageId, turn.id)
     return result
@@ -360,10 +362,10 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
           throw error
         })
         const queuedId = result.queuedSubmission?.id
-        const { started, queuedForLater } = queuedId ? await startOnlyQueuedMessage(rpc, threadId, queuedId, reportQueuedForLater) : {}
+        const { started, ...receipt } = queuedId ? await startOnlyQueuedMessage(rpc, threadId, queuedId, reportQueuedForLater) : {}
         scheduleTitle(thread, clientUserMessageId, started?.turn?.id)
         if (thread.status?.type === 'notLoaded' || (write && started)) await waitForThreadActivity(rpc, threadId, signal)
-        return { ...result, ...(queuedForLater && { queuedForLater }), ...(permission && { permission }), ...(planMode && { planMode }) }
+        return { ...result, ...receipt, ...(permission && { permission }), ...(planMode && { planMode }) }
       })
     } finally {
       end?.()

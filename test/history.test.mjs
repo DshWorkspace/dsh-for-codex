@@ -2021,7 +2021,9 @@ test('中断后空闲发送会启动唯一的新稿，既有待发消息仍由�
       assert.equal(messages.some(({ method }) => method === 'turn/steer'), false)
       const waiting = Boolean(pending.length || becameActive)
       assert.equal(messages.some(({ method }) => method === 'thread/queue/start'), !waiting)
-      assert.equal((await response.json()).queuedForLater === true, waiting)
+      const receipt = await response.json()
+      assert.equal(receipt.queuedForLater === true, waiting)
+      assert.equal(receipt.turn?.id, waiting ? undefined : 'next-turn')
       assert.deepEqual(queued.map(({ id }) => id), waiting ? [...pending.map(({ id }) => id), 'new'] : [])
     })
   }
