@@ -157,7 +157,8 @@ test('Grok 技能和设置绑定所选来源，只读历史仍能浏览插件且
   state.commands = [{ skill: true, name: 'agent-skill' }, { name: 'compact' }]
   assert.deepEqual(await source.candidates({ sessionId }, { query: '' }), [state.commands[0]])
   assert.equal(calls.length, 1)
-  // 共存环境的原生 decoration 仍应打开 Grok 草稿。取消第二次确认时不能发出任何请求。
+  // Grok 不注册回复评分，原生命令仍能打开会话反馈草稿。取消第二次确认时不能发出任何请求。
+  assert.equal(slots.has('conversation.chat.assistant-actionsacp-feedback'), false)
   const overlay = slots.get('conversation.input.overlayacp-feedback-dialog')
   const injected = overlay.inject(sessionId)
   ctx.feedbackUi.openSession(sessionId)

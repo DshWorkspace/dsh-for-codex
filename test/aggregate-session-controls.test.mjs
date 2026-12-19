@@ -61,12 +61,43 @@ const { createSnapshotStore } = await import(storeModule)
 const rawId = 'same'
 const displayId = 'codex:same'
 
-test('原生侧栏和标题栏只复制来源的原生 ID，其他菜单操作保留展示 ID', async () => {
-  const agent = '4284255f-1078-4472-986a-59416c96d701'
+function sessionSources(ids) {
   const source = id => ({
     id, sessions: { list: createSnapshotStore({ ids: [], byId: {}, projectionsBySession: {} }) },
     workspaces: { list: createSnapshotStore({ items: [], archivedSessionIds: [], pinnedSessionIds: [] }) },
   })
+  return createHarnessControllers(ids.map(source), undefined, ids[0], {
+    namespaceBase: ids.length === 1, workspaceOrder: createSnapshotStore([]),
+  })
+}
+
+test('聚合页只为 DSH 回复装配原生评价，未启用 ACP 时也跳过 Codex', t => {
+  for (const ids of [['dsh', 'codex'], ['dsh', 'codex', 'grok']]) {
+    const ctx = new Context()
+    t.after(() => ctx.fiber.dispose())
+    const injected = []
+    function NativeFeedback({ openDialog }) { return openDialog() }
+    const feedback = { options: { id: 'feedback' }, component: NativeFeedback,
+      inject(id) { injected.push(id); return { openDialog: () => id } } }
+    ctx.provide('contextMenus', { register() {} })
+    const actions = 'conversation.chat.assistant-actions'
+    const entries = []
+    ctx.provide('slots', { entries: name => name === actions ? entries : [] })
+    provideSessionSource(ctx, sessionSources(ids))
+    // 原生插件依赖 sessions，在来源控制器提供之后才注册评价。
+    entries.push(feedback)
+    ctx.emit('slots/changed', actions)
+    const render = id => feedback.component({ ...feedback.inject(id), messageId: 'reply' })
+    assert.equal(render(displayId), null)
+    if (ids.includes('grok')) assert.equal(render('grok:same'), null)
+    const native = render(rawId)
+    assert.equal(native.type(native.props), rawId)
+    assert.deepEqual(injected, [rawId])
+  }
+})
+
+test('原生侧栏和标题栏只复制来源的原生 ID，其他菜单操作保留展示 ID', async () => {
+  const agent = '4284255f-1078-4472-986a-59416c96d701'
   for (const ids of [['dsh', 'codex', agent], [agent]]) {
     const ctx = new Context()
     const menus = new MenuRegistry(() => assert.fail('菜单解析失败'))
@@ -74,13 +105,12 @@ test('原生侧栏和标题栏只复制来源的原生 ID，其他菜单操作�
     const copied = []
     const pinned = []
     ctx.provide('contextMenus', menus)
+    ctx.provide('slots', { entries: () => [] })
     ctx.provide('locale', { ...createSnapshotStore('zh'), bind: () => key => key })
     ctx.provide('remoteAccess', { source: () => allowed })
     ctx.provide('uiSession', { sessionStatus: { ...createSnapshotStore(new Map()), readingReady: allowed } })
     try {
-      provideSessionSource(ctx, createHarnessControllers(ids.map(source), undefined, ids[0], {
-        namespaceBase: ids.length === 1, workspaceOrder: createSnapshotStore([]),
-      }))
+      provideSessionSource(ctx, sessionSources(ids))
       registerSessionMenus(ctx, { copySessionId: id => copied.push(id), pinSession: id => pinned.push(id) })
       const select = (kind, sessionId, action) => {
         const value = Object.freeze({ sessionId, displayTitle: '会话' })

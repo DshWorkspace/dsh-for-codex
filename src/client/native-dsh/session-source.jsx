@@ -25,7 +25,14 @@ function adaptSessionIdCopy(menus, sessionIdentity) {
 
 /** 工作区在控制器就绪后注册菜单，须先接入聚合页和独立 ACP 页的 ID 解析。 */
 export function provideSessionSource(ctx, { sessions, workspaces, sessionIdentity }) {
-  if (sessionIdentity) ctx.effect(() => adaptSessionIdCopy(ctx.contextMenus, sessionIdentity))
+  if (sessionIdentity) {
+    ctx.effect(() => adaptSessionIdCopy(ctx.contextMenus, sessionIdentity))
+    // 原生评分按 DSH 会话 ID 读写。外部回复跳过注入，避免悬停时用展示 ID 查询评分。
+    adaptSlot(ctx, 'conversation.chat.assistant-actions', entry => entry.options.id === 'feedback', (inject, Native) => ({
+      inject: (id, ...args) => sessionIdentity(id).sourceId === 'dsh' ? inject(id, ...args) : { skipNative: true },
+      component: ({ skipNative, ...props }) => skipNative ? null : <Native {...props} />,
+    }))
+  }
   ctx.provide('sessions', sessions)
   ctx.provide('workspaces', workspaces)
 }
