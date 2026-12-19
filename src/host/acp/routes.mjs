@@ -15,6 +15,7 @@ import { sessionStream } from './session-stream.mjs'
 import { waitForRead } from '../../shared/wait-for-read.js'
 import { createAcpSchedule } from './schedule.mjs'
 import { createAcpHistory } from './history.mjs'
+import { invalidateHistorySearch } from './history-catalog.mjs'
 import { createAcpReferences, findAcpFile } from './files.mjs'
 import { cancelledInteraction } from './interactions.mjs'
 import { manageAcpSession } from './management.mjs'
@@ -148,7 +149,10 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
       return cancelledInteraction(method)
     }
     const transport = startup.connection === 'agent-host'
-      ? openGrokTransport(subprocess, startup, ownerSignal, () => changes.dispatchEvent(new Event('directory')))
+      ? openGrokTransport(subprocess, startup, ownerSignal, id => {
+        invalidateHistorySearch(transport, id)
+        changes.dispatchEvent(new Event('directory'))
+      })
       : openAcpTransport(subprocess, startup, ownerSignal, notify, permission)
     current = { transport, startup, creating: 0, updates: creating }
     // 自定义来源只在当前连接声明支持时启用额度。未声明时沿用无额度、无重试的响应。

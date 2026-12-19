@@ -65,31 +65,49 @@ const searchCaches = new WeakMap()
 const maxCharacters = 8 * 1024 * 1024
 const searchBatch = 6
 
+// 原生通知可以先于目录刷新到达，时间戳也可能未变。正在读取的旧结果不能回填缓存。
+export function invalidateHistorySearch(transport, id) {
+  const cache = searchCaches.get(transport)
+  if (!cache) return
+  cache.generation++
+  if (id == null) {
+    cache.entries.clear()
+    cache.size = 0
+  } else if (cache.entries.has(id)) {
+    cache.size -= cache.entries.get(id).size
+    cache.entries.delete(id)
+  }
+}
+
 async function savedMessages(transport, info, record, signal) {
   let cache = searchCaches.get(transport)
-  if (!cache) searchCaches.set(transport, cache = { entries: new Map(), size: 0 })
-  if (transport.read) {
-    const log = await transport.read(info, signal)
-    return loadedMessages({ snapshot: { log } })
-  }
+  if (!cache) searchCaches.set(transport, cache = { entries: new Map(), size: 0, generation: 0 })
+  const { generation } = cache
   const revision = record?.revision
   const key = info.sessionId
   const previous = cache.entries.get(key)
-  if (previous && previous.updatedAt === info.updatedAt && previous.cwd === info.cwd && previous.revision === revision) {
+  const cacheable = info.updatedAt && !info.running && !record?.running
+  if (cacheable && previous && previous.updatedAt === info.updatedAt && previous.cwd === info.cwd && previous.revision === revision) {
     cache.entries.delete(key)
     cache.entries.set(key, previous)
     return previous.messages
   }
-  // AIR 的批量元数据可同时请求多个 ID，正文快照却要求只传一个 ID 及其原始 cwd。
-  const result = await transport.agent.request('_session/batch_get', {
-    sessionIds: [info.sessionId],
-    _meta: { jetbrains: { air: { include: 'transcriptTextSnapshot', cwd: info.cwd } } },
-  }, { cancellationSignal: signal })
-  const snapshot = airOf(result.sessions.find(row => row.sessionId === info.sessionId))?.transcriptTextSnapshot
+  let messages
+  if (transport.read) {
+    messages = loadedMessages({ snapshot: { log: await transport.read(info, signal) } })
+  } else {
+    // AIR 的批量元数据可同时请求多个 ID，正文快照却要求只传一个 ID 及其原始 cwd。
+    const result = await transport.agent.request('_session/batch_get', {
+      sessionIds: [info.sessionId],
+      _meta: { jetbrains: { air: { include: 'transcriptTextSnapshot', cwd: info.cwd } } },
+    }, { cancellationSignal: signal })
+    const snapshot = airOf(result.sessions.find(row => row.sessionId === info.sessionId))?.transcriptTextSnapshot
+    messages = snapshot?.messages?.flatMap(({ text }) => typeof text === 'string' ? [text] : [])
+  }
   signal.throwIfAborted()
-  const messages = snapshot?.messages?.flatMap(({ text }) => typeof text === 'string' ? [text] : []) ?? []
+  if (!messages) return []
   const size = messages.reduce((sum, value) => sum + value.length, 0)
-  if (snapshot?.messages && info.updatedAt && size <= maxCharacters && cache.entries.get(key) === previous
+  if (cacheable && cache.generation === generation && size <= maxCharacters && cache.entries.get(key) === previous
     && revision === record?.revision) {
     cache.entries.delete(key)
     cache.entries.set(key, { messages, size, updatedAt: info.updatedAt, cwd: info.cwd, revision })
@@ -146,7 +164,7 @@ export async function searchHistory(transport, catalog, records, request, signal
     if (items.has(sessionId) || !matchesFilter(info)) continue
     const match = contains(info.title) ? info.title : loadedMessages(records.get(sessionId)).find(contains)
     if (match) add(info, match)
-    else if (transport.read || air?.includes('sessionTranscriptText')) missing.push(info)
+    else if ((transport.read && !records.get(sessionId)?.nativeSession) || air?.includes('sessionTranscriptText')) missing.push(info)
   }
   // AIR 每次只能读取一条会话。分批按目录顺序收集，已满足结果上限就不再启动下一批。
   let failure, completed = 0

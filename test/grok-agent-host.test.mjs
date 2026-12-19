@@ -149,6 +149,11 @@ async function setup(t, { managed = false, signedIn = !managed, catalog, checkpo
         return reply({ turnId: 'queued', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE' })
       case 'InterruptTurn': return reply({ interrupted: true })
       case 'ReadSession': return reply(checkpoints?.[params.sessionId] ?? { checkpoint: { conversationState: {} } })
+      case 'GetSessionBlobs': {
+        // 一轮只有一条用户输入，轮次和消息分别按原生引用取回。
+        const data = { 'dA==': 'CgMKAXU=', 'dQ==': 'CgFB' }
+        return reply({ blobs: params.blobIds.map(blobId => ({ blobId, data: data[blobId] })) })
+      }
       default: return reply({ code: 'unimplemented', message: 'internal-error-not-for-web' })
     }
   })
@@ -236,6 +241,32 @@ test('Grok 队列移除确认后释放原始附件，保留提交去重，移除
   assert.equal(record.nativeInputs.size, 0)
   await record.prompt('request', blocks)
   assert.equal(sent, 1)
+})
+
+test('Grok 连续无命中搜索不重新拉取历史，同时间戳的目录通知只使目标失效', { timeout: 8000 }, async t => {
+  const catalog = Array.from({ length: 60 }, (_, i) => ({
+    sessionId: 'row-' + i, workspace: { workspacePaths: [cwd] }, status: 'AGENT_HOST_SESSION_STATUS_IDLE',
+    updatedAt: '2026-12-19T20:00:00Z', ...(i >= 6 && { lastTurnOutcome: 'AGENT_HOST_TURN_OUTCOME_COMPLETED' }),
+  }))
+  const checkpoints = Object.fromEntries(catalog.slice(6).map(({ sessionId }) =>
+    [sessionId, { checkpoint: { conversationState: { turns: ['dA=='] } } }]))
+  const { action, requests, fetch, push } = await setup(t, { catalog, checkpoints })
+  const reader = (await fetch('watch', { agentId, catalog: 1 })).body.getReader()
+  t.after(() => reader.cancel())
+  await reader.read()
+  async function search() {
+    requests.length = 0
+    const result = await action({ action: 'search', query: 'missing' })
+    assert.deepEqual(result.items, [])
+    return requests.filter(row => row.method === 'ReadSession').map(row => row.params.sessionId)
+  }
+  assert.equal((await search()).length, 60)
+  t.diagnostic('首次搜索 RPC ' + requests.length)
+  assert.deepEqual(await search(), [])
+  assert.equal(requests.length, 0)
+  push('WatchSessions', { updated: { session: { ...catalog[10], lastEventId: 'new' } } })
+  await reader.read()
+  assert.deepEqual(await search(), ['row-10'])
 })
 
 test('Grok 冷启动只把确认没有轮次的空闲会话当草稿，外部首发后恢复历史', async t => {

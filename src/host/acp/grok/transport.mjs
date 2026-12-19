@@ -61,7 +61,7 @@ export function openGrokTransport(subprocess, config, owner, directoryChanged) {
       live.queueRevision = row.queueRevision
       void live.refreshQueue().catch(() => {})
     }
-    directoryChanged()
+    directoryChanged(row?.sessionId)
   }
   async function initialize() {
     policy = await readPolicy(home)

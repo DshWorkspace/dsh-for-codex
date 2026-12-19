@@ -86,8 +86,12 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   let refreshWork
   let catalogError = null
   let phase = 'pending'
+  let activityTimer
+  signal.addEventListener('abort', () => clearTimeout(activityTimer), { once: true })
 
   function publish() {
+    clearTimeout(activityTimer)
+    activityTimer = undefined
     const native = new Map((nativeWorkspaces?.list.getSnapshot().items ?? []).map(row => [row.path, row]))
     function groupFor(path, timestamp) {
       const createdAt = directoryCreatedAt.getSnapshot()[path] ?? timestamp
@@ -137,7 +141,21 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     const nextTime = Date.parse(next.updatedAt)
     if (Number.isFinite(previousTime) && !(nextTime >= previousTime)) next.updatedAt = previous.updatedAt
     if (nextTime > previousTime && !observed?.hasPrompts) delete next.hasPrompts
-    if (previous && Object.keys({ ...previous, ...next }).every(key => next[key] === previous[key])) return false
+    if (previous) {
+      // JSON 帧里的附加目录每次都是新数组，同一组路径不应触发目录重排。
+      if (next.additionalDirectories && next.additionalDirectories.length === previous.additionalDirectories?.length
+        && next.additionalDirectories.every((path, index) => path === previous.additionalDirectories[index])) {
+        next.additionalDirectories = previous.additionalDirectories
+      }
+      const changed = Object.keys({ ...previous, ...next }).filter(key => next[key] !== previous[key])
+      if (!changed.length) return false
+      if (observed?.running && changed.length === 1 && changed[0] === 'updatedAt') {
+        // 正文实时发布，目录只合并仍在运行的纯时间变化。改名、结束和切换视图会提前刷新。
+        infos.set(sessionId, next)
+        activityTimer ??= setTimeout(publish, 1000)
+        return false
+      }
+    }
     if (previous && !next.blank && !next.running && (previous.running || nextTime > previousTime)
       && !Object.hasOwn(receipts.getSnapshot(), sessionId)) {
       receipts.set({ ...receipts.getSnapshot(), [sessionId]: previous.running ? 0 : previousTime })

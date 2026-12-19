@@ -417,6 +417,34 @@ test('ACP 编辑重发从提交到原生消息接手持续显示气泡，失败�
   assert.deepEqual(pending(), [])
 })
 
+test('运行中的文字分片不反复刷新聚合目录，改名和结束即时公布最新活动', async t => {
+  const { aggregate, emit } = await fixture(t)
+  const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })
+  t.after(() => reference.release())
+  const activity = (index, title = info.title) => ({ ...info, title, additionalDirectories: ['/extra'],
+    updatedAt: new Date(Date.parse(info.updatedAt) + index).toISOString() })
+  await emit([{ kind: 'prompt', requestId: 'r', time: 1000, content: [{ type: 'text', text: 'current' }] }],
+    'running', { info: activity(0) })
+  const { eventSource } = await reference.ready
+  const { sessions, workspaces } = aggregate
+  const before = sessions.list.getSnapshot()
+  const groups = workspaces.list.getSnapshot()
+  for (let i = 1; i <= 8; i++) {
+    await emit([update('agent_message_chunk', 'x')], 'running', { from: i, baseRevision: i, info: activity(i) }, 'delta')
+  }
+  const text = eventSource.getSnapshot().entries.findLast(row => row.event.type === 'assistant/message')
+  assert.equal(text.event.data.message.content[0].text, 'xxxxxxxx')
+  assert.equal(sessions.list.getSnapshot() === before, true)
+  assert.equal(workspaces.list.getSnapshot() === groups, true)
+  await emit([], 'running', { from: 9, baseRevision: 9, info: activity(9, '改名') }, 'delta')
+  const row = () => sessions.list.getSnapshot().byId[displayId]
+  assert.equal(row().title, '改名')
+  const last = activity(10, '改名')
+  await emit([done('end_turn')], 'idle', { from: 9, baseRevision: 10, info: last }, 'delta')
+  assert.equal(row().running, false)
+  assert.equal(row().updatedAt, Date.parse(last.updatedAt))
+})
+
 test('增量追加保留已完成轮次的事件身份，同一轮分片与整体替换的结果一致', async t => {
   const { aggregate, emit } = await fixture(t)
   const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })

@@ -923,6 +923,28 @@ test('Claude 正文检索优先本地命中，有限并发隔离单项失败并�
   assert.deepEqual(f.calls.map(([, params]) => params.sessionIds[0]), ['bad', 's1', 'title'])
 })
 
+test('Grok Agent Host 搜索复用已读正文，目录时间和本地修订变化只重读对应会话', async () => {
+  const f = fixture({ agentHost: true }, assert.fail)
+  const reads = []
+  f.transport.read = async row => {
+    reads.push(row.sessionId)
+    return [{ kind: 'prompt', content: [{ type: 'text', text: 'saved ' + row.sessionId }] }]
+  }
+  const updatedAt = '2026-01-01T00:00:00Z'
+  f.record.updateInfo({ updatedAt })
+  for (let i = 1; i < 60; i++) f.discovered.set('s' + i, { sessionId: 's' + i, cwd, updatedAt })
+  const search = query => f.act('search', { query })
+  assert.equal((await search('unmatched')).items.length, 0)
+  assert.equal(reads.length, 60)
+  reads.length = 0
+  assert.deepEqual((await search('saved s15')).items.map(item => item.sessionId), ['s15'])
+  assert.deepEqual(reads, [])
+  f.discovered.get('s15').updatedAt = '2026-01-01T00:00:01Z'
+  f.record.update(chunk('agent', 'new message'))
+  await search('unmatched')
+  assert.deepEqual(reads, [sessionId, 's15'])
+})
+
 test('空闲只读历史按近期访问回收，保留在线观察和提交回执，重新进入从头重放', async t => {
   const f = fixture({ sessionRead: true }, (method, params, emit) => {
     if (method === 'session/prompt') return { stopReason: 'end_turn' }
