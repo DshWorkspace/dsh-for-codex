@@ -15,7 +15,7 @@ export function createSubscriptionQuota(subprocess, ownerSignal, requestGrokBill
     if (isDeepStrictEqual(state?.startup, startup)) return
     state?.owner.abort()
     const brand = startup?.connection === 'agent-host' ? 'grok' : acpAgentBrand(startup?.command)
-    state = brand ? {
+    state = startup ? {
       startup, owner: new AbortController(), windows: [], retryAt: 0,
       // Grok 还可能需要启动后台服务，再由 CLI 查询账户。
       timeout: brand === 'grok' ? 15_000 : 8_000,
@@ -30,6 +30,7 @@ export function createSubscriptionQuota(subprocess, ownerSignal, requestGrokBill
   }
 
   async function refresh(record) {
+    const previous = record.windows
     const signal = AbortSignal.any([ownerSignal, record.owner.signal, AbortSignal.timeout(record.timeout)])
     const { promise, reject } = Promise.withResolvers()
     const listener = addAbortListener(signal, () => reject(signal.reason))
@@ -38,12 +39,15 @@ export function createSubscriptionQuota(subprocess, ownerSignal, requestGrokBill
         readSubscriptionQuota(subprocess, record.startup, signal, requestGrokBilling, readAcpQuota), promise,
       ])
       signal.throwIfAborted()
-      record.windows = windows
-      record.updatedAt = Date.now()
-      record.stale = false
+      // 查询期间可能已经收到了同一来源更新的 quota/status_update。
+      if (record.windows === previous) {
+        record.windows = windows
+        record.updatedAt = Date.now()
+        record.stale = false
+      }
     } catch {
       // 瞬时错误可以使用旧读数，账户明确不可用时读取器会返回空快照。
-      record.stale = record.windows.length > 0
+      if (record.windows === previous) record.stale = record.windows.length > 0
     } finally {
       listener[Symbol.dispose]()
       record.pending = undefined
@@ -63,9 +67,8 @@ export function createSubscriptionQuota(subprocess, ownerSignal, requestGrokBill
   }
 
   function observe(status) {
-    if (!state || ownerSignal.aborted) return
+    if (!state || ownerSignal.aborted || !Array.isArray(status?.pools)) return
     const windows = acpQuotaWindows(status)
-    if (!windows.length) return
     const now = Date.now()
     Object.assign(state, { windows, updatedAt: now, stale: false, retryAt: Math.min(now + refreshMs, nextQuotaReset(windows, now)) })
   }

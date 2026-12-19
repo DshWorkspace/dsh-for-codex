@@ -142,6 +142,31 @@ async function fixture(t, singleSource = false, agentCapabilities = capabilities
   return { source, aggregate, nativeWorkspaces, conversation, calls, emit, closeWatch, failPrompt, installAcpModelPicker }
 }
 
+test('自定义 ACP 来源在握手宣告额度后才请求，普通刷新不重复读，撤销能力后清空', async t => {
+  const { source } = await fixture(t)
+  const { accountQuota, capabilities } = source
+  const windows = [{ key: 'plan:week', minutes: 10080, remaining: 60 }]
+  let reads = 0
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(url.pathname, '/web/api/acp/quota')
+    assert.equal(url.searchParams.get('agentId'), source.id)
+    ++reads
+    return Response.json({ windows, retryAt: Date.now() + 60_000 })
+  })
+  const stop = accountQuota.watch()
+  t.after(stop)
+  assert.equal(reads, 0)
+  capabilities.set({ quota: true })
+  await accountQuota.refresh()
+  assert.deepEqual(accountQuota.store.getSnapshot().windows, windows)
+  capabilities.set({ quota: true, loadSession: true })
+  assert.equal(reads, 1)
+  capabilities.set({})
+  assert.equal(accountQuota.store.getSnapshot(), null)
+  await accountQuota.refresh()
+  assert.equal(reads, 1)
+})
+
 test('Grok 初始化晚于已读回执时核对输入索引，手动未读和后续真实输入仍生效', async t => {
   const { source: { sessions } } = await fixture(t)
   const row = { sessionId: rawId, cwd, updatedAt: '2026-11-25T00:00:00.032Z' }

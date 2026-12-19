@@ -11,8 +11,8 @@ function DefaultOption({ option, selected, selections, t }) {
   const choices = option.permissionAgent ? permissionChoices(option, t)
     : optionChoices(option).map(item => ({ id: item.value, name: item.name }))
   const items = [{ id: '', label: t('agentDefault') }, ...choices.map(item => ({ id: item.id, label: item.name }))]
-  const current = items.find(item => item.id === selected) ?? (selected && option.permissionAgent
-    ? { label: t('permissionUnavailable') } : items[0])
+  const current = items.find(item => item.id === selected) ?? (selected
+    ? { label: t(option.permissionAgent ? 'permissionUnavailable' : 'optionUnavailable') } : items[0])
   const risk = choices.find(item => item.id === pending && item.risk)
   function apply(value) {
     setPending(null)

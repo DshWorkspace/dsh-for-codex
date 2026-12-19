@@ -6,16 +6,17 @@ import { AcpSession } from '../src/host/acp/session.mjs'
 import { projectAcpEvents } from '../src/client/native-acp/events.js'
 import { acpProjections } from '../src/client/native-acp/projections.js'
 import { acpQuotaWindows } from '../src/host/subscription-quota-providers.mjs'
+import { optionChoices } from '../src/shared/acp-presets.js'
 
 test('握手提取 Grok 模型、档位和命令，过滤机器信息和无关的账户数据', async () => {
   const caps = acpCapabilities({ protocolVersion: 1, _meta: { grokShell: true, hostname: 'private',
     availableCommands: [{ name: 'compact', description: 'Compress' }],
-    modelState: { currentModelId: 'm', availableModels: [{ modelId: 'm', name: 'Model', _meta: {
+    modelState: { currentModelId: 'grok-4.7', availableModels: [{ modelId: 'grok-4.7', name: 'Model', _meta: {
       reasoningEffort: 'high', reasoningEfforts: [{ id: 'high', label: 'High' }], token: 'private',
     } }] } } })
   assert.equal(caps.grok, true)
   assert.equal(caps.commands[0].name, 'compact')
-  assert.deepEqual(sessionOptions({}, caps).map(o => [o.id, o.currentValue]), [['mode', undefined], ['model', 'm'], ['reasoning_effort', 'high']])
+  assert.deepEqual(sessionOptions({}, caps).map(o => [o.id, o.currentValue]), [['mode', undefined], ['model', 'grok-4.7'], ['reasoning_effort', 'high']])
   assert.doesNotMatch(JSON.stringify(caps), /private/)
   const replies = [{ result: { sessions: [] } }, { updates: [] }, { error: 'credentials', result: null }]
   const transport = { ready: Promise.resolve(caps), agent: { request: async () => replies.shift() } }
@@ -42,6 +43,63 @@ function openSession(caps, request) {
   return record
 }
 const message = text => [{ type: 'text', text }]
+
+test('Grok ACP 过滤握手、分组、回执和更新的模型目录，保留外部选择并拒绝失效默认值', async () => {
+  const models = { currentModelId: 'claude', availableModels: [
+    { modelId: 'default', name: 'Auto' }, { modelId: 'composer-2.5' },
+    { modelId: 'claude', name: 'Grok', _meta: { reasoningEfforts: [{ id: 'max' }], reasoningEffort: 'max' } },
+    { modelId: 'grok-4.7' }, { modelId: 'grok-4.6' },
+  ] }
+  const caps = acpCapabilities({ protocolVersion: 1, _meta: { grokShell: true, modelState: models } })
+  const values = options => optionChoices(options.find(item => item.category === 'model')).map(item => item.value)
+  assert.deepEqual(values(caps.models), ['grok-4.7', 'grok-4.6'])
+  assert.equal(caps.models.length, 1)
+  const config = { id: 'engine', category: 'model', type: 'select', currentValue: 'grok-4.7',
+    options: [{ group: 'other', options: [{ value: 'composer-2.5' }] },
+      { group: 'main', options: [{ value: 'grok-4.7' }, { value: 'default' }] }] }
+  const calls = []
+  const record = openSession(caps, async (_, params) => {
+    calls.push(params)
+    return { configOptions: [config] }
+  })
+  assert.equal(record.snapshot.configOptions.find(item => item.id === 'model').currentValue, 'claude')
+  await record.applyDefaults({ model: 'composer-2.5' })
+  assert.match(record.snapshot.error, /默认选项/)
+  await assert.rejects(record.configure('model', 'default'), { status: 409 })
+  await assert.rejects(record.configure('model', 'grok-missing'), { status: 409 })
+  assert.deepEqual(calls, [])
+  await record.configure('model', 'grok-4.7')
+  assert.deepEqual(values(record.snapshot.configOptions), ['grok-4.7'])
+  await assert.rejects(record.configure('engine', 'composer-2.5'), { status: 409 })
+  record.modelsChanged(models)
+  assert.deepEqual(values(record.snapshot.configOptions), ['grok-4.7', 'grok-4.6'])
+  assert.equal(record.snapshot.configOptions.find(item => item.id === 'engine').currentValue, 'grok-4.7')
+  record.update({ sessionUpdate: 'config_option_update', configOptions: [{ ...config, category: undefined, id: 'model' }] })
+  assert.deepEqual(values(record.snapshot.configOptions), ['grok-4.7'])
+  assert.deepEqual(calls, [{ sessionId: 's', configId: 'model', value: 'grok-4.7' }])
+  for (const other of [{ claude: true }, { antigravity: true }, {}]) {
+    assert.deepEqual(values(sessionOptions({ configOptions: [config] }, other)), ['composer-2.5', 'grok-4.7', 'default'])
+  }
+})
+
+test('Grok 全局目录更新保留会话档位，单独更换模型不继承旧档位', async () => {
+  const models = { currentModelId: 'grok-4.7', availableModels: [{ modelId: 'grok-4.7', _meta: {
+    reasoningEffort: 'high', reasoningEfforts: [{ id: 'high' }, { id: 'low' }],
+  } }, { modelId: 'grok-4.5' }] }
+  const caps = acpCapabilities({ protocolVersion: 1, _meta: { grokShell: true, modelState: models } })
+  const record = openSession(caps, async () => ({}))
+  const effort = () => record.snapshot.configOptions.find(item => item.category === 'thought_level')
+  await record.configure('reasoning_effort', 'low')
+  record.modelsChanged({ ...models, currentModelId: 'default' })
+  assert.equal(effort().currentValue, 'low')
+  record.update({ sessionUpdate: 'model_changed', model_id: 'claude' })
+  assert.equal(effort(), undefined)
+  record.update({ sessionUpdate: 'model_changed', model_id: 'grok-4.7' })
+  record.modelsChanged(models)
+  assert.equal(effort().currentValue, 'high')
+  await record.configure('model', 'grok-4.5')
+  assert.equal(effort(), undefined)
+})
 
 test('agy 问答只绑定当前运行的调用，取消或断开后旧请求失效，其他来源保留原表单', async t => {
   const toolCallId = 'ask'
@@ -106,6 +164,21 @@ test('Grok 只在支持会话隔离的版本发送通知，写入失败和重连
     } } })
     assert.equal(approval(record).currentValue, undefined)
   }
+})
+
+test('自定义 Agent 的明确权限与工作模式分开，默认值和写入只使用原生选项', async () => {
+  const calls = []
+  const record = openSession({}, async (method, params) => { calls.push([method, params]); return {} })
+  record.update({ sessionUpdate: 'config_option_update', configOptions: [
+    { id: 'mode', category: 'mode', type: 'select', currentValue: 'plan', options: [{ value: 'plan' }] },
+    { id: 'access', category: 'permission', type: 'select', currentValue: 'ask',
+      options: [{ value: 'ask' }, { value: 'bypassPermissions' }] },
+  ] })
+  assert.deepEqual(record.snapshot.configOptions.map(item => item.permissionAgent), [undefined, 'acp'])
+  await record.applyDefaults({ access: 'bypassPermissions' })
+  assert.deepEqual(calls, [['session/set_config_option', { sessionId: 's', configId: 'access', value: 'bypassPermissions' }]])
+  assert.equal(record.snapshot.configOptions[0].currentValue, 'plan')
+  await assert.rejects(record.configure('access', 'auto'), { status: 409 })
 })
 
 test('仅已知 Agent 的原生模式进入权限菜单，更新目录后拒绝过期选择并沿用会话审批', async () => {

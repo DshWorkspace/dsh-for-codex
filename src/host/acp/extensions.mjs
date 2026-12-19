@@ -1,4 +1,5 @@
 import { AcpHostError } from './transport.mjs'
+import { optionChoices } from '../../shared/acp-presets.js'
 
 const airCapabilities = ['sessionIndex', 'sessionTranscriptText', 'sessionWriterGuard', 'sessionRewind',
   'sessionFailure', 'agentFileChangeReport', 'asyncTasks', 'recommendedValue', 'diffPatch', 'backgroundSubagents']
@@ -17,9 +18,15 @@ export function acpCommands(commands = []) {
   })
 }
 
+/** Grok 的目录还包含 Auto、Composer 和其他厂商。按原生 ID 选择系列，不依赖可编辑的显示名称。 */
+export function isGrokModel(id) {
+  return /^grok(?:-|$)/iu.test(id)
+}
+
 function modelOptions(models, grok) {
   if (!models?.availableModels?.length) return []
-  const { currentModelId, availableModels } = models
+  const { currentModelId } = models
+  const availableModels = grok ? models.availableModels.filter(item => isGrokModel(item.modelId)) : models.availableModels
   const result = [{ id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: currentModelId,
     ...(!grok && { method: 'session/set_model' }),
     options: availableModels.map(({ modelId, name, description }) => ({ value: modelId, name: name || modelId, description })) }]
@@ -79,6 +86,14 @@ export function acpCapabilities(response) {
 /** 保留标准选项的原生 ID。旧版模式和模型只补缺，不重复显示，不允许 Agent 指定写方法。 */
 export function sessionOptions(response, caps, previous = []) {
   const options = (response?.configOptions ?? []).map(({ method, permissionAgent, ...option }) => ({ ...option, id: option.id ?? option.configId }))
+  // 标准选项可能按组出现。保留历史会话的实际 currentValue，但它不会成为可选项。
+  if (caps.grok) {
+    for (const option of options) {
+      if (option.type !== 'select' || (option.category !== 'model' && option.id !== 'model')) continue
+      option.category = 'model'
+      option.options = optionChoices(option).filter(item => isGrokModel(item.value))
+    }
+  }
   // Grok 实现了 session/set_mode 和 current_mode_update，但会话建立响应不含 modes。
   // 历史的当前值未知时保留空选择，不推断工作模式。
   const modes = response?.modes ?? (caps.grok && !previous.some(item => item.category === 'mode') ? {
@@ -90,13 +105,24 @@ export function sessionOptions(response, caps, previous = []) {
     options: modes.availableModes.map(({ id, name, description }) => ({ value: id, name, description })),
   })
   // 已知会话的模型选择优先于连接默认值，不能把默认模型的推理等级套到其他模型。
-  if (!response?.models && !options.some(item => item.category === 'model')) fallback.push(...caps.models ?? [])
+  if (!response?.models && !options.some(item => item.category === 'model')) {
+    const known = previous.filter(item => item.category === 'model' || item.category === 'thought_level')
+    fallback.push(...(caps.grok && known.some(item => item.category === 'model') ? known : caps.models ?? []))
+  }
   for (const option of [...fallback, ...previous.filter(item => item.method)]) {
     if (!options.some(item => item.id === option.id || item.category === option.category)) options.push(option)
   }
   // 两家把计划与审批放在同一原生选项里。Grok 和未知来源的 mode 仍为工作模式。
   const mode = options.find(option => option.category === 'mode' && option.type === 'select')
   if (mode && (caps.claude || caps.antigravity)) mode.permissionAgent = caps.claude ? 'claude' : 'antigravity'
+  else if (!caps.grok && !caps.agentHost) {
+    const permission = options.find(option => option.category === 'permission' && option.type === 'select')
+    if (permission) permission.permissionAgent = 'acp'
+  }
+  const model = options.find(option => option.category === 'model')
+  if (caps.grok && model?.currentValue && !isGrokModel(model.currentValue)) {
+    return options.filter(item => item.category !== 'thought_level')
+  }
   return options
 }
 

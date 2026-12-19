@@ -142,16 +142,23 @@ export function acpQuotaWindows(status) {
 }
 
 export async function readSubscriptionQuota(subprocess, startup, signal, requestGrokBilling, readAcpQuota) {
-  switch (startup.connection === 'agent-host' ? 'grok' : acpAgentBrand(startup.command)) {
+  const brand = startup.connection === 'agent-host' ? 'grok' : acpAgentBrand(startup.command)
+  // 标准读取只使用已握手并声明 quota 的连接，不根据自定义命令猜测 CLI 参数。
+  if (readAcpQuota && startup.connection !== 'agent-host') {
+    const status = await readAcpQuota(signal).catch(error => {
+      if (!brand) throw error
+    })
+    signal.throwIfAborted()
+    const windows = acpQuotaWindows(status)
+    if (windows.length) return windows
+  }
+  switch (brand) {
     case 'grok': return readGrok(subprocess, startup, signal, requestGrokBilling)
     case 'antigravity': {
       const stdout = await readCommand(subprocess, startup.env, signal, [startup.command, 'usage', '--json'])
       return stdout && !unavailable(stdout) ? antigravityWindows(JSON.parse(stdout)) : []
     }
-    case 'claude': {
-      const windows = acpQuotaWindows(await readAcpQuota?.(signal).catch(() => undefined))
-      return windows.length ? windows : readClaude(subprocess, startup, signal)
-    }
+    case 'claude': return readClaude(subprocess, startup, signal)
     default: return []
   }
 }

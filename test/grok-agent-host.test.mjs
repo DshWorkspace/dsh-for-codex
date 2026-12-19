@@ -75,7 +75,14 @@ async function setup(t, { managed = false, signedIn = !managed } = {}) {
         if (!signedIn && !(await cli.messages()).some(entry => entry.method === 'list' && entry.cwd === cwd)) {
           return reply({ code: 'failed_precondition', message: 'listing models needs an access token' })
         }
-        return reply({ models: [{ modelId: 'model-a' }] })
+        return reply({ defaultModelId: 'default', models: [
+          { modelId: 'default', displayName: 'Auto' }, { modelId: 'composer-2.5' }, { modelId: 'claude' },
+          { modelId: 'grok-4.7', parameters: [{ id: 'reasoning_effort', displayName: 'Effort',
+            options: [{ value: 'low' }, { value: 'high' }] }],
+            variants: [{ isDefaultNonMax: true, parameters: [{ id: 'reasoning_effort', value: 'high' }] }] },
+          { modelId: 'grok-4.5' },
+        ] })
+      case 'SetSessionModel': return reply({})
       case 'CreateSession':
         row = { sessionId: params.sessionId, workspace: params.sessionOptions }
         return reply({})
@@ -121,6 +128,7 @@ async function setup(t, { managed = false, signedIn = !managed } = {}) {
   if (signedIn) {
     const list = await api.json('sessions', { agentId })
     assert.equal(list.capabilities.agentHost, true)
+    assert.deepEqual(list.capabilities.models[0].options.map(item => item.value), ['grok-4.7', 'grok-4.5'])
   }
   return { ...api, push, requests, cli }
 }
@@ -130,6 +138,33 @@ test('受管 Grok 等待 CLI 交付订阅登录后只用原生接口创建会话
   const { session } = await action({ action: 'new', cwd })
   assert.deepEqual(requests.filter(req => req.method === 'CreateSession').map(req => req.params.sessionId), [session.sessionId])
   assert.deepEqual((await cli.messages()).map(entry => entry.method), ['spawn', 'initialize', 'list'])
+})
+
+test('原生 Grok 只允许选择目录内的 Grok 系列，切换模型同步默认档位和已确认的会话权限', { timeout: 8000 }, async t => {
+  const { watch, action, requests } = await setup(t, { managed: true })
+  const { session: { sessionId } } = await action({ action: 'new', cwd, defaults: { model: 'composer-2.5' } })
+  const next = await watch(sessionId)
+  const option = (state, id) => state.configOptions.find(item => item.id === id)
+  const initial = await next(state => state.status === 'idle')
+  assert.equal(option(initial, 'model').currentValue, 'default')
+  assert.deepEqual(option(initial, 'model').options.map(item => item.value), ['grok-4.7', 'grok-4.5'])
+  const set = (configId, value, status) => action({ action: 'config', sessionId, configId, value }, status)
+  await set('model', 'claude', 409)
+  await set('model', 'default', 409)
+  assert.equal(requests.some(req => req.method === 'SetSessionModel'), false)
+  await set('model', 'grok-4.7')
+  const selected = await next(state => option(state, 'model')?.currentValue === 'grok-4.7')
+  assert.equal(option(selected, 'reasoning_effort').currentValue, 'high')
+  await set('reasoning_effort', 'low')
+  await set('grok-approval', 'always-approve')
+  const approved = await next(state => option(state, 'grok-approval')?.currentValue === 'always-approve')
+  assert.equal(option(approved, 'grok-approval').confirmed, true)
+  assert.equal(option(approved, 'reasoning_effort').currentValue, 'low')
+  const { permissions } = requests.filter(req => req.method === 'PushAgentHostSessionPermissions').at(-1).params
+  assert.equal(permissions.promptWorkspaceWrites, false)
+  assert.equal(permissions.userConfiguredPolicy.networkAccess, false)
+  await set('model', 'grok-4.5')
+  assert.equal(option(await next(state => option(state, 'model')?.currentValue === 'grok-4.5'), 'reasoning_effort'), undefined)
 })
 
 test('外部 Grok 缺少订阅凭据时明确报告登录状态，不切换来源或创建会话', async t => {

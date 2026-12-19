@@ -409,7 +409,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   return {
     id: agent.id, name: agent.name, brand: agent.brand, kind: 'acp', sessions, workspaces, capabilities,
     modelOptions: acpDefaults(agent.id).options,
-    accountQuota: agent.brand ? createAcpAccountQuota(agent, signal) : undefined,
+    accountQuota: createAcpAccountQuota(agent, signal, capabilities),
     start: () => refresh().catch(() => {}),
     async loadSession(id, requestSignal) {
       requestSignal?.throwIfAborted()

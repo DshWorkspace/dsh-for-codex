@@ -1,16 +1,12 @@
 import { createElement, useSyncExternalStore } from 'react'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { ModelDirectory } from '@deepseek-ai/dsh-client-ui-model-selection/src/client/directory.ts'
-import { canResumeSession } from '../../shared/acp-history.js'
+import { canLoadOptions } from '../../shared/acp-history.js'
 import { observe } from '../native-dsh/catalog.js'
 import { combineSnapshots } from '../native-dsh/combine-snapshots.js'
 import { replaceMethod } from '../native-dsh/replace-method.js'
 import { adaptSlot } from '../native-dsh/slot-adapter.js'
 import { acpModelGroup } from './model-options.js'
-
-function canLoadOptions(state) {
-  return state.acpManagement?.attached === false && canResumeSession(state.acpCapabilities)
-}
 
 /** ACP 目录由会话流更新。DSH 的 ModelDirectory 统一处理选中项、写入中状态和失败。 */
 function modelDirectory(session, id, t) {
@@ -60,7 +56,7 @@ function modelDirectory(session, id, t) {
 function AcpPicker({ Native, ...props }) {
   const state = useSyncExternalStore(props.directory.subscribe, props.directory.getSnapshot)
   const lazy = props.useSession(canLoadOptions)
-  if (!state.groups.length && !lazy && state.status === 'ready') return null
+  if (!state.groups.some(group => group.models.length) && !lazy && state.status === 'ready') return null
   return createElement(Native, props)
 }
 

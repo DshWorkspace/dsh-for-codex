@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { AcpHostError } from '../transport.mjs'
+import { isGrokModel } from '../extensions.mjs'
 import { grokApproval } from '../grok-approval.mjs'
 import { grokDaemons } from './daemon.mjs'
 import { grokHistory } from './history.mjs'
@@ -11,17 +12,26 @@ import { readPolicy, setApproval } from './permissions.mjs'
 const modes = ['default', 'ask', 'plan']
 const unavailable = () => new AcpHostError('Grok Agent Host 不支持此操作。', 409)
 
+function modelOption(catalog, currentValue) {
+  return { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue,
+    options: catalog.models.map(model => ({ value: model.modelId, name: model.displayName || model.modelId })) }
+}
+
 function options(catalog, live) {
   const options = [{ id: 'mode', name: 'Mode', category: 'mode', type: 'select', currentValue: modes[live.mode - 1],
     options: modes.map(value => ({ value, name: value === 'default' ? 'Agent' : value[0].toUpperCase() + value.slice(1) })) }]
   if (catalog.models?.length) {
-    options.unshift({ id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: live.model,
-      options: catalog.models.map(model => ({ value: model.modelId, name: model.displayName || model.modelId })) })
+    options.unshift(modelOption(catalog, live.model))
     const model = catalog.models.find(model => model.modelId === live.model)
     const effort = model?.parameters?.find(item => /^(reasoning[_-]?effort|thinking|effort)$/iu.test(item.id))
-    if (effort?.options?.length) options.push({ id: effort.id, name: effort.displayName, category: 'thought_level',
-      type: 'select', currentValue: live.parameters.find(p => p.id === effort.id)?.value,
-      options: effort.options.map(item => ({ value: item.value, name: item.displayName || item.value })) })
+    if (effort?.options?.length) {
+      // 切换模型时请求不带参数，Agent Host 在模型变体上标注默认档位。
+      const defaults = model.variants?.find(item => item.isDefaultNonMax)?.parameters
+      const current = live.parameters.find(p => p.id === effort.id) ?? defaults?.find(p => p.id === effort.id)
+      options.push({ id: effort.id, name: effort.displayName, category: 'thought_level',
+        type: 'select', currentValue: current?.value,
+        options: effort.options.map(item => ({ value: item.value, name: item.displayName || item.value })) })
+    }
   }
   return options
 }
@@ -64,7 +74,9 @@ export function openGrokTransport(subprocess, config, owner, directoryChanged) {
       }
       throw error
     })
+    catalog.models = catalog.models?.filter(model => isGrokModel(model.modelId))
     return { agentHost: true, loadSession: true, steering: true, grokSessionApproval: true,
+      ...(catalog.models?.length && { models: [modelOption(catalog)] }),
       sessionCapabilities: { list: {}, resume: {}, close: {}, title: {}, delete: {}, archive: {}, fork: {}, additionalDirectories: {} },
       promptCapabilities: { image: true, embeddedContext: true } }
   }
@@ -79,8 +91,9 @@ export function openGrokTransport(subprocess, config, owner, directoryChanged) {
       const result = await peer.call('PushAgentHostSessionMcpServers', { ...params, servers: config.mcpServers.map(serverConfig) })
       if (!result.accepted) throw new AcpHostError('Grok 未确认 MCP 配置。', 409)
     }
-    await setApproval(peer, sessionId, clientInstanceId, policy, value ?? policy.initial, resuming)
-    configured.set(sessionId, value ?? policy.initial)
+    const approval = await setApproval(peer, sessionId, clientInstanceId, policy, value ?? policy.initial, resuming)
+    configured.set(sessionId, approval)
+    return approval
   }
 
   async function create({ cwd, additionalDirectories = [] }, defaults) {
@@ -110,19 +123,20 @@ export function openGrokTransport(subprocess, config, owner, directoryChanged) {
         record.disconnect(error)
         throw error
       }
-      if (own && !configured.has(sessionId)) await setup(sessionId, peer, undefined, true)
+      if (own && !configured.has(sessionId)) live.approval = await setup(sessionId, peer, undefined, true)
     }
     const { state, log, live } = await attachGrok(record, peer, signal, client, verify, record.nativeInputs)
+    if (own) live.approval = configured.get(sessionId)
     live.mode = { AGENT_MODE_AGENT: 1, AGENT_MODE_ASK: 2, AGENT_MODE_PLAN: 3 }[state.mode]
     live.model = row.requestedModel?.modelId || row.modelId || catalog.defaultModelId
     live.parameters = row.requestedModel?.parameters ?? []
     live.configure = async (configId, value) => {
       const option = options(catalog, live).find(item => item.id === configId)
       if (configId === grokApproval.id) {
-        if (own && !configured.has(sessionId)) await setup(sessionId, peer, value, true)
+        if (own && !configured.has(sessionId)) live.approval = await setup(sessionId, peer, value, true)
         else {
-          await setApproval(peer, sessionId, client, policy, value)
-          if (own) configured.set(sessionId, value)
+          live.approval = await setApproval(peer, sessionId, client, policy, value)
+          if (own) configured.set(sessionId, live.approval)
         }
       } else {
         if (!option?.options.some(item => item.value === value)) throw unavailable()
@@ -142,7 +156,7 @@ export function openGrokTransport(subprocess, config, owner, directoryChanged) {
     live.signal.addEventListener('abort', () => {
       if (instances.get(sessionId) === live) instances.delete(sessionId)
     }, { once: true })
-    return { live, log, approval: own ? configured.get(sessionId) : undefined, configOptions: options(catalog, live),
+    return { live, log, configOptions: options(catalog, live),
       availableCommands: peer.localLoop ? [{ name: 'compact' }] : [] }
   }
 

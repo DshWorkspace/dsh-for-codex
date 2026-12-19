@@ -38,6 +38,7 @@ async function fixture() {
       record('initialize', params)
       const agentCapabilities = capabilityMode === 'partial' ? {}
         : { ...(capabilityMode !== 'resume' && { loadSession: true }), sessionCapabilities: { list: {}, resume: {} } }
+      if (capabilityMode === 'quota') agentCapabilities.quota = {}
       if (capabilityMode === 'grok') return { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } },
         _meta: { grokShell: true, agentVersion: '1.0.96', availableCommands: [{ name: 'compact' }], hostname: secret } }
       if (capabilityMode === 'antigravity') return { protocolVersion: 1,
@@ -45,6 +46,15 @@ async function fixture() {
       if (capabilityMode === 'claude') return { protocolVersion: 1, agentCapabilities: { _meta: { claudeCode: { promptQueueing: true } } },
         _meta: { steering: { supported: true } } }
       return { protocolVersion: PROTOCOL_VERSION, agentCapabilities }
+    })
+    .onRequest('quota/status', value => value, async ({ client }) => {
+      record('quota')
+      const status = usedPercent => ({ pools: [{ poolId: 'plan', meters: [
+        { meterId: 'week', window: 'P7D', usedPercent }, { meterId: 'spend', usedPercent: 80 },
+      ] }], secret })
+      // 查询回执落后于连接上刚发布的状态。
+      await client.notify('quota/status_update', status(75))
+      return status(5)
     })
     .onRequest(methods.agent.session.list, ({ params }) => {
       record('list', params)

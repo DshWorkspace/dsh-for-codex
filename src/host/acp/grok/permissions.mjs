@@ -22,6 +22,7 @@ export async function readPolicy(home) {
 /** 外部终端保留自己的客户端权限和沙箱。只有 DSH 管理的会话才需要初始化执行策略。 */
 export async function setApproval(peer, sessionId, clientInstanceId, policy, value, resuming = false) {
   const { yoloMode, autoMode } = grokApprovalFlags(value)
+  let confirmed = false
   if (clientInstanceId) {
     const result = await peer.call('PushAgentHostSessionPermissions', { sessionId, clientInstanceId, permissions: {
       approvalMode: yoloMode ? 1 : autoMode ? 2 : 3, readBoundary: 2, promptWorkspaceWrites: !yoloMode,
@@ -30,11 +31,13 @@ export async function setApproval(peer, sessionId, clientInstanceId, policy, val
     } })
     // 已落盘的空闲会话先保存新客户端的策略。accepted 只表示当前激活的客户端，
     // Grok 到第一条 SendAction 才切换权限归属，未提供策略的槽位默认只读。
-    if (!result.accepted && !resuming) throw new AcpHostError('Grok 未确认会话权限，已停止投递。', 409)
+    confirmed = result.accepted === true
+    if (!confirmed && !resuming) throw new AcpHostError('Grok 未确认会话权限，已停止投递。', 409)
   }
   await peer.call('Grok.SetSessionPermissionMode', { sessionId, configuredMode: yoloMode ? 3 : autoMode ? 2 : 1,
     hookPermissionMode: yoloMode ? 4 : autoMode ? 3 : 1, canPresentPermissionPrompt: true, autoReview: autoMode,
     ...(clientInstanceId && { clientFrontEnd: 3 }) })
+  return { value, confirmed }
 }
 
 function approval(request) {

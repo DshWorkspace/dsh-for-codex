@@ -5,16 +5,17 @@ import { acpRequest } from './transport.js'
 const retryDelay = 60_000
 
 /** 额度读取独立于目录和消息订阅，只有挂载输入栏时才定期查询。 */
-export function createAcpAccountQuota(agent, signal) {
+export function createAcpAccountQuota(agent, signal, capabilities) {
   const store = createSnapshotStore(null)
+  const available = () => Boolean(agent.brand || capabilities.getSnapshot()?.quota)
   let pending
 
   async function read() {
     try {
       const snapshot = await acpRequest('quota', { agentId: agent.id }, signal)
-      store.set(snapshot)
+      if (available() && !signal.aborted) store.set(snapshot)
     } catch (error) {
-      if (signal.aborted) return
+      if (signal.aborted || !available()) return
       const previous = store.getSnapshot()
       const now = Date.now()
       const staleUntil = previous?.updatedAt + staleQuotaMs
@@ -27,18 +28,32 @@ export function createAcpAccountQuota(agent, signal) {
     }
   }
 
-  const refresh = () => pending ??= read()
+  const refresh = () => available() ? pending ??= read() : undefined
   function watch() {
-    let active = true
+    let active
     let timer
     async function update() {
       await refresh()
       if (!active || signal.aborted) return
       const retryAt = store.getSnapshot()?.retryAt ?? Date.now() + retryDelay
+      clearTimeout(timer)
       timer = setTimeout(update, Math.max(1_000, retryAt - Date.now()))
     }
-    void update()
+    // 自定义命令的能力可能在输入栏挂载之后才到达。普通目录刷新不重启轮询。
+    function sync() {
+      const next = available()
+      if (next === active) return
+      active = next
+      if (active) void update()
+      else {
+        clearTimeout(timer)
+        store.set(null)
+      }
+    }
+    const stop = agent.brand ? undefined : capabilities.subscribe(sync)
+    sync()
     return () => {
+      stop?.()
       active = false
       clearTimeout(timer)
     }

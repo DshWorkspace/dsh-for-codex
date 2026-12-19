@@ -164,16 +164,17 @@ test('合并并发读取，短暂失败沿用有效读数且明确登出清空�
 test('配置换账号会丢弃迟到回执，周期重置后隐藏上一个窗口', async t => {
   t.mock.timers.enable({ apis: ['Date'], now })
   const oldResult = Promise.withResolvers()
-  let oldSignal
+  const started = Promise.withResolvers()
   const { read, setAgents } = runtime(t, [agy], ({ env, signal }) => {
     if (env.PROFILE === 'first') {
-      oldSignal = signal
+      started.resolve(signal)
       return oldResult.promise
     }
     if (Date.now() >= resetSeconds * 1_000) return { exitCode: 1 }
     return { stdout: googleQuota(0.63) }
   })
   const old = read(agy.id)
+  const oldSignal = await started.promise
   setAgents([{ ...agy, env: { PROFILE: 'second' } }])
   assert.equal(oldSignal.aborted, true)
   assert.deepEqual((await old).windows, [])

@@ -51,6 +51,22 @@ async function host(t, capabilities = 'full', watchSettings = false) {
   }
 }
 
+test('自定义 ACP 额度按握手读取，推送优先于迟到的查询，不创建会话或回传金额和账户字段', { timeout: 7000 }, async t => {
+  const query = { agentId: 'fixture' }
+  const { json, messages, secret, update, configuration } = await host(t, 'quota', true)
+  assert.equal((await json('sessions', query)).capabilities.quota, true)
+  const first = await json('quota', query)
+  assert.deepEqual(first.windows, [{ key: 'plan:week', minutes: 10080, remaining: 25, resetsAt: null }])
+  assert.equal(JSON.stringify(first).includes(secret), false)
+  assert.deepEqual(await json('quota', query), first)
+  assert.deepEqual((await messages()).filter(entry => !['initialize', 'list', 'spawn'].includes(entry.method))
+    .map(entry => entry.method), ['quota'])
+  update([{ ...configuration, env: { ...configuration.env, ACP_FIXTURE_CAPABILITIES: 'full' } }])
+  await json('sessions', query)
+  assert.deepEqual(await json('quota', query), { windows: [], retryAt: null })
+  assert.equal((await messages()).filter(entry => entry.method === 'quota').length, 1)
+})
+
 test('显式读取模型选项只加载已发现的原会话，不发送消息，观察流可核对版本', { timeout: 7000 }, async t => {
   const { action, json, watch, messages } = await host(t)
   await json('sessions', { agentId: 'fixture' })

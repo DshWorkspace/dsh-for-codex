@@ -461,7 +461,7 @@ test('ACP 权限菜单使用当前会话的选项和原生确认标识，切换�
     assert.strictEqual(picker.inject(key), original)
     assert.equal(picker.component(original).type, Native)
   }
-  const branch = picker.component(picker.inject(id))
+  const branch = picker.component({ ...picker.inject(id), useSession: read => read({}) })
   const render = () => branch.type(branch.props)
   acpConfigOptions.set([{ id: 'mode', category: 'mode', type: 'select', options: [{ value: 'plan' }] }])
   assert.equal(render(), null)
@@ -478,6 +478,40 @@ test('ACP 权限菜单使用当前会话的选项和原生确认标识，切换�
   acpConfigOptions.set([{ ...mode, options: [{ value: 'acceptEdits' }] }])
   assert.equal(await render().props.children[0].props.select('danger-full-access'), false)
   assert.equal(sent.length, 1)
+  const grok = { id: 'grok-approval', type: 'select', permissionAgent: 'grok', currentValue: 'always-approve',
+    options: [{ value: 'always-approve' }] }
+  acpConfigOptions.set([grok])
+  assert.equal(render().props.children[0].props.useProjection().currentValue, 'requested')
+  acpConfigOptions.set([{ ...grok, confirmed: true }])
+  assert.equal(render().props.children[0].props.useProjection().currentValue, 'danger-full-access')
+})
+
+test('只读 ACP 历史直接加载权限，不预设授权或发送消息，未知来源不把工作模式当成权限', async t => {
+  const acpConfigOptions = createSnapshotStore([])
+  const history = { acpManagement: { attached: false }, acpCapabilities: { loadSession: true } }
+  let loads = 0
+  const session = { acpConfigOptions, async loadConfigOptions() {
+    loads++
+    acpConfigOptions.set([{ id: 'mode', category: 'mode', permissionAgent: 'antigravity', type: 'select',
+      currentValue: 'default', options: [{ value: 'default' }, { value: 'accept-edits' }] }])
+  } }
+  function Native() {}
+  const picker = { locale: 'permission.access', inject: () => ({}), component: Native }
+  const { ctx } = controls(t, { entries: { 'conversation.input.permission': picker }, fetch: () => assert.fail() })
+  ctx.sessions.binding = () => ({ session })
+  installAcpPermissionPicker(ctx, () => true)
+  const branch = picker.component({ ...picker.inject('agy:s'), useSession: read => read(history) })
+  const render = () => branch.type(branch.props)
+  assert.equal(render(), null)
+  history.acpCapabilities.antigravity = true
+  const load = render().props.children[0]
+  assert.equal(load.props.children, 'loadPermissions')
+  assert.equal(loads, 0)
+  await load.props.onClick()
+  assert.equal(loads, 1)
+  const selector = render().props.children[0]
+  assert.equal(selector.type, Native)
+  assert.deepEqual(selector.props.usePermissionCatalog(state => state.value.options).map(option => option.id), ['default', 'accept-edits'])
 })
 
 test('混排轨迹只读取 Codex 来源的事件投影', t => {

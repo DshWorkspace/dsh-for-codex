@@ -30,16 +30,17 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     const profile = { dir, installAnchor: fileURLToPath(import.meta.resolve('@deepseek-ai/dsh/package.json')) }
     const location = await serviceLocation(profile)
     const clients = []
-    let asked = false
+    let writeTarget = file
     const server = createServer(async (req, res) => {
       if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: 'local-probe', object: 'model' }] }))
       if (req.url !== '/v1/chat/completions') { res.writeHead(404); return res.end() }
       const input = await new Response(req).json()
-      const tool = !asked && input.tools?.some(entry => entry.function?.name === 'Write')
-      if (tool) asked = true
+      const tool = writeTarget && input.tools?.some(entry => entry.function?.name === 'Write')
+      const target = writeTarget
+      if (tool) writeTarget = undefined
       res.writeHead(200, { 'content-type': 'text/event-stream' })
-      const deltas = tool ? [{ tool_calls: [{ index: 0, id: 'write-1', type: 'function',
-        function: { name: 'Write', arguments: JSON.stringify({ path: file, contents: 'accepted' }) } }] }]
+      const deltas = tool ? [{ tool_calls: [{ index: 0, id: randomUUID(), type: 'function',
+        function: { name: 'Write', arguments: JSON.stringify({ path: target, contents: 'accepted' }) } }] }]
         : [{ content: 'native' }, { content: ' answer' }]
       for (const delta of [...deltas, null]) {
         const choice = { index: 0, delta: delta ?? {}, finish_reason: delta ? null : tool ? 'tool_calls' : 'stop' }
@@ -128,4 +129,28 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     await third.schedule.send(target, 'resume', pending, true, assert.fail, t.signal)
     const final = await reloaded(state => state.status === 'idle' && state.log.filter(item => item.before).length === 2)
     assert.deepEqual(acpHistoryTurns(final.log).map(turn => turn.content[0].text), ['create the file', 'resume'])
+
+    // 每次写一个新文件，避免复用旧工具调用或同一文件已授予的权限。
+    const { session } = await third.action({ action: 'new', cwd })
+    const observe = await third.watch(session.sessionId, agentId, third.owner.signal, false, cwd)
+    const write = async (value, path, count) => {
+      await third.action({ action: 'config', sessionId: session.sessionId, configId: 'grok-approval', value })
+      writeTarget = path
+      await third.action(prompt(session.sessionId, randomUUID(), 'write ' + value))
+      const result = await observe(state => state.permissions.length || state.status === 'idle'
+        && state.log.filter(item => item.before).length === count)
+      const approval = result.configOptions.find(item => item.id === 'grok-approval')
+      assert.equal(approval.confirmed, true)
+      assert.equal(approval.currentValue, value)
+      return result.permissions
+    }
+    const automatic = join(cwd, 'automatic.txt')
+    assert.deepEqual(await write('always-approve', automatic, 1), [])
+    assert.equal(await readFile(automatic, 'utf8'), 'accepted')
+    const manual = join(cwd, 'manual.txt')
+    const [request] = await write('ask', manual, 2)
+    assert.ok(request)
+    await third.action({ action: 'permission', sessionId: session.sessionId, requestId: request.requestId, optionId: 'deny' })
+    await observe(state => state.status === 'idle')
+    await assert.rejects(readFile(manual), { code: 'ENOENT' })
   })

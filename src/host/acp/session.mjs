@@ -113,9 +113,11 @@ export class AcpSession {
   }
 
   get snapshot() {
-    // Grok 不会回传当前审批策略。单独附加请求值，避免模型目录更新覆盖它。
+    // Agent Host 可以确认本客户端的策略。ACP 通知和外部终端只保留请求值。
+    const approval = this.#native?.approval
     const configOptions = (this.capabilities.grok || this.capabilities.agentHost) && ['idle', 'running'].includes(this.#status)
-      ? [...this.#configOptions, { ...grokApproval, currentValue: this.#requestedApproval,
+      ? [...this.#configOptions, { ...grokApproval, currentValue: approval?.value ?? this.#requestedApproval,
+        confirmed: approval?.confirmed === true,
         defaultOnly: !this.capabilities.grokSessionApproval }]
       : this.#configOptions
     const agy = this.#running?.agy
@@ -124,6 +126,7 @@ export class AcpSession {
       ...(agyProgress && { agyProgress }),
       info: this.info, status: this.#status, revision: this.#revision, log: this.#log,
       ...(this.#agyCalls && { agyCalls: this.#agyCalls }),
+      ...(this.#transcript?.toolLabels && { agyToolLabels: this.#transcript.toolLabels }),
       capabilities: this.capabilities, commands: this.#commands ?? this.capabilities.commands ?? [],
       acpManagement: this.#native ? { attached: true, agentHost: true, tasks: this.#native.tasks }
         : acpManagement(this.capabilities, this.#log, Boolean(this.transport), agy?.tasks ?? this.#observedTasks),
@@ -277,7 +280,6 @@ export class AcpSession {
           throw new AcpHostError('Grok 会话连接已变更。', 409)
         }
         this.#log = response.log
-        this.#requestedApproval = response.approval
         this.#native = response.live
         this.info = { ...this.info, blank: response.log.length ? false : this.info.blank }
         this.#ready(response, capabilities)
@@ -367,11 +369,29 @@ export class AcpSession {
 
   modelsChanged(models) {
     if (!models?.availableModels) return
-    const fallback = sessionOptions({ models }, { grok: true }).filter(option => option.category !== 'mode')
+    // Grok 的目录广播携带进程默认值，不能覆盖各会话已选的模型和推理档位。
+    const current = this.#configOptions.find(item => item.category === 'model')
+    const effort = this.#configOptions.find(item => item.category === 'thought_level')
+    const updated = { ...models, currentModelId: current?.currentValue ?? models.currentModelId }
+    const fallback = sessionOptions({ models: updated }, { grok: true }).filter(option => option.category !== 'mode')
+    for (const option of fallback) {
+      const previous = option.category === 'model' ? current : effort
+      if (!previous) continue
+      option.id = previous.id
+      if (optionChoices(option).some(item => item.value === previous.currentValue)) option.currentValue = previous.currentValue
+    }
     this.capabilities = { ...this.capabilities, models: fallback }
     this.#configOptions = this.#configOptions.filter(option => !['model', 'thought_level'].includes(option.category)).concat(fallback)
     this.#configRevision++
     this.#publish()
+  }
+
+  // 单独的模型变更通知没有新目录。不能把上一个模型的档位继续展示或写给新模型。
+  #clearPreviousEffort(model) {
+    if (this.capabilities.grok && model != null
+      && this.#configOptions.some(item => item.category === 'model' && item.currentValue !== model)) {
+      this.#configOptions = this.#configOptions.filter(item => item.category !== 'thought_level')
+    }
   }
 
   update(update) {
@@ -386,6 +406,7 @@ export class AcpSession {
     }
     if (root && (type === 'current_mode_update' || type === 'model_changed')) {
       const values = { mode: update.currentModeId, model: update.model_id, thought_level: update.reasoning_effort }
+      this.#clearPreviousEffort(values.model)
       this.#configOptions = this.#configOptions.map(item => values[item.category] == null ? item
         : { ...item, currentValue: values[item.category] })
     }
@@ -689,7 +710,7 @@ export class AcpSession {
 
   /** 先选模型再读取其余可用值。新会话已创建时不能因旧偏好失效而重复创建。 */
   async applyDefaults(defaults) {
-    for (const category of ['model', 'thought_level', 'mode']) {
+    for (const category of ['model', 'thought_level', 'mode', 'permission']) {
       const option = this.#configOptions.find(item => item.category === category && item.type === 'select')
       if (!option || !Object.hasOwn(defaults, option.id)) continue
       const value = defaults[option.id]
@@ -719,7 +740,6 @@ export class AcpSession {
     if (this.#native) {
       const response = await this.#native.configure(configId, value)
       if (this.transport !== transport) return
-      if (configId === grokApproval.id) this.#requestedApproval = value
       this.#configOptions = response.configOptions
       this.#publish()
       return
@@ -740,6 +760,10 @@ export class AcpSession {
     if (option.permissionAgent && !optionChoices(option).some(item => item.value === value)) {
       throw new AcpHostError('此会话没有对应的权限选项。', 409)
     }
+    if (this.capabilities.grok && ['model', 'thought_level'].includes(option.category)
+      && !optionChoices(option).some(item => item.value === value)) {
+      throw new AcpHostError('此 Grok 会话没有对应的模型或推理档位。', 409)
+    }
     const revision = this.#configRevision
     const { sessionId } = this.info
     const method = option.method ?? methods.agent.session.setConfigOption
@@ -748,6 +772,7 @@ export class AcpSession {
         : { sessionId, configId, value, ...(option.type === 'boolean' ? { type: 'boolean' } : this.capabilities.v2 && { type: 'id' }) }
     const response = await transport.agent.request(method, params)
     if (this.transport === transport && this.#configRevision === revision) {
+      if (!response?.configOptions && option.category === 'model') this.#clearPreviousEffort(value)
       this.#configOptions = response?.configOptions ? sessionOptions(response, this.capabilities, this.#configOptions)
         : this.#configOptions.map(item => item === option ? { ...item, currentValue: value } : item)
       this.#configRevision++

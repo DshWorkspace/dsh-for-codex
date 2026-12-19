@@ -1,5 +1,6 @@
 import { once, setMaxListeners } from 'node:events'
 import { isAbsolute } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { methods } from '@agentclientprotocol/sdk'
 import { acpAgentMetadata, acpAgentSource } from '../acp-configuration.mjs'
@@ -58,7 +59,10 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
     if (!current || outdated()) return
     const { transport } = current
     if (!(await transport.ready).quota) return
-    return transport.agent.request('quota/status', {}, { cancellationSignal: signal })
+    const status = await transport.agent.request('quota/status', {}, { cancellationSignal: signal })
+    // SDK 直接交付响应，通知则逐个异步匹配处理器。等本批推送入库后再结算查询。
+    await setImmediate()
+    return status
   })
 
   function assertEnabled() {
@@ -98,7 +102,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
       startup = { command, args, env, ...(mcpServers && { mcpServers }),
         ...(connection === 'agent-host' && { connection, profileId, sourceId: next.id }) }
     }
-    quota.configure(startup)
+    quota.configure(source?.brand || (current?.quota && !outdated()) ? startup : undefined)
     if (outdated()) for (const record of records.values()) record.pauseQueue()
     reconcileTransport()
   }
@@ -110,7 +114,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
     const creating = new Map()
     function notify(method, params) {
       if (!params) return
-      if (method === 'quota/status_update') return !outdated() && quota.observe(params)
+      if (method === 'quota/status_update') return current?.transport === transport && !outdated() && quota.observe(params)
       const { sessionId } = params
       const parent = children.get(sessionId) ?? sessionId
       let update = params.update
@@ -150,9 +154,19 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
       ? openGrokTransport(subprocess, startup, ownerSignal, () => changes.dispatchEvent(new Event('directory')))
       : openAcpTransport(subprocess, startup, ownerSignal, notify, permission)
     current = { transport, startup, creating: 0, updates: creating }
+    // 自定义来源只在当前连接声明支持时启用额度。未声明时沿用无额度、无重试的响应。
+    if (!source.brand) void transport.ready.then(caps => {
+      if (caps.quota && current?.transport === transport && !outdated()) {
+        current.quota = true
+        quota.configure(startup)
+      }
+    }, () => {})
     transport.signal.addEventListener('abort', () => {
       const retired = current?.transport !== transport
-      if (!retired) current = undefined
+      if (!retired) {
+        current = undefined
+        if (!source.brand) quota.configure(undefined)
+      }
       for (const session of records.values()) {
         if (session.transport === transport) session.disconnect(transport.signal.reason, retired)
       }
@@ -435,7 +449,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
             return { accepted: true }
           }))
         case 'options':
-          // 用户主动打开模型菜单才连接只读历史。复用写入前的终端占用检查，选项仍只走会话流。
+          // 用户主动读取模型或权限才连接只读历史。复用写入前的终端占用检查，选项仍只走会话流。
           return json(await source.history.use(record, signal, () => ({ revision: record.revision })))
         case 'config':
           await source.history.use(record, signal, async () => {
