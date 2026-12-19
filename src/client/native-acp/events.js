@@ -20,7 +20,7 @@ export function projectAcpEvents(log, status, provider, attachments = new Map(),
   return createAcpEventProjector(provider, cwd, capabilities)(log, 0, status, attachments, acpHistoryTurns(log, capabilities))
 }
 
-/** 只转换新增日志。已发布的事件不可变，重投影从仍在变化的最早轮次开始。 */
+/** 只转换新增日志。活动轮次从变化的首项续写，跨轮更新从所属轮次开始重建。 */
 export function createAcpEventProjector(provider, cwd, capabilities) {
   const sent = new Set()
   let entries = []
@@ -30,7 +30,27 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
   const children = new Map()
   const backgroundTools = new Map()
   const turns = []
+  const checkpoints = new Map()
+  let linked
+  let tail
   let turn
+
+  function assistantBlock(block) {
+    if (linked?.block !== block) linked = undefined
+    if (!cwd || block.type !== 'text') return { ...block }
+    const { text } = block
+    const bracket = text.lastIndexOf(']')
+    if (bracket < 0) return { ...block }
+    // 分片只会追加到同一个块，完整消息会换块。空行隔开的新段落在出现右方括号前
+    // 不会引入链接或引用定义，已有段落的目标可以复用。其余情况仍交给 Markdown 解析器。
+    if (linked?.block === block && bracket < linked.boundary) {
+      return { ...block, text: linked.text + text.slice(linked.boundary) }
+    }
+    const projected = projectFileLinks(text, cwd)
+    if (text.includes('\n\n', bracket)) linked = { block, boundary: text.length, text: projected }
+    return { ...block, text: projected }
+  }
+
   function open(time, requestId, historyTurn) {
     // 展示窗口也能包含没有输入的通知。统计只关联共享索引确认的原生轮次。
     const id = historyTurn ? String(historyTurn.index + 1) : 'unindexed:' + turns.length
@@ -43,17 +63,28 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
     turn.end = { time, reason }
     turn = undefined
   }
-  function textItem(kind, time, type, text) {
-    const items = (turn ?? open(time)).items
-    if (items.at(-1)?.kind !== kind) items.push({ kind, time, blocks: [] })
-    appendAcpText(items.at(-1).blocks, type, text)
-  }
   function emit(type, time, data, surfaceOp) {
     entries.push({ type: 'event', event: { type, time, data, seq: entries.length + 1, ...(surfaceOp && { surfaceOp }) } })
   }
 
   return (log, from, status, attachments, history) => {
+    const previousTurn = turn
+    let resume = tail
     let dirty = turn ? turns.length - 1 : turns.length
+    function changedItem(item) {
+      if (item.turnIndex < dirty) {
+        dirty = item.turnIndex
+        resume = undefined
+      }
+      const before = checkpoints.get(item)
+      if (before && before.index < resume?.index) resume = before
+    }
+    function textItem(kind, time, type, text) {
+      const items = (turn ?? open(time)).items
+      if (items.at(-1)?.kind !== kind) items.push({ kind, time, blocks: [] })
+      changedItem(items.at(-1))
+      appendAcpText(items.at(-1).blocks, type, text)
+    }
     for (let i = from; i < log.length; i++) if (log[i].kind === 'steer') sent.add(log[i].requestId)
     for (let position = from; position < log.length; position++) {
       const entry = log[position]
@@ -74,7 +105,10 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
       }
       if (entry.kind === 'agyTask') {
         const tool = turn?.tools.get(entry.toolCallId)
-        if (tool) tool.task = entry.task
+        if (tool) {
+          changedItem(tool)
+          tool.task = entry.task
+        }
         continue
       }
       if (entry.kind === 'done') {
@@ -86,7 +120,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
       if (update.childSessionId) {
         const child = children.get(update.childSessionId)
         if (child && ['agent_message_chunk', 'agent_message', 'agent_thought_chunk', 'tool_call'].includes(kind)) {
-          dirty = Math.min(dirty, child.turnIndex)
+          changedItem(child)
           child.call.rawOutput += update.title ? '\n' + update.title + '\n' : blocks().map(block => block.text).join('')
           child.updatedAt = time
         }
@@ -114,7 +148,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
         case 'terminal_update':
         case 'terminal_output_chunk': {
           const terminal = observeTerminal(terminals, update)
-          if (terminal?.turnIndex != null) dirty = Math.min(dirty, terminal.turnIndex)
+          if (terminal?.firstTool) changedItem(terminal.firstTool)
           break
         }
         case 'interjection':
@@ -137,7 +171,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
             child.turnIndex = turns.length - 1
             current.items.push(child)
           }
-          dirty = Math.min(dirty, child.turnIndex)
+          changedItem(child)
           child.updatedAt = time
           child.call.title = update.title ?? update.description ?? update.name ?? child.call.title ?? 'Agent'
           const state = update.state?.state ?? update.state
@@ -158,6 +192,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
         case 'agent_thought_chunk': {
           if (kind.startsWith('user_') && !entry.replay && turn?.requestId !== undefined) break
           const item = mergeAcpMessage((turn ?? open(time)).items, messages, entry, position, blocks())
+          changedItem(item)
           item.model = update._meta?.['_claude/model'] ?? update._meta?.modelId ?? item.model
           break
         }
@@ -166,7 +201,8 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           const current = turn ?? open(time)
           const item = mergeAcpTool(current.items, current.tools, entry, backgroundTools)
           item.turnIndex ??= turns.length - 1
-          dirty = Math.min(dirty, item.turnIndex)
+          item.index ??= current.items.length - 1
+          changedItem(item)
           if (entry.questions) {
             item.questions = entry.questions
             item.readOnly = entry.replay
@@ -178,7 +214,10 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           const terminalId = item.call.content?.find(part => part.type === 'terminal')?.terminalId
           if (terminalId) {
             const terminal = terminals.get(terminalId) ?? {}
-            terminal.turnIndex = Math.min(terminal.turnIndex ?? item.turnIndex, item.turnIndex)
+            const first = terminal.firstTool
+            if (!first || item.turnIndex < first.turnIndex || item.turnIndex === first.turnIndex && item.index < first.index) {
+              terminal.firstTool = item
+            }
             terminals.set(terminalId, terminal)
             item.terminal = terminal
           } else item.terminal = undefined
@@ -188,20 +227,31 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
       }
     }
 
-    const first = turns[dirty]?.firstEvent ?? entries.length
+    // 只保留活动轮次的步号和事件起点。状态推断的轮尾在检查点之后，可以随新分片撤回。
+    if (previousTurn !== turn) {
+      checkpoints.clear()
+      linked = undefined
+    }
+    tail = undefined
+    const first = resume?.offset ?? turns[dirty]?.firstEvent ?? entries.length
     entries = entries.slice(0, first)
     for (let index = dirty; index < turns.length; index++) {
       const { time, items, requestId } = turns[index]
-      turns[index].firstEvent = entries.length
+      const cursor = index === dirty ? resume : undefined
+      if (!cursor) turns[index].firstEvent = entries.length
       const end = turns[index].end ?? (status === 'idle' && index === turns.length - 1
         ? { time: log.at(-1)?.time, reason: { kind: 'completed' } } : undefined)
       const turn = index + 1
-      const row = createTurnEmitter(emit, turn)
-      let usedStep = false
-      row.start(time, turns[index].id)
-      row.nextStep(time)
-      for (let index = 0; index < items.length; index++) {
+      const row = createTurnEmitter(emit, turn, cursor?.step)
+      let usedStep = cursor?.usedStep ?? false
+      if (!cursor) {
+        row.start(time, turns[index].id)
+        row.nextStep(time)
+      }
+      const active = !turns[index].end
+      for (let index = cursor?.index ?? 0; index < items.length; index++) {
         const item = items[index]
+        if (active) checkpoints.set(item, { index, offset: entries.length, step: row.step, usedStep })
         const id = `acp:${turn}:${index}`
         // 终端等候作答时没有网页交互。就地展示题面，原工具回执到达后由问答记录接替。
         const waiting = item.readOnly && ['pending', 'in_progress'].includes(item.call.status)
@@ -214,11 +264,8 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           row.compact(item.time, 'acp:' + turn, item.start)
         } else if (item.kind === 'assistant' || waiting) {
           const content = waiting ? [{ type: 'text', text: questionMarkdown(item.questions.map(q =>
-            ({ title: q.question, options: q.options.map(option => option.label) }))) }] : item.blocks.map(block => ({ ...block }))
+            ({ title: q.question, options: q.options.map(option => option.label) }))) }] : item.blocks.map(assistantBlock)
           if (!content.length) continue
-          if (!waiting && cwd) for (const block of content) {
-            if (block.type === 'text' && block.text.includes(']')) block.text = projectFileLinks(block.text, cwd)
-          }
           if (usedStep) row.nextStep(item.time)
           row.assistant(item.time, id, content, { kind: 'model', provider, model: item.model ?? '' }, {
             ...(capabilities?.antigravity && item.answerPosition != null && { acpPosition: item.answerPosition }),
@@ -243,8 +290,10 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           usedStep = true
         }
       }
+      if (active) tail = { index: items.length, offset: entries.length, step: row.step, usedStep }
       if (end) row.end(end.time, end.reason)
     }
+    if (!turn) linked = undefined
     return entries
   }
 }

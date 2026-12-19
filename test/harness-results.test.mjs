@@ -69,6 +69,46 @@ test('同一命令经各来源生成相同的 DSH 工具、消息和步骤，输
   }
 })
 
+test('ACP 同轮分片复用已发布前缀，迟到的完整消息从原位置重算后缀', () => {
+  const project = createAcpEventProjector('custom', cwd)
+  const message = (messageId, text, sessionUpdate = 'agent_message_chunk') => ({
+    kind: 'update', time: 2, update: { sessionUpdate, messageId, content: { type: 'text', text } },
+  })
+  const log = [start, message('a', '[link](src/main.js)'), update({ ...execute }), message('b', 'tail')]
+  const run = from => {
+    const entries = project(log, from, 'running', new Map(), acpHistoryTurns(log))
+    assert.deepEqual(entries, projectAcpEvents(log, 'running', 'custom', new Map(), cwd))
+    return entries
+  }
+  const first = run(0)
+  log.push(message('b', '2'))
+  const second = run(4)
+  const result = first.findIndex(entry => entry.event.type === 'tool/result')
+  assert.ok(result > 0)
+  for (let i = 0; i <= result; i++) assert.equal(second[i], first[i])
+  assert.equal(first.at(-1).event.data.message.content[0].text, 'tail')
+  assert.equal(second.at(-1).event.data.message.content[0].text, 'tail2')
+  log.push(message('b', '3'), message('a', '[changed](other.js)', 'agent_message'))
+  const changed = run(5)
+  assert.equal(changed[3].event.data.message.content[0].text, '[changed](/work/other.js)')
+  assert.equal(second[3].event.data.message.content[0].text, '[link](/work/src/main.js)')
+  log.push(message('c', 'new'), done)
+  const finished = run(7)
+  assert.equal(finished[3], changed[3])
+})
+
+test('ACP 同一消息跨段追加正文、分片链接、代码和定义时与一次性解析相同', () => {
+  const project = createAcpEventProjector('custom', cwd)
+  const log = [start]
+  for (const text of ['[a](a.js)\n\n', '下一段', ' [b', '](', 'b.js:12)', '\n\n', '```md\n',
+    '[code](file)', '\n```\n\n', '[ref]', '\n\n[ref]: ', 'path.md', '\n\n', '正文']) {
+    const from = log.length === 1 ? 0 : log.length
+    log.push({ ...reply, update: { ...reply.update, content: { type: 'text', text } } })
+    const entries = project(log, from, 'running', new Map(), acpHistoryTurns(log))
+    assert.deepEqual(entries, projectAcpEvents(log, 'running', 'custom', new Map(), cwd))
+  }
+})
+
 test('ACP 终端增量、迟到的退出状态和重放更新原工具，空输出不回退到参数或说明', () => {
   const capabilities = { claude: true, v2: true }
   const project = createAcpEventProjector('custom', cwd, capabilities)
