@@ -14,8 +14,11 @@ export function createSubscriptionQuota(subprocess, ownerSignal, requestGrokBill
   function configure(startup) {
     if (isDeepStrictEqual(state?.startup, startup)) return
     state?.owner.abort()
-    state = startup && (startup.connection === 'agent-host' || acpAgentBrand(startup.command)) ? {
+    const brand = startup?.connection === 'agent-host' ? 'grok' : acpAgentBrand(startup?.command)
+    state = brand ? {
       startup, owner: new AbortController(), windows: [], retryAt: 0,
+      // Grok 还可能需要启动后台服务，再由 CLI 查询账户。
+      timeout: brand === 'grok' ? 15_000 : 8_000,
     } : undefined
   }
 
@@ -27,7 +30,7 @@ export function createSubscriptionQuota(subprocess, ownerSignal, requestGrokBill
   }
 
   async function refresh(record) {
-    const signal = AbortSignal.any([ownerSignal, record.owner.signal, AbortSignal.timeout(8_000)])
+    const signal = AbortSignal.any([ownerSignal, record.owner.signal, AbortSignal.timeout(record.timeout)])
     const { promise, reject } = Promise.withResolvers()
     const listener = addAbortListener(signal, () => reject(signal.reason))
     try {

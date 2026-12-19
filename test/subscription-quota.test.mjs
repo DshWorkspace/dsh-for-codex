@@ -3,6 +3,7 @@ import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createAcpRuntime } from '../src/host/acp/routes.mjs'
 import { observeAccountRateLimits } from '../src/host/account-rate-limits.mjs'
+import { readSubscriptionQuota } from '../src/host/subscription-quota-providers.mjs'
 
 test('Codex 首读失败后仍接收广播，换账户后在途读数不能覆盖新广播', async t => {
   const windows = usedPercent => ({ rateLimits: { limitId: 'codex', primary: { usedPercent, windowDurationMins: 300 } } })
@@ -73,6 +74,28 @@ function googleQuota(weeklyFraction = 0.31) {
     ],
   }] } } })
 }
+
+test('Grok Agent Host 和 ACP 兼容新版周额度、旧账单和缺失读数，不混入按量付费', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now })
+  const grok = { id: 'grok', name: 'Grok', command: '/bin/grok', args: [], env: {} }
+  const current = { status: 'ok', plan: 'Premium', period: 'weekly', usedPercent: 12.75, resetsAt: resetTime,
+    payAsYouGo: { mode: 'enabled', usedCents: 99 }, partialFailure: null }
+  const native = { ...grok, connection: 'agent-host' }
+  const { read } = runtime(t, [native], ({ argv }) => {
+    assert.deepEqual(argv, [grok.command, '--no-auto-update', 'usage', '--json'])
+    return { stdout: JSON.stringify(current) }
+  })
+  const expected = { key: 'plan', minutes: 10080, remaining: 87.25, resetsAt: resetSeconds }
+  assert.deepEqual((await read(grok.id)).windows, [expected])
+  const billing = result => readSubscriptionQuota(null, grok, t.signal, async () => result)
+  assert.deepEqual(await billing({ config: { creditUsagePercent: 12.75,
+    currentPeriod: { type: 'USAGE_PERIOD_TYPE_WEEKLY', end: resetTime } } }), [expected])
+  assert.deepEqual(await billing({ monthlyLimit: { val: '500' }, used: { val: '100' }, billingPeriodEnd: resetTime }),
+    [{ ...expected, minutes: null, remaining: 80 }])
+  assert.deepEqual(await billing({ ...current, usedPercent: 100 }), [{ ...expected, remaining: 0 }])
+  assert.deepEqual(await billing({ ...current, usedPercent: 0 }), [{ ...expected, remaining: 100 }])
+  assert.deepEqual(await billing({ ...current, usedPercent: null }), [])
+})
 
 test('订阅额度按 Agent 读取结构化的周期、模型组和零余量', async t => {
   t.mock.timers.enable({ apis: ['Date'], now })

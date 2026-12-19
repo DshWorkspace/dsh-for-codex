@@ -12,7 +12,7 @@ Codex、Grok、Claude Code 和 Antigravity 会话共用现有 DSH 输入栏额�
 
 Codex 继续使用 App Server 的账户额度快照和现有目录订阅。其余来源由 DSH Host 按已保存的 Agent 启动配置识别，并在相同登录环境中查询。前端通过 DSH 同源接口获取用于展示的窗口、模型组和时间，复用同一套额度组件。额度查询在会话读写流程之外运行，故障独立处理。
 
-- Grok 优先从现有 Agent 读取 `_x.ai/billing` 账户快照。Agent 缺少该查询时，尝试 `grok usage --json`，沿用相同可执行文件和后台服务配置。 [Grok 订阅限额](https://docs.grok.com/build/agents-window/help/models-and-usage/usage-limits) · [Grok 账户查询](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-shell/src/extensions/billing.rs)
+- Grok ACP 优先从现有 Agent 读取 `_x.ai/billing` 账户快照。Agent 缺少该查询时，以及使用 Agent Host 时，使用 `grok usage --json`，沿用相同可执行文件和后台服务配置。Grok Build 2.0.21 返回顶层 `usedPercent`、`period` 和 `resetsAt`。兼容旧版 `creditUsagePercent` 和月度用量，按量付费部分不计入订阅窗口。Grok 查询允许 15 秒，给后台服务留出启动时间。 [Grok 订阅限额](https://docs.grok.com/build/agents-window/help/models-and-usage/usage-limits) · [Grok 账户查询](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-shell/src/extensions/billing.rs)
 - Antigravity 使用 `agy usage --json` 读取模型组及各周期，沿用同一个 `agy` 可执行文件。 [Antigravity 额度命令](https://antigravity.google/docs/cli/commands/usage/)
 - Claude Code 验证 Claude Agent SDK 的 `get_usage` 控制请求，并通过 Agent 所用的 Claude Code 读取订阅窗口。该查询使用控制请求读取额度，全程零条模型提示。优先使用 Agent 显式配置的 `CLAUDE_CODE_EXECUTABLE`。读取不到有效数据时沿用统一的缺失处理。 [Claude Agent SDK 更新记录](https://github.com/anthropics/claude-agent-sdk-typescript/blob/main/CHANGELOG.md)
 

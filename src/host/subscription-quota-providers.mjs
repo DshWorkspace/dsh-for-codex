@@ -44,14 +44,16 @@ async function readCommand(subprocess, env, signal, argv, stdin = 'ignore') {
 function grokWindows(result) {
   const billing = result?.config ?? result
   const period = billing?.currentPeriod
-  let used = billing?.creditUsagePercent
+  // Grok Build 2 的 usage --json 已将订阅窗口移到顶层。按量付费另计。
+  let used = billing?.usedPercent ?? billing?.creditUsagePercent
   if (!Number.isFinite(used) && billing?.monthlyLimit?.val > 0 && billing.used != null) {
     used = 100 * Number(billing.used.val ?? 0) / Number(billing.monthlyLimit.val)
   }
   const remaining = fromUsedPercent(used)
   if (remaining === undefined) return []
-  return [{ key: 'plan', minutes: period?.type === 'USAGE_PERIOD_TYPE_WEEKLY' ? weeklyMinutes : null,
-    remaining, resetsAt: resetSeconds(period?.end ?? billing.billingPeriodEnd) }]
+  const weekly = billing.period === 'weekly' || period?.type === 'USAGE_PERIOD_TYPE_WEEKLY'
+  return [{ key: 'plan', minutes: weekly ? weeklyMinutes : null,
+    remaining, resetsAt: resetSeconds(billing.resetsAt ?? period?.end ?? billing.billingPeriodEnd) }]
 }
 
 function leaderArgs(args) {
