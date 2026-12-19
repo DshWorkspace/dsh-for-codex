@@ -223,6 +223,18 @@ export class AcpSession {
   applyHistory(transport, log, info, status = 'idle', tasks, transcript) {
     if (this.running || transport.signal.aborted || (this.transport && this.transport !== transport)) return
     if (log !== this.#log) {
+      // Grok 回退和原生改写共用完整历史。只清理曾回显且已有去重回执的输入，
+      // 队列、接收结果未知的提交和仍在等待回显的附件都不能靠缺失记录判定为撤销。
+      if (this.#native && this.nativeInputs.size) {
+        const keep = new Set(this.#native.queue.map(item => item.requestId))
+        keep.add(this.#native.pending?.requestId)
+        for (const entry of log) if (entry.requestId) keep.add(entry.requestId)
+        for (const { kind, requestId } of this.#log) {
+          if ((kind === 'prompt' || kind === 'steer') && this.#receipts.has(requestId) && !keep.has(requestId)) {
+            this.nativeInputs.delete(requestId)
+          }
+        }
+      }
       const length = this.#log.length
       const from = length && log[length - 1] === this.#log[length - 1] ? length : 0
       compactTerminalOutputs(log, this.#terminals, from)

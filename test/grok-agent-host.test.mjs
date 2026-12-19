@@ -232,6 +232,49 @@ test('Grok 只释放明确拒绝的提交附件，断线后仍保护未确认的
   await assert.rejects(record.prompt('request', blocks), { status: 409 })
 })
 
+test('Grok 回退和原生改写只回收被撤销的已确认输入，保留附件复用和提交去重', async t => {
+  const record = new AcpSession({ sessionId: id, cwd }, () => {})
+  let rewound = false
+  const sent = []
+  const peer = {
+    async *watch(method, params, signal) {
+      if (method === 'AttachSession') yield { conversationState: {} }
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+    },
+    async call(method, params) {
+      if (method === 'ListQueuedTurns') return {}
+      assert.equal(method, 'SendAction')
+      const { messageId } = params.action.userMessageAction.userMessage
+      sent.push(messageId)
+      if (messageId === 'unknown') throw new Error('offline')
+      return { deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE' }
+    },
+  }
+  const transport = { signal: t.signal, ready: { agentHost: true },
+    attach: session => attachGrok(session, peer, t.signal, undefined, async () => {}, session.nativeInputs),
+    agent: { async request(method) { assert.equal(method, '_session/rewind'); return { rewound } } } }
+  await record.open(transport)
+  const image = [{ type: 'image', mimeType: 'image/png', data: 'A'.repeat(1024 * 1024) }]
+  for (const requestId of ['keep', 'remove', 'steer']) {
+    await record.prompt(requestId, image)
+    record.nativeEntry({ kind: requestId === 'steer' ? 'steer' : 'prompt', requestId, content: image, before: requestId, time: 1 })
+  }
+  await assert.rejects(record.prompt('unknown', image), /offline/)
+  const rewind = () => mutateHistory(transport, record, { action: 'rewind', turn: 1, turnCount: 2,
+    anchor: { cursorId: 'remove' }, text: '修改', requestId: 'edited' }, t.signal)
+  await assert.rejects(rewind(), /拒绝/)
+  assert.equal(record.nativeInputs.size, 4)
+  rewound = true
+  await rewind()
+  assert.deepEqual([...record.nativeInputs.keys()], ['keep', 'unknown', 'edited'])
+  assert.equal(record.nativeInputs.get('edited')[1], image[0])
+  await record.prompt('remove', image)
+  assert.equal(sent.filter(value => value === 'remove').length, 1)
+  record.applyHistory(transport, [])
+  assert.deepEqual([...record.nativeInputs.keys()], ['unknown', 'edited'])
+  await assert.rejects(record.prompt('unknown', image), { status: 409 })
+})
+
 test('Grok 队列移除确认后释放原始附件，保留提交去重，移除失败时仍能读取', async t => {
   const record = new AcpSession({ sessionId: id, cwd }, () => {})
   let queue = [], sent = 0, fail = true
