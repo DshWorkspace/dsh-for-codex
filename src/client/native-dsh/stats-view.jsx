@@ -6,6 +6,7 @@ import { createStatsRows } from './stats.js'
 export const statsLabels = {
   zh: {
     weeklyValue: efficiencyLabels.zh.weeklyValue,
+    forkWeeklyValue: efficiencyLabels.zh.forkWeeklyValue,
     recorded: '已记录用量', recordedHelp: '只合计提供用量的轮次。', acpTime: '仅显示有独立计时的模型用时。',
     acpTotal: '会话用量与输入框底栏一致。总用时为已记录轮次耗时之和。',
     'phase.reasoning': '推理 {time}', 'phase.reply': '回复 {time}', 'phase.tool': '工具 {time}',
@@ -18,11 +19,12 @@ export const statsLabels = {
     'column.model.title': '仅显示有独立计时的模型用时。Codex 通常只记录整轮耗时。',
     'column.tps': '整轮均速', 'column.tps.title': '已结束轮次的输出 Token 除以对应耗时，包含工具和等待。',
     'column.time.title': '整轮耗时。时间条中标出已知的首 Token 延迟和工具占用，重叠的工具区间只计一次。',
-    'totals.full.title': '会话用量与输入框底栏一致，分支包含继承用量。总用时为已记录轮次耗时之和。',
+    'totals.full.title': '累计 Token 与输入框底栏一致，分支包含继承用量。总用时为已记录轮次耗时之和。',
     'step.started.title': '用量记录时间 {time}',
   },
   en: {
     weeklyValue: efficiencyLabels.en.weeklyValue,
+    forkWeeklyValue: efficiencyLabels.en.forkWeeklyValue,
     recorded: 'Recorded usage', recordedHelp: 'Only turns reporting usage are included.', acpTime: 'Only measured model time is shown.',
     acpTotal: 'Same usage as the composer. Time sums measured turn durations.',
     'phase.reasoning': 'Reasoning {time}', 'phase.reply': 'Reply {time}', 'phase.tool': 'Tools {time}',
@@ -35,7 +37,7 @@ export const statsLabels = {
     'column.model.title': 'Requires separate model timing. Codex usually reports only turn duration.',
     'column.tps': 'Turn rate', 'column.tps.title': 'Output tokens per second for timed completed turns, including tools and waits.',
     'column.time.title': 'Turn duration with known first-token and tool time. Overlapping tool intervals count once.',
-    'totals.full.title': 'Same usage as the composer, including inherited usage in forks. Time sums measured turn durations.',
+    'totals.full.title': 'Token totals match the composer and include inherited usage in forks. Time sums measured turn durations.',
     'step.started.title': 'Usage recorded at {time}',
   },
 }
@@ -50,6 +52,7 @@ export function CodexStats({ eventSource, useStats, useProjection, label, t, acp
   const window = eventSource.getSnapshot()
   const snapshot = useMemo(() => project(window, native, calls, stats, usage), [project, window, native, calls, stats, usage])
   function text(key, values) {
+    if (key === 'totals.weekly') return label(snapshot.sessionTotals && stats?.inheritedUsage ? 'forkWeeklyValue' : 'weeklyValue', values)
     if (acp && key === 'column.model.title') return label('acpTime')
     if (acp && key === 'totals.full.title') return label(stats?.partial ? 'recordedHelp' : 'acpTotal')
     if (acp && stats?.partial && key === 'totals.full') return label('recorded')

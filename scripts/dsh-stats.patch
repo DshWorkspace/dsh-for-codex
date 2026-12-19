@@ -83,7 +83,7 @@
 @@ -1006,4 +1019,5 @@
          <span className={css.totalsTitle}>{full ? t('totals.full') : t('totals.window')}</span>
          <span className={css.totalsMeta}>{` · ${t('summary', { turns: totals.turnCount, steps: totals.stepCount })}`}</span>
-+        {totals.weekly && <div className={css.totalsMeta}>{t('weeklyValue', { value: totals.weekly })}</div>}
++        {totals.weekly && <div className={css.totalsMeta}>{t('totals.weekly', { value: totals.weekly })}</div>}
        </td>
        <td className={css.turnMetric} />
 @@ -1256,6 +1270,14 @@

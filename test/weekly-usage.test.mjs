@@ -88,6 +88,61 @@ const compressed = (turn, id = 'summary') => [
   event('token_count', { rate_limits: null, info: { last_token_usage: { ...tokens(0), total_tokens: 29081 } } }),
 ]
 
+test('分支用首响应确定继承量，切换 persistent 后仍只估算新增调用，回退后恢复原范围', async t => {
+  const file = join(await directory(t), 'fork.jsonl')
+  const model = 'gpt-6.3-astra'
+  const usage = tokens(375000)
+  function round(turn_id, effort, number) {
+    const call = response(turn_id, model, usage, turn_id)
+    call.payload.thread_id = 'thread'
+    call.payload.thread_token_usage = tokens(10000 + number * 375000, 7000, 200)
+    return lines(start(turn_id), record('turn_context', { turn_id, effort, model }), call, snapshot(10, usage))
+  }
+  await writeFile(file, lines(meta({ forked_from_id: 'parent' })) + round('a', 'xhigh', 1))
+  const reader = createRolloutFacts(file, t.signal, 'thread', null, false, () => new Map([['pro', [0.1]]]))
+  const first = await reader.read()
+  const calls = new Map(Object.entries(first.turnModelCalls))
+  const initial = applyUsageFrame(undefined, first, calls)
+  assert.equal(first.tokenUsage.totalTokens, 385200)
+  assert.equal(weeklyTotal(initial, first.tokenUsage), 0.1)
+  await appendFile(file, round('b', 'persistent', 2))
+  const next = await reader.read({ changesOnly: true })
+  calls.set('b', next.turnModelCalls.b)
+  const both = applyUsageFrame(initial, next, calls)
+  assert.equal(next.tokenUsage.totalTokens, 760200)
+  assert.equal(weeklyTotal(both, next.tokenUsage), 0.2)
+  assert.equal(both.byTurn.get('b').weekly, 0.1)
+  for (const key of ['totalTokens', 'cacheReadTokens', 'outputTokens']) {
+    assert.equal(weeklyTotal(both, { ...next.tokenUsage, [key]: next.tokenUsage[key] + 1 }), undefined)
+  }
+  await appendFile(file, lines(event('thread_rolled_back', { num_turns: 1 })))
+  const back = await reader.read({ changesOnly: true })
+  calls.delete('b')
+  const rolledBack = applyUsageFrame(both, back, calls)
+  assert.equal(weeklyTotal(rolledBack, back.tokenUsage), 0.1)
+  // 原地替换成相同轮次和用量的非分支记录，不能沿用旧的继承量。
+  await writeFile(file, lines(meta()) + round('a', 'xhigh', 1))
+  const replaced = await reader.read({ changesOnly: true })
+  assert.equal(weeklyTotal(applyUsageFrame(rolledBack, replaced, calls), back.tokenUsage), undefined)
+})
+
+test('只有明确分支的首轮差额可扣除，普通会话、后续缺口和缺少系数的调用不能补算', async t => {
+  const file = join(await directory(t), 'thread.jsonl')
+  const usage = tokens(125000)
+  for (const [fork, first, model] of [[false, 2, astra], [true, 1, astra], [true, 2, sol]]) {
+    const a = response('a', astra, usage, 'a')
+    const b = response('b', model, usage, 'b')
+    a.payload.thread_token_usage = tokens(125000 * first)
+    b.payload.thread_token_usage = tokens(375000)
+    await writeFile(file, lines(meta(fork ? { forked_from_id: 'parent' } : {}), start('a'), a, snapshot(1, usage),
+      start('b'), b, snapshot(2, usage)))
+    const frame = await createRolloutFacts(file, t.signal, 'thread', null, false, () => new Map([['pro', [1]]])).read()
+    const stats = applyUsageFrame(undefined, frame, new Map(Object.entries(frame.turnModelCalls)))
+    assert.equal(stats.byTurn.get('a').weekly, 1)
+    assert.equal(weeklyTotal(stats, frame.tokenUsage), undefined)
+  }
+})
+
 test('生成摘要没上报额度时立即按之前的套餐估算，后续确认同档则保留，校准仍断段', async t => {
   const file = join(await directory(t), 'thread.jsonl')
   const usage = tokens(125000)

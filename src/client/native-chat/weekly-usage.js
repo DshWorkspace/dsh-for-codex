@@ -22,11 +22,13 @@ export function weeklyTurn(turn, calls, rates) {
     && output === usage.outputTokens) return sum
 }
 
-/** 分支的原生累计可能含有未逐次记录的继承用量，不能按当前模型补算。 */
+/** 继承用量只参与核对原生累计。周额度始终只加总有明细的调用。 */
 export function weeklyTotal(stats, usage) {
   if (!stats?.weeklySum || stats.weeklyMissing) return
-  if (usage && (usage.totalTokens !== stats.weeklyTokens || usage.cacheReadTokens !== stats.weeklyCached
-    || usage.outputTokens !== stats.weeklyOutput)) return
+  const inherited = stats.inheritedUsage
+  if (usage && (usage.totalTokens !== stats.weeklyTokens + (inherited?.totalTokens ?? 0)
+    || usage.cacheReadTokens !== stats.weeklyCached + (inherited?.cacheReadTokens ?? 0)
+    || usage.outputTokens !== stats.weeklyOutput + (inherited?.outputTokens ?? 0))) return
   return stats.weeklySum
 }
 

@@ -76,7 +76,7 @@ function SessionUsage({ Native, label, t, ...props }) {
       if (parts.length > 1) return parts.join(' · ')
     }
     if (weekly != null && (key === 'stats.cacheHit' || key === 'stats.dialog.usageTitle')) {
-      return t(key, values) + ' · ' + label('weeklyValue', { value: formatWeekly(weekly) })
+      return t(key, values) + ' · ' + label(stats.inheritedUsage ? 'forkWeeklyValue' : 'weeklyValue', { value: formatWeekly(weekly) })
     }
     if (key !== 'message.turnUsage.output' || reasoning == null) return t(key, values)
     const tokens = t('message.turnUsage.count', { count: formatExactTokens(reasoning, t) })

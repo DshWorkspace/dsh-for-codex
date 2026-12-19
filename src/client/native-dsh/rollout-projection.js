@@ -5,6 +5,7 @@ import { weeklyTurn } from '../native-chat/weekly-usage.js'
 function countTurn(stats, turn, sign) {
   if (!turn) return
   stats.calls += sign * (turn.calls ?? 0)
+  if (turn.inheritedUsage) stats.inheritedUsage = sign > 0 ? turn.inheritedUsage : undefined
   if (turn.weekly != null) {
     stats.weeklySum += sign * turn.weekly
     stats.weeklyTokens += sign * turn.usage.totalTokens

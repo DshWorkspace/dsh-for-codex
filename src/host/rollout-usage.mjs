@@ -22,12 +22,17 @@ function difference(total, previous) {
 }
 
 /** 只接收按 response_id 去重的原生响应。分支会话的 thread 累计包含继承用量，不能归入首轮。 */
-export function recordResponseUsage(turn, value) {
+export function recordResponseUsage(turn, value, firstInFork) {
   const usage = tokenUsage(value.turn_token_usage)
   const total = tokenUsage(value.thread_token_usage)
   if (usage) turn.turnUsage = usage
   if (total) turn.threadUsage = total
   turn.stats = { ...turn.stats, calls: turn.modelCalls.length, ...(usage && { usage }) }
+  // 只认分支起点的差额，后续缺失的调用不能算作继承用量。基线随首轮一起回退。
+  if (firstInFork && total?.totalTokens > usage?.totalTokens) {
+    const inherited = difference(total, usage)
+    if (inherited) turn.stats.inheritedUsage = inherited
+  }
 }
 
 /** 保留独立的快照基线供旧历史求差。压缩后 token_count 可能一直落后于原生响应累计。 */

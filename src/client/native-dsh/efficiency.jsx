@@ -29,6 +29,7 @@ export const efficiencyLabels = {
     'trigger.user': '用户', 'trigger.queue': '队列', 'trigger.goal': '目标', 'trigger.exec': 'Exec', 'trigger.daemon_recovery': '后台恢复',
     equivalent: '等价消耗（估算）', share: '缓存消耗占比', delta: '上下文变化', requests: '工具请求', executed: '已识别的工具执行',
     weekly: '周额度', weeklyValue: '周额度 {value}', weeklyHelp: '按同账号、同套餐的本机记录估算占整周额度的比例。其他设备和 ChatGPT 用量会影响精度。',
+    forkWeekly: '周额度（本分支新增）', forkWeeklyValue: '周额度（本分支新增）{value}',
     polls: '空轮询', pollInput: '空轮询缓存输入', truncated: '工具输出截断', reads: '重复读取', single: '连续低推理单工具',
     series: '{runs} 段 · {calls} 次', measured: '有用量记录的调用', callId: '模型调用 #{number}', turnId: '第 {number} 轮',
     previousPage: '上一页', nextPage: '下一页', backToList: '返回调用列表', previousRead: '上次 #{number}', unknown: '未知',
@@ -47,6 +48,7 @@ export const efficiencyLabels = {
     'trigger.user': 'User', 'trigger.queue': 'Queue', 'trigger.goal': 'Goal', 'trigger.exec': 'Exec', 'trigger.daemon_recovery': 'Daemon recovery',
     equivalent: 'Est. equivalent tokens', share: 'Cache cost share', delta: 'Context change', requests: 'Tool requests', executed: 'Observed executions',
     weekly: 'Weekly quota', weeklyValue: 'Weekly quota {value}', weeklyHelp: 'Estimated share of the weekly allowance based on local records for the same account and plan. Other devices and ChatGPT usage can affect accuracy.',
+    forkWeekly: 'Weekly quota (this fork only)', forkWeeklyValue: 'Weekly quota (this fork only) {value}',
     polls: 'Empty polls', pollInput: 'Cached input for polls', truncated: 'Truncated tool output', reads: 'Repeated reads', single: 'Low reasoning, one tool',
     series: '{runs} runs · {calls} calls', measured: 'Calls with usage', callId: 'Model call #{number}', turnId: 'Turn {number}',
     previousPage: 'Previous page', nextPage: 'Next page', backToList: 'Back to calls', previousRead: 'Previous #{number}', unknown: 'Unknown',
@@ -55,7 +57,7 @@ export const efficiencyLabels = {
   },
 }
 
-function Usage({ usage, reasoningTokens, weekly, label, t }) {
+function Usage({ usage, reasoningTokens, weekly, forkOnly, label, t }) {
   const count = value => formatExactTokens(value, t)
   const share = formatCacheHitPercent(usage.cacheReadTokens, Math.round(equivalentTokens(usage) * 20), 1)
   return <>
@@ -65,7 +67,7 @@ function Usage({ usage, reasoningTokens, weekly, label, t }) {
     <dt>{label('output')}</dt><dd>{count(usage.outputTokens)}</dd>
     {reasoningTokens != null && <><dt>{label('thought')}</dt><dd>{count(reasoningTokens)}</dd></>}
     <dt>{label('equivalent')}</dt><dd title={label('weights')}>{count(Math.round(equivalentTokens(usage)))}</dd>
-    {weekly != null && <><dt>{label('weekly')}</dt><dd title={label('weeklyHelp')}>{formatWeekly(weekly)}</dd></>}
+    {weekly != null && <><dt>{label(forkOnly ? 'forkWeekly' : 'weekly')}</dt><dd title={label('weeklyHelp')}>{formatWeekly(weekly)}</dd></>}
     {share != null && <><dt>{label('share')}</dt><dd>{share}%</dd></>}
   </>
 }
@@ -229,7 +231,8 @@ function CallGroup({ group, rows, back, session, label, t, useProjection }) {
 function EfficiencyReport({ title, turnId, useProjection, label, t }) {
   const calls = useProjection('codexCallDetails', turns => turnId ? turns.get(turnId) : turns)
   const usage = useProjection('tokenUsage', value => turnId ? undefined : value)
-  const weekly = useProjection('codexStats', stats => turnId ? stats?.byTurn.get(turnId)?.weekly : usage && weeklyTotal(stats, usage))
+  const stats = useProjection('codexStats', value => turnId ? value?.byTurn.get(turnId) : value)
+  const weekly = turnId ? stats?.weekly : usage && weeklyTotal(stats, usage)
   const report = useMemo(() => summarizeEfficiency(turnId ? [calls ?? []] : calls.values()), [calls, turnId])
   const { totals, measured, pollInput, runs, all } = report
   const [group, setGroup] = useState()
@@ -249,7 +252,7 @@ function EfficiencyReport({ title, turnId, useProjection, label, t }) {
     </Heading>
     <dl className={dialog.details}>
       {measured !== all.length && <><dt>{label('measured')}</dt><dd>{measured}/{all.length}</dd></>}
-      {!!measured && <Usage usage={totals} weekly={weekly} label={label} t={t} />}
+      {!!measured && <Usage usage={totals} weekly={weekly} forkOnly={!turnId && !!stats?.inheritedUsage} label={label} t={t} />}
       <dt>{drillDown('polls', label('polls'))}</dt><dd>{report.polls.length}</dd>
       <dt>{label('pollInput')}</dt><dd>{pollInput == null ? label('unknown') : formatExactTokens(pollInput, t)}</dd>
       <dt>{drillDown('truncated', label('truncated'))}</dt><dd>{report.truncated.length}</dd>

@@ -62,6 +62,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
   const turnAgentMessages = new Map()
   const plans = new Map()
   let weeklyReader
+  let forked = false
   let rebuildTurns = false
   let turns = []
   let offset = 0
@@ -145,13 +146,19 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
       const turn = turns.findLast(turn => turn.id === value?.turn_id)
       if (recordModelUsage(turn, value, record.timestamp)) {
         weeklyReader?.(record, turn)
-        recordResponseUsage(turn, value)
+        const firstInFork = forked && turn.modelCalls.length === 1 && turns.find(row => row.id) === turn
+          && (!value.thread_id || value.thread_id === threadId)
+        recordResponseUsage(turn, value, firstInFork)
         pending.add('tokenUsage')
         pendingTurns.set(turn.id, turn)
       }
       return
     }
     weeklyReader?.(record)
+    if (record.type === 'session_meta') {
+      forked = !!value?.forked_from_id
+      return
+    }
     if (record.type === 'compacted') {
       // 压缩替换整个窗口。缺少替换历史时也必须丢弃旧窗口的估算。
       const turn = currentTurn()
@@ -493,6 +500,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
         generation++
         plans.clear()
         weeklyReader = readRates && createWeeklyReader(attachWeight)
+        forked = false
         settingsChanges = 0
         ownedPermission = legacyPermission = undefined
         savedPlanMode = undefined

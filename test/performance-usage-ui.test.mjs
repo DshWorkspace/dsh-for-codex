@@ -194,7 +194,7 @@ test('统计表逐次归属并行和跨响应的工具，整轮与会话合计�
   assert.doesNotMatch(legacy.slice(2).join(' '), /模型调用 #/)
 })
 
-test('统计页按逐次模型汇总周额度，分支缺少继承明细时全量合计不冒用本窗口估算', () => {
+test('统计页按逐次模型汇总周额度，只有分支的会话合计标明新增范围', () => {
   const table = statsTable()
   const entries = projectCodexTurns([{ id: 't', status: 'completed',
     items: [{ id: 'answer', type: 'agentMessage', text: '回答' }] }])
@@ -211,6 +211,15 @@ test('统计页按逐次模型汇总周额度，分支缺少继承明细时全�
   assert.deepEqual(weekly(total), [...rows, '0.039'])
   assert.deepEqual(weekly(undefined), [...rows, '0.039'])
   assert.deepEqual(weekly({ ...total, totalTokens: 500, outputTokens: 320 }), rows)
+  const inheritedUsage = { ...usage, outputTokens: 210, totalTokens: 300 }
+  const tokenUsage = { ...total, uncachedInputTokens: 60, cacheReadTokens: 210, outputTokens: 230, totalTokens: 500 }
+  const fork = updateCodexStats(codexStats, { t: { ...codexStats.byTurn.get('t'), inheritedUsage } })
+  const html = table(entries, turns, { projections: { codexCallDetails, codexStats: fork, tokenUsage } })
+  assert.match(html, /全量合计.*周额度（本分支新增）≈0.039%/)
+  assert.equal(html.match(/本分支新增/g).length, 1)
+  const window = table(entries, turns, { projections: { codexCallDetails, codexStats: fork } })
+  assert.match(window, /本窗口合计.*周额度 ≈0.039%/)
+  assert.doesNotMatch(window, /本分支新增/)
 })
 
 test('统计表按轮和调用合并同类时间，压缩显示前后变化并保持原始输入和计数', () => {
@@ -485,6 +494,16 @@ test('DSH 简洁与详细模式显示各自的读数，其他来源保留原生�
     assert.match(render(entry, 'detailed'), /周额度 ≈0.037%/)
     assert.doesNotMatch(render(entry, 'compact') + render(entry, 'detailed', 'native'), /周额度/)
   }
+  const previous = projections.codexStats
+  projections.codexStats = updateCodexStats(previous, {
+    answer: { ...previous.byTurn.get('answer'), inheritedUsage: tokenUsage },
+  })
+  projections.tokenUsage = Object.fromEntries(Object.entries(tokenUsage).map(([key, value]) => [key, value * 2]))
+  assert.match(render(usage, 'detailed'), /280 tok.*周额度（本分支新增）≈0.037%/)
+  assert.match(render(tail, 'detailed'), /用量 140 tok.*周额度 ≈0.037%/)
+  assert.doesNotMatch(render(usage, 'compact') + render(tail, 'detailed'), /本分支新增/)
+  projections.codexStats = previous
+  projections.tokenUsage = tokenUsage
   assert.doesNotMatch(render(tail, 'compact'), /首 Token|用量/)
   assert.match(render(activity, 'compact', 'native'), /99 tok\/s/)
   assert.doesNotMatch(render(tail, 'detailed', 'native'), /首 Token|用量/)
