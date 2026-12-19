@@ -81,3 +81,38 @@ test('auxiliary-structured 强制临时只读无工具会话、校验模型档�
   })
   assert.equal(badEffort.status, 400)
 })
+
+test('编排器按需取回答原文和单轮累计用量，解析失败也保留回执', async t => {
+  let answer = '  {"ok": true}\n'
+  const native = await nativeRpc(t, (method, params, notify) => {
+    if (method === 'model/list') return { data: [{ model: 'test', supportedReasoningEfforts: [] }] }
+    if (method === 'config/read') return { config: {} }
+    if (method === 'thread/start') return {
+      thread: { id: 'tmp', ephemeral: true }, sandbox: { type: 'readOnly' }, approvalPolicy: 'never',
+    }
+    if (method === 'turn/start') {
+      const ids = { threadId: 'tmp', turnId: 'turn' }
+      const total = { inputTokens: 32, outputTokens: 10, reasoningOutputTokens: 2, cachedInputTokens: 8, cacheWriteInputTokens: 1 }
+      notify('thread/tokenUsage/updated', { ...ids, tokenUsage: { total, last: {} } })
+      notify('thread/tokenUsage/updated', { ...ids, tokenUsage: { total } })
+      notify('item/completed', { ...ids, item: { type: 'agentMessage', phase: 'final_answer', text: answer } })
+      notify('item/completed', { ...ids, item: { type: 'reasoning', text: 'hidden' } })
+      notify('turn/completed', { threadId: 'tmp', turn: { id: 'turn', status: 'completed' } })
+      return { turn: { id: 'turn' } }
+    }
+    return {}
+  })
+  const route = createAuxiliaryStructuredRoute(native.socketPath, native.signal)
+  const call = () => post(route, { cwd: process.cwd(), provider: 'openai', model: 'test',
+    prompt: 'ping', outputSchema: { type: 'object' }, capture: true })
+  const good = await call()
+  const usage = { uncachedInputTokens: 23, cacheReadTokens: 8, cacheWriteTokens: 1, outputTokens: 10,
+    totalTokens: 42, reasoningTokens: 2 }
+  assert.equal(good.status, 200)
+  assert.deepEqual((await good.json()).capture, { text: answer, usage })
+  answer = 'invalid'
+  const bad = await call()
+  assert.equal(bad.status, 502)
+  assert.deepEqual((await bad.json()).capture, { text: answer, usage })
+  assert.equal(native.calls.filter(call => call.method === 'turn/start').length, 2)
+})

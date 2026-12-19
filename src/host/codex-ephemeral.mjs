@@ -4,6 +4,7 @@ import { json } from './json-route.mjs'
 import { openCodexReader, withCodexReader } from './app-server.mjs'
 import { createCodexCapabilityRoute, invalidCapabilityRequest, requiredValue } from './codex-capability-route.mjs'
 import { codexModelOption, readVisibleProviderModels } from './models.mjs'
+import { tokenUsage } from './rollout-usage.mjs'
 
 const readOnly = ':read-only'
 const maxPromptBytes = 64_000
@@ -35,12 +36,14 @@ export async function runEphemeralStructured(socketPath, options, ownerSignal) {
     threadSource = 'thread_title', timeoutMs = 30_000, maxOutputChars = defaultMaxOutputChars, beforeRequest,
   } = options
   const events = new EventEmitter()
-  let threadId, turnId, completed, answer
+  let threadId, turnId, completed, answer, usage
   const connectTimeout = Math.max(timeoutMs + 30_000, 60_000)
   const connection = await openCodexReader(socketPath, AbortSignal.timeout(connectTimeout), ({ id, method, params }) => {
     if (id !== undefined || !threadId || params?.threadId !== threadId) return
     if (method === 'item/completed' && params.item.type === 'agentMessage' && params.item.phase !== 'commentary') {
       answer = params.item.text
+    } else if (method === 'thread/tokenUsage/updated' && options.capture) {
+      usage = params
     } else if (method === 'turn/completed') {
       completed = params.turn
       events.emit('completed', completed)
@@ -75,6 +78,16 @@ export async function runEphemeralStructured(socketPath, options, ownerSignal) {
     if (completed?.id !== turnId || completed.status !== 'completed' || typeof answer !== 'string' || answer.length > maxOutputChars) return
     return JSON.parse(answer)
   } finally {
+    // 通知可能早于 turn/start 的响应。全新临时线程只有这一轮，取最终累计快照，不累加重复通知。
+    if (options.capture && turnId) {
+      if (typeof answer === 'string' && answer.length <= maxOutputChars) options.capture.text = answer
+      const total = usage?.turnId === turnId && usage.tokenUsage?.total
+      if (total) options.capture.usage = tokenUsage({
+        input_tokens: total.inputTokens, cached_input_tokens: total.cachedInputTokens,
+        cache_write_input_tokens: total.cacheWriteInputTokens, output_tokens: total.outputTokens,
+        reasoning_output_tokens: total.reasoningOutputTokens,
+      })
+    }
     if (turnId && !completed) await request('turn/interrupt', { threadId, turnId }).catch(() => {})
     if (threadId) await request('thread/unsubscribe', { threadId }).catch(() => {})
     connection.close()
@@ -105,18 +118,28 @@ export function createAuxiliaryStructuredRoute(socketPath, ownerSignal) {
     if (reasoningEffort !== undefined && !option.reasoning?.efforts.some(level => level.id === reasoningEffort)) {
       throw invalidCapabilityRequest('所选思考强度不受当前模型支持。')
     }
-    const data = await runEphemeralStructured(socketPath, {
-      cwd, provider, model, reasoningEffort, prompt, outputSchema,
-      threadSource: 'thread_title', timeoutMs,
-    }, signal)
-    if (data === undefined) return json({ error: 'Codex 临时结构化推理未返回有效结果。' }, 502)
-    return { data, provider, model, ...(reasoningEffort !== undefined && { reasoningEffort }) }
+    const capture = body.capture === true ? {} : undefined
+    try {
+      const data = await runEphemeralStructured(socketPath, {
+        cwd, provider, model, reasoningEffort, prompt, outputSchema, capture,
+        threadSource: 'thread_title', timeoutMs,
+      }, signal)
+      if (data === undefined) return json({ error: 'Codex 临时结构化推理未返回有效结果。', capture }, 502)
+      return { data, provider, model, capture, ...(reasoningEffort !== undefined && { reasoningEffort }) }
+    } catch (error) {
+      if (error instanceof SyntaxError) return json({ error: '模型未返回有效的 JSON 响应。', capture }, 502)
+      if (timedOut(error, signal)) return json({ error: '临时结构化推理已取消或超时。', capture }, 504)
+      throw error
+    }
   }, (error, signal) => {
-    if (error instanceof SyntaxError) return json({ error: '模型未返回有效的 JSON 响应。' }, 502)
     // events.once 把内部计时器的 TimeoutError 包在 AbortError.cause 中。
-    if (signal.aborted || error.name === 'TimeoutError' || error.cause?.name === 'TimeoutError') {
+    if (timedOut(error, signal)) {
       return json({ error: '临时结构化推理已取消或超时。' }, 504)
     }
     return json({ error: error?.message || '无法调用 Codex 临时推理服务。' }, 503)
   })
+}
+
+function timedOut(error, signal) {
+  return signal.aborted || error.name === 'TimeoutError' || error.cause?.name === 'TimeoutError'
 }
