@@ -207,6 +207,31 @@ test('原生空草稿没有观察者时释放明细流，再次打开保留身�
   assert.equal(requests.filter(req => req.method === 'AttachSession').length, 2)
 })
 
+test('Grok 只释放明确拒绝的提交附件，断线后仍保护未确认的投递', async t => {
+  const record = new AcpSession({ sessionId: id, cwd }, () => {})
+  let code = 'invalid_argument'
+  const peer = {
+    async *watch(method, params, signal) {
+      if (method === 'AttachSession') yield { conversationState: {} }
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+    },
+    async call(method) {
+      if (method === 'ListQueuedTurns') return {}
+      assert.equal(method, 'SendAction')
+      throw Object.assign(new Error(code), { code })
+    },
+  }
+  await record.open({ signal: t.signal, ready: { agentHost: true },
+    attach: session => attachGrok(session, peer, t.signal, undefined, async () => {}, session.nativeInputs) })
+  const blocks = [{ type: 'image', mimeType: 'image/png', data: 'AA==' }]
+  await assert.rejects(record.prompt('request', blocks), { code })
+  assert.equal(record.nativeInputs.size, 0)
+  code = 'ECONNRESET'
+  await assert.rejects(record.prompt('request', blocks), { code })
+  assert.equal(record.nativeInputs.get('request'), blocks)
+  await assert.rejects(record.prompt('request', blocks), { status: 409 })
+})
+
 test('Grok 队列移除确认后释放原始附件，保留提交去重，移除失败时仍能读取', async t => {
   const record = new AcpSession({ sessionId: id, cwd }, () => {})
   let queue = [], sent = 0, fail = true

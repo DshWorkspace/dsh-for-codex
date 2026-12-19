@@ -5,6 +5,10 @@ import { grokHistory } from './history.mjs'
 import { userEntry, stepEntry, stopReason } from './projection.mjs'
 import { pendingInteractions } from './permissions.mjs'
 
+// 仅请求校验、权限和前置条件的明确拒绝允许原 ID 重试。连接错误和未知结果仍等回显核对。
+const rejectedActions = new Set(['invalid_argument', 'out_of_range', 'unauthenticated', 'permission_denied',
+  'failed_precondition', 'not_found', 'unimplemented'])
+
 function message({ content, requestId }, mode) {
   const selectedImages = [], files = [], extraContext = []
   let text = ''
@@ -138,8 +142,15 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
     const { requestId, content } = entry
     // 以原生回显作为聊天的唯一来源。回显可能先于 SendAction 的接收回执。
     submitted.set(requestId, content)
-    const result = await peer.call('SendAction', { sessionId, clientInstanceId, delivery: steer ? 2 : 1,
-      action: { userMessageAction: { userMessage } } })
+    let result
+    try {
+      result = await peer.call('SendAction', { sessionId, clientInstanceId, delivery: steer ? 2 : 1,
+        action: { userMessageAction: { userMessage } } })
+    } catch (error) {
+      if (rejectedActions.has(error.code) && observedInput !== requestId
+        && !live.queue.some(item => item.requestId === requestId)) submitted.delete(requestId)
+      throw error
+    }
     if (!result.turnId && !result.deliveredAs) throw new AcpHostError('Grok 未确认投递，请核对原会话。', 409)
     if (result.turnId && requestId !== observedInput && result.turnId !== settledId && !steer) {
       live.pending = { turnId: result.turnId, requestId }

@@ -205,9 +205,18 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     }, { once: true })
   }
 
-  /** 引用和导出只能读取已有记录，不能因此启动写会话。 */
+  /** 计划恢复没有视图代为释放。引用读取失败或等待连接时取消，也要交回空闲历史。 */
   async function read(record, signal = ownerSignal, readOnly = false, transcriptChanged = true) {
     recent.delete(record)
+    try {
+      return await load(record, signal, readOnly, transcriptChanged)
+    } finally {
+      releaseWhenIdle(record)
+    }
+  }
+
+  /** 引用和导出只能读取已有记录，不能因此启动写会话。 */
+  async function load(record, signal, readOnly, transcriptChanged) {
     const transport = connect()
     const capabilities = await waitForRead(transport.ready, signal)
     if (closing.has(record)) await waitForRead(closing.get(record), signal)
@@ -228,7 +237,6 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     if (capabilities.agentHost && readOnly && !record.transport) {
       const log = await transport.read(record.info, signal)
       if (!record.transport) record.applyHistory(transport, log)
-      keepRecent(record)
       return
     }
     if (home && record.transport === transport && !record.busy) {
@@ -289,7 +297,6 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         throw error
       } finally {
         if (pending.get(sessionId) === work) pending.delete(sessionId)
-        keepRecent(record)
       }
     })()
     return work.promise
@@ -351,10 +358,10 @@ export function createAcpHistory({ records, discovered, session, connect, write,
   }
 
   async function watch(record, signal = ownerSignal) {
-    recent.delete(record)
-    const transport = connect()
-    const capabilities = await transport.ready
     signal.throwIfAborted()
+    const transport = connect()
+    // 在第一次等待前登记观察者及其退出处理，快速切走也能把旧正文交回近期缓存。
+    recent.delete(record)
     releases.get(record)?.()
     let observer = observers.get(record)
     if (!observer || observer.transport !== transport) {
@@ -371,11 +378,12 @@ export function createAcpHistory({ records, discovered, session, connect, write,
       }
     }, { once: true })
     if (observer.count > 1) return observer.ready
-    return observer.ready = observe(record, transport, capabilities, observer.controller.signal)
+    return observer.ready = observe(record, transport, observer.controller.signal)
   }
 
-  async function observe(record, transport, capabilities, signal) {
+  async function observe(record, transport, signal) {
     const lifecycle = AbortSignal.any([signal, transport.signal, ownerSignal])
+    const capabilities = await waitForRead(transport.ready, lifecycle)
     lifecycle.throwIfAborted()
     if (capabilities.air?.includes('sessionListSubscribe')) followDirectory(transport, record.info.cwd, lifecycle)
     const home = localHistory(transport, record, capabilities)

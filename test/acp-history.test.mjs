@@ -985,6 +985,36 @@ test('空闲只读历史按近期访问回收，保留在线观察和提交回�
   hold.abort()
 })
 
+for (const [reason, grok] of [['复访立即取消', false], ['Grok 引用读取失败', true]]) {
+  test(reason + '后旧正文仍受近期缓存限制', async t => {
+    const f = fixture(grok ? { agentHost: true, loadSession: true } : { sessionRead: true }, (method, params, emit) => {
+      emit(chunk('user', params.sessionId))
+      return { cursorId: 'saved' }
+    })
+    f.transport.read = async ({ sessionId }) => [{ kind: 'prompt', content: [{ type: 'text', text: sessionId }] }]
+    await f.history.read(f.record, t.signal, true)
+    if (grok) {
+      t.mock.method(f.transport, 'read', async () => { throw new Error('offline') }, { times: 1 })
+      await assert.rejects(f.history.read(f.record, t.signal, true), /offline/)
+    } else {
+      const view = new AbortController()
+      const opening = f.history.watch(f.record, view.signal)
+      view.abort()
+      await assert.rejects(opening, { name: 'AbortError' })
+    }
+    assert.equal(f.record.snapshot.log.length, 1)
+    for (let i = 0; i < 16; i++) {
+      const row = { sessionId: 'next-' + i, cwd }
+      const record = new AcpSession(row, () => {})
+      f.records.set(row.sessionId, record)
+      f.discovered.set(row.sessionId, row)
+      await f.history.read(record, t.signal, true)
+    }
+    assert.equal(f.record.snapshot.log.length, 0)
+    assert.equal(f.records.has(sessionId), false)
+  })
+}
+
 test('Grok 对话回退核对原生索引，拒绝过期锚点，编辑重发只复用历史中的附件', async () => {
   const f = fixture({ grok: true }, (method, params) => {
     if (method === '_x.ai/rewind/points') return { rewind_points: [{ prompt_index: 4 }] }

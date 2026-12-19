@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createAcpSchedule } from '../src/host/acp/schedule.mjs'
 import { AcpSession } from '../src/host/acp/session.mjs'
+import { fixture, info, sessionId, chunk } from './support/acp-history.mjs'
 import { createScheduleDelivery } from '../src/host/schedule-delivery.mjs'
 import { scheduleRequests } from '../src/client/native-dsh/schedule-routing.js'
 
@@ -107,6 +108,29 @@ test('回收已落盘的 ACP 正文后仍能凭同一次定时提交恢复投递
   const schedule = createAcpSchedule({ agent: () => ({ info: () => info, session: () => record,
     history: { read: async () => assert.fail('不需要重新启动 Agent') } }), ownerSignal: t.signal })
   assert.ok(await schedule.send('acp:test:delivered', 'run', { messageId: 'scheduled' }, true))
+})
+
+test('Grok 恢复投递核对完成后释放无人观察的明细流', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const f = fixture({ agentHost: true, loadSession: true, sessionCapabilities: { list: {}, close: {} } }, method => {
+    if (method === 'session/list') return { sessions: [info] }
+    assert.equal(method, 'session/close')
+    return {}
+  })
+  const closed = t.mock.fn()
+  f.transport.attach = async () => ({
+    live: { start() {}, close: closed, interactions: [], queue: [], tasks: [] },
+    log: [{ kind: 'prompt', requestId: 'saved', content: [{ type: 'text', text: 'run' }] },
+      { kind: 'update', update: chunk('agent', 'ok') }, { kind: 'done' }],
+  })
+  const schedule = createAcpSchedule({ agent: () => ({ info: () => info, session: () => f.record, history: f.history }),
+    ownerSignal: t.signal })
+  await schedule.send('acp:test:' + sessionId, 'run', { messageId: 'saved' }, true, assert.fail)
+  assert.equal(f.record.transport, f.transport)
+  t.mock.timers.tick(5000)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(closed.mock.callCount(), 1)
+  assert.equal(f.record.transport, undefined)
 })
 
 test('共存原生任务和外部同名计划分别执行，独立页面清理只影响当前 Agent', async t => {
