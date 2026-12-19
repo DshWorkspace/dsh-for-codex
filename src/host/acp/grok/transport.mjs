@@ -1,15 +1,14 @@
 import { randomUUID } from 'node:crypto'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { grokHome } from './acp-timing.mjs'
 import { AcpHostError } from '../transport.mjs'
 import { isGrokModel } from '../extensions.mjs'
 import { grokApproval } from '../grok-approval.mjs'
 import { grokDaemons } from './daemon.mjs'
 import { grokHistory } from './history.mjs'
 import { attachGrok } from './live.mjs'
+import { grokMode, grokModes as modes } from './projection.mjs'
 import { readPolicy, setApproval } from './permissions.mjs'
 
-const modes = ['default', 'ask', 'plan']
 const unavailable = () => new AcpHostError('Grok Agent Host 不支持此操作。', 409)
 
 function modelOption(catalog, currentValue) {
@@ -51,7 +50,7 @@ export function openGrokTransport(subprocess, config, owner, directoryChanged) {
   const instances = new Map()
   const clientInstanceId = randomUUID()
   const configured = new Map()
-  const home = config.env.GROK_HOME || join(config.env.HOME || homedir(), '.grok')
+  const home = grokHome(config.env)
   let hosts, policy, catalog
   function changed(peer, row) {
     if (signal.aborted) return
@@ -127,7 +126,7 @@ export function openGrokTransport(subprocess, config, owner, directoryChanged) {
     }
     const { state, log, live } = await attachGrok(record, peer, signal, client, verify, record.nativeInputs)
     if (own) live.approval = configured.get(sessionId)
-    live.mode = { AGENT_MODE_AGENT: 1, AGENT_MODE_ASK: 2, AGENT_MODE_PLAN: 3 }[state.mode]
+    live.mode = modes.indexOf(grokMode(state.mode)) + 1 || undefined
     live.model = row.requestedModel?.modelId || row.modelId || catalog.defaultModelId
     live.parameters = row.requestedModel?.parameters ?? []
     live.configure = async (configId, value) => {

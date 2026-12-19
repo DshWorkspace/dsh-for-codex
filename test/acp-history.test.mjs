@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict'
-import { appendFile, open, readFile, rename, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, open, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import protobuf from 'protobufjs'
 import { test } from 'node:test'
 import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock'
 import { AcpSession } from '../src/host/acp/session.mjs'
 import { cwd, sessionId, info, chunk, fixture, terminal, step, input, untilLog, background, notification } from './support/acp-history.mjs'
 import { antigravityHome } from '../src/host/acp/antigravity-history.mjs'
+import { grokAcpTimings } from '../src/host/acp/grok/acp-timing.mjs'
 import { attachAcpHistory, searchAcpMessages } from '../src/client/native-acp/history.js'
 import { createAcpEventProjector, projectAcpEvents } from '../src/client/native-acp/events.js'
 import { acpProjections, createAcpProjections } from '../src/client/native-acp/projections.js'
@@ -60,6 +62,75 @@ test('agy 完整和简版日志按原生响应计量，压缩只计一次，改�
   await f.history.read(f.record, t.signal)
   assert.equal(meteredHistory(f.record.snapshot).tokenUsage, undefined)
   assert.equal(f.record.snapshot.agyCalls, undefined)
+})
+
+test('agy 历史使用首个原生请求的首 Token 和最后一次回复的完成时间，忽略错配和迟到前的空值', async t => {
+  const f = await terminal(t)
+  const folder = join(f.transport.antigravityHome, 'conversations')
+  await mkdir(folder)
+  using db = new DatabaseSync(join(folder, sessionId + '.db'))
+  db.exec('CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);'
+    + 'CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)')
+  const writer = () => protobuf.Writer.create()
+  const time = (s, nanos = 0) => writer().uint32(8).int64(s).uint32(16).int32(nanos).finish()
+  const save = db.prepare('INSERT INTO steps VALUES (?, ?, 3, ?)')
+  const start = 1_700_000_000
+  save.run(0, 14, writer().uint32(10).bytes(time(start, 250_000_000)).finish())
+  for (const [index, end] of [[1, 2], [3, 6]]) {
+    save.run(index, 15, writer().uint32(10).bytes(time(start + index)).uint32(66).bytes(time(start + end))
+      .uint32(98).string('run').uint32(162).fork().uint32(16).uint32(index).ldelim().finish())
+  }
+  const generation = id => writer().uint32(10).fork().uint32(90).bytes(time(0, 500_000_000)).ldelim()
+    .uint32(16).uint32(1).uint32(34).string(id).finish()
+  const publish = db.prepare('INSERT OR REPLACE INTO gen_metadata VALUES (0, ?)')
+  publish.run(generation('unrelated'))
+  const usage = { model: 'gemini-high', input_tokens: 20, output_tokens: 10 }
+  const first = input(0, 'question') + step(1, 'PLANNER_RESPONSE', 'read', { ...usage, tool_calls: [{ name: 'read_file' }] })
+  await writeFile(f.full, first)
+  await f.history.read(f.record, t.signal)
+  assert.equal(meteredHistory(f.record.snapshot).codexStats.timedTurns, 0)
+  await appendFile(f.full, step(2, 'GENERIC', 'result') + step(3, 'PLANNER_RESPONSE', 'finished', usage))
+  await f.history.read(f.record, t.signal)
+  const before = meteredHistory(f.record.snapshot)
+  assert.equal(before.codexStats.ttftTurns, 0)
+  assert.equal(before.codexStats.durationMs, 5750)
+  publish.run(generation('run'))
+  await f.history.read(f.record, t.signal, false, false)
+  const result = meteredHistory(f.record.snapshot)
+  assert.equal(result.codexStats.ttftMs, 1250)
+  assert.equal(result.codexStats.ttftTurns, 1)
+  assert.equal(result.codexStats.timedTokens, 20)
+  assert.equal(result.codexStats.timedMs, 5750)
+  assert.deepEqual(result.codexTurnEnvironments.get('1'), { cwd, model: 'gemini-high' })
+  assert.doesNotMatch(JSON.stringify(f.record.snapshot.agyCalls), /execution|unrelated|question|finished|run/)
+  await writeFile(f.full, input(0, 'new') + step(1, 'PLANNER_RESPONSE', 'changed',
+    { ...usage, created_at: new Date((start + 5) * 1000).toISOString() }))
+  await f.history.read(f.record, t.signal)
+  assert.equal(meteredHistory(f.record.snapshot).codexStats.ttftTurns, 0)
+  assert.equal(meteredHistory(f.record.snapshot).codexStats.timedTurns, 0)
+})
+
+test('agy 整会话分叉不把本机步骤号当作分支锚点，终端占用时不写入', async t => {
+  const f = await terminal(t, method => {
+    assert.equal(method, 'session/fork')
+    return { sessionId: 'branch' }
+  })
+  const caps = await f.transport.ready
+  caps.sessionCapabilities.fork = {}
+  await writeFile(f.full, input(0, 'prompt') + step(1, 'PLANNER_RESPONSE', 'answer'))
+  await f.history.read(f.record, t.signal)
+  assert.equal(acpHistoryTurns(f.record.snapshot.log, caps)[0].fork, undefined)
+  await assert.rejects(f.act('fork', { turn: 0, turnCount: 1, anchor: { messageId: '1' } }), /历史已变化/)
+  if (process.platform !== 'win32') {
+    const lock = await open(f.lock, 'w')
+    try {
+      await tryLockExclusive(lock.fd)
+      await assert.rejects(f.act('fork'), /终端正在使用/)
+    } finally { await lock.close() }
+  }
+  assert.equal(f.calls.length, 0)
+  assert.equal((await f.act('fork')).session.sessionId, 'branch')
+  assert.deepEqual(f.calls, [['session/fork', { sessionId, cwd, mcpServers: [] }]])
 })
 
 test('agy 在线续聊只接收匹配输入的计量，迟到日志替换回执，不重复增加轮次或覆盖聊天', async t => {
@@ -1010,6 +1081,34 @@ test('多个只读观察者共用订阅，释放一个不会取消另一端，�
   right.abort()
   await Promise.resolve()
   assert.equal(f.calls.at(-1)[0], '_session/list/unsubscribe')
+})
+
+test('Grok ACP 按原生索引读取首次输出，复用的索引、子会话和多次生成不影响整轮统计', async t => {
+  const f = await terminal(t)
+  const home = f.transport.antigravityHome
+  const folder = join(home, 'sessions', encodeURIComponent(cwd), sessionId)
+  await mkdir(folder, { recursive: true })
+  const events = [0, 1, 1, 2].flatMap(index => ['turn_started', 'first_token', 'first_token', 'turn_ended']
+    .map((type, n) => JSON.stringify({ type, turn_number: index, session_id: index === 2 ? 'child' : sessionId,
+      session_relationship: 'primary', ts: new Date(n * 250).toISOString(), model_id: 'grok-4.5', text: 'private' })))
+  await writeFile(join(folder, 'events.jsonl'), events.join('\n') + '\n')
+  const grokMetrics = await grokAcpTimings({ command: 'grok', env: { GROK_HOME: home } }, info, t.signal)
+  assert.deepEqual(grokMetrics, { 0: { ttftMs: 250, model: 'grok-4.5' } })
+  const log = [0, 1].flatMap(promptIndex => [
+    chunk('user', 'input', undefined, { promptIndex, modelId: 'grok-4.7' }),
+    { sessionUpdate: 'turn_completed', elapsed_ms: 1500, usage: { modelCalls: 3, inputTokens: 100, outputTokens: 15 } },
+  ]).map(update => ({ kind: 'update', replay: true, update, time: 99 }))
+  const project = createAcpProjections()
+  const snapshot = { log, capabilities: { grok: true }, info, status: 'idle' }
+  const initial = project(snapshot, undefined, 0)
+  assert.equal(initial.codexStats.ttftTurns, 0)
+  const { codexStats, codexTurnEnvironments } = project({ ...snapshot, grokMetrics }, undefined, log.length)
+  assert.equal(codexStats.ttftTurns, 1)
+  assert.equal(codexStats.ttftMs, 250)
+  assert.equal(codexStats.calls, 6)
+  assert.equal(codexStats.timedMs, 3000)
+  assert.equal(codexStats.timedTokens, 30)
+  assert.deepEqual([...codexTurnEnvironments.values()], [{ cwd, model: 'grok-4.5' }, { cwd, model: 'grok-4.7' }])
 })
 
 test('Grok 搜索越过被筛掉的分页，按原生提示位置分支且保留来源目录', async () => {

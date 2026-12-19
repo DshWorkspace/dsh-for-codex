@@ -52,7 +52,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
   const questionRequests = new Map()
   const userQuestions = createSnapshotStore(projectNativeQuestions([]))
   const acpConfigOptions = createSnapshotStore([])
-  const keys = ['todos', 'inbox', 'contextPressure', 'codexStats', 'tokenUsage', 'acpCalls']
+  const keys = ['todos', 'inbox', 'contextPressure', 'codexStats', 'codexTurnEnvironments', 'tokenUsage', 'acpCalls']
   const projections = new Map(keys.map(name => [name, createSnapshotStore(undefined)]))
   projections.set('goal', createSnapshotStore(null))
   // 仅在 dsh-context 订阅时估算正文，不因每次流式分片预先生成整条时间线。

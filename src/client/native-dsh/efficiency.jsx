@@ -23,6 +23,8 @@ export const efficiencyLabels = {
     model: '模型', turnModel: '轮次模型', effort: '思考强度', reasoningTime: '推理用时', replyTime: '回复用时', content: '回复正文 Token',
     compaction: '上下文压缩', sizeChange: '压缩前后 Token', compactInput: '压缩请求输入',
     environment: '本轮详情', trigger: '启动来源', agentPath: '发起智能体', cwd: '工作目录', mode: '协作模式',
+    workMode: '工作模式', permissionMode: '权限模式',
+    'trigger.schedule': '自动化任务',
     sandbox: '沙箱', profileId: '权限配置', approvalPolicy: '审批策略', approvalsReviewer: '审批者',
     'trigger.user': '用户', 'trigger.queue': '队列', 'trigger.goal': '目标', 'trigger.exec': 'Exec', 'trigger.daemon_recovery': '后台恢复',
     equivalent: '等价消耗（估算）', share: '缓存消耗占比', delta: '上下文变化', requests: '工具请求', executed: '已识别的工具执行',
@@ -39,6 +41,8 @@ export const efficiencyLabels = {
     model: 'Model', turnModel: 'Turn model', effort: 'Reasoning effort', reasoningTime: 'Reasoning time', replyTime: 'Reply time', content: 'Reply text tokens',
     compaction: 'Context compaction', sizeChange: 'Tokens before and after', compactInput: 'Compaction input',
     environment: 'Turn details', trigger: 'Started by', agentPath: 'Initiating agent', cwd: 'Working directory', mode: 'Collaboration mode',
+    workMode: 'Work mode', permissionMode: 'Permission mode',
+    'trigger.schedule': 'Scheduled task',
     sandbox: 'Sandbox', profileId: 'Permission profile', approvalPolicy: 'Approval policy', approvalsReviewer: 'Reviewer',
     'trigger.user': 'User', 'trigger.queue': 'Queue', 'trigger.goal': 'Goal', 'trigger.exec': 'Exec', 'trigger.daemon_recovery': 'Daemon recovery',
     equivalent: 'Est. equivalent tokens', share: 'Cache cost share', delta: 'Context change', requests: 'Tool requests', executed: 'Observed executions',
@@ -262,7 +266,8 @@ export function Efficiency({ turnId, useProjection, label, t }) {
   </EfficiencyPill>
 }
 
-const environmentFields = ['trigger', 'agentPath', 'cwd', 'model', 'effort', 'mode', 'sandbox', 'profileId', 'approvalPolicy', 'approvalsReviewer']
+const environmentFields = ['trigger', 'agentPath', 'cwd', 'model', 'effort', 'mode', 'workMode', 'permissionMode',
+  'sandbox', 'profileId', 'approvalPolicy', 'approvalsReviewer']
 
 /** 只展示原生轮次里保存的环境。保留配置标识，方便对照 Codex 配置文件。 */
 export function TurnEnvironment({ environment, label }) {

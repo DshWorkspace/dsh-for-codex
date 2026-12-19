@@ -263,6 +263,35 @@ test('ACP 首条消息区分 Host 排队、Agent 已接收和明确拒绝', asyn
   }
 })
 
+test('Grok ACP 和 agy 只在出队时取本轮配置，插话和后续设置不修改历史', async () => {
+  for (const caps of [{ grok: true }, { antigravity: true }]) {
+    const first = Promise.withResolvers()
+    const record = openSession(caps, async (method, params) => {
+      assert.equal(method, 'session/prompt')
+      record.update({ sessionUpdate: 'agent_message_chunk', content: message('answer')[0] })
+      return params.prompt[0].text === 'first' ? first.promise : { stopReason: 'end_turn' }
+    })
+    function select(model, effort, mode) {
+      const configOptions = Object.entries({ model, thought_level: effort, mode })
+        .map(([category, currentValue]) => ({ category, id: category, currentValue, type: 'select', options: [] }))
+      record.update({ sessionUpdate: 'config_option_update', configOptions })
+    }
+    select('grok-4.5', 'low', 'plan')
+    await record.prompt('a', message('first'))
+    await record.prompt('b', message('second'))
+    if (caps.antigravity) await record.prompt('c', message('steer'), 'steer')
+    select('grok-4.7', 'high', 'auto')
+    first.resolve({ stopReason: 'end_turn' })
+    await nextTick()
+    select('other', 'low', 'manual')
+    const mode = caps.antigravity ? 'permissionMode' : 'workMode'
+    assert.deepEqual([...acpProjections(record.snapshot).codexTurnEnvironments.values()], [
+      { cwd: '/project', model: 'grok-4.5', effort: 'low', [mode]: 'plan', trigger: 'user' },
+      { cwd: '/project', model: 'grok-4.7', effort: 'high', [mode]: 'auto', trigger: 'queue' },
+    ])
+  }
+})
+
 test('agy 运行中第二个 prompt 的响应不会截断当前轮次，模式写回使用原生 modeId', async () => {
   const first = Promise.withResolvers()
   const sent = []

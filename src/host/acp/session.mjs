@@ -44,6 +44,8 @@ export class AcpSession {
   #log = []
   #transcript
   #agyCalls
+  #grokMetrics
+  #grokReading = 0
   #agyHome
   #observedTasks
   #running
@@ -103,6 +105,7 @@ export class AcpSession {
     if (this.transport || this.busy || this.#opening || this.#listeners.size || this.#queue.items.length) return
     this.#log = []
     this.#transcript = this.#agyCalls = undefined
+    this.#grokMetrics = undefined
     this.nativeInputs?.clear()
     this.#observedTasks = undefined
     this.#configOptions = []
@@ -121,11 +124,13 @@ export class AcpSession {
         defaultOnly: !this.capabilities.grokSessionApproval }]
       : this.#configOptions
     const agy = this.#running?.agy
+    const grokMetrics = this.#native?.grokMetrics ?? this.#grokMetrics
     const agyProgress = this.#status === 'running' && (this.transport ? agy?.progress : this.#transcript?.progress)
     return {
       ...(agyProgress && { agyProgress }),
       info: this.info, status: this.#status, revision: this.#revision, log: this.#log,
       ...(this.#agyCalls && { agyCalls: this.#agyCalls }),
+      ...(grokMetrics && { grokMetrics }),
       ...(this.#transcript?.toolLabels && { agyToolLabels: this.#transcript.toolLabels }),
       capabilities: this.capabilities, commands: this.#commands ?? this.capabilities.commands ?? [],
       acpManagement: this.#native ? { attached: true, agentHost: true, tasks: this.#native.tasks }
@@ -209,6 +214,8 @@ export class AcpSession {
   applyHistory(transport, log, info, status = 'idle', tasks, transcript) {
     if (this.running || transport.signal.aborted || (this.transport && this.transport !== transport)) return
     this.#log = log
+    this.#grokMetrics = undefined
+    this.#readGrokTimings(transport)
     this.#transcript = transcript
     this.#agyCalls = antigravityActivity(transcript, log).calls
     this.#observedTasks = tasks
@@ -217,6 +224,18 @@ export class AcpSession {
     this.#canReopen = true
     this.#error = undefined
     this.#publish()
+  }
+
+  // 补充计时不阻塞会话操作。回放替换或后续轮次已结算时，旧读取结果自然失效。
+  #readGrokTimings(transport) {
+    if (!this.capabilities.grok || !transport?.grokTimings) return
+    const log = this.#log
+    const reading = ++this.#grokReading
+    void transport.grokTimings(this.info).then(metrics => {
+      if (!metrics || transport.signal.aborted || this.#log !== log || this.#grokReading !== reading) return
+      this.#grokMetrics = metrics
+      this.#publish()
+    }).catch(() => {})
   }
 
   /** 在线落盘补充计量和运行证据。只有 ACP 拥有聊天、投递和交互句柄。 */
@@ -308,6 +327,8 @@ export class AcpSession {
           restoreAntigravityFailures(this.#log, opening.replay)
         }
         this.#log = opening.replay
+        this.#grokMetrics = undefined
+        this.#readGrokTimings(transport)
         this.#agyCalls = antigravityActivity(this.#transcript, this.#log).calls
         opening.replay = undefined
       } else if (capabilities.sessionCapabilities?.resume != null) {
@@ -325,9 +346,34 @@ export class AcpSession {
     }
   }
 
+  // 配置只在实际开始时取值。终端持有的 Grok 会话可能在另一端切换模型和权限，
+  // 不能用本客户端的默认值补齐。ACP 的审批通知也没有生效回执。
+  #turnEnvironment(entry) {
+    const { agentHost, grok, antigravity } = this.capabilities
+    if (!(agentHost || grok || antigravity)) return
+    if (agentHost && !this.nativeInputs.has(entry.requestId)) return entry.environment
+    const value = category => {
+      const item = this.#configOptions.find(option => option.category === category)
+      if (typeof item?.currentValue === 'string') return item.currentValue
+    }
+    const model = value('model')
+    const effort = value('thought_level')
+    const mode = value('mode')
+    const approval = this.#native?.approval
+    const trigger = entry.queued ? 'queue' : !agentHost && (entry.scheduled ? 'schedule' : 'user')
+    return {
+      ...(trigger && { trigger }),
+      ...(model && { model }), ...(effort && { effort }),
+      ...(mode && (antigravity ? { permissionMode: mode } : { workMode: mode })),
+      ...(approval?.confirmed && { approvalPolicy: approval.value }),
+      ...entry.environment,
+    }
+  }
+
   // 原生流已经包含两端输入。只在回显时建立轮次，不在网页提交时再插一行。
   nativeEntry(entry) {
     if (entry.kind === 'prompt') {
+      entry.environment = this.#turnEnvironment(entry)
       this.info = { ...this.info, blank: false }
       if (this.#running) {
         this.#running.entry = entry
@@ -521,7 +567,7 @@ export class AcpSession {
       this.#steering.set(requestId, { digest: contentDigest(submitted), promise })
       try { await promise } finally { this.#steering.delete(requestId) }
     } else if (this.running || this.#queue.waiting.length) {
-      this.#queue.waiting.push(entry)
+      this.#queue.waiting.push({ ...entry, queued: true })
     } else this.#start(entry)
     this.#receipts.set(requestId, contentDigest(submitted))
     this.#publish()
@@ -544,7 +590,7 @@ export class AcpSession {
       const { rejected, ...retry } = entry
       entry = retry
     }
-    this.#appendTurnActivity({ kind: 'prompt', ...entry })
+    this.#appendTurnActivity({ kind: 'prompt', ...entry, environment: this.#turnEnvironment(entry) })
     this.#queue.paused = false
     const running = { cancelling: false, entry, start: this.#log.length - 1 }
     this.#running = running
@@ -591,6 +637,7 @@ export class AcpSession {
       this.#error = result.error
     }
     if (result.error || result.stopReason === 'cancelled') this.#queue.paused = true
+    this.#readGrokTimings(this.transport)
     if (!this.#queue.paused && this.#queue.waiting.length) this.#start(this.#queue.waiting.shift())
     this.#publish()
     this.#onTurnEnded()

@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto'
 import { watch } from 'node:fs'
 import { lstat, readdir, readFile, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { acpAgentPresets } from '../../../shared/acp-presets.js'
 import { cancelledInteraction } from '../interactions.mjs'
 import { AcpHostError, openAcpTransport } from '../transport.mjs'
 import { openDaemon } from './rpc.mjs'
+import { grokHome } from './acp-timing.mjs'
 
 const all = { allWorkspaces: true, includeArchived: true, local: {} }
 
@@ -80,7 +80,7 @@ async function writer(directory, id) {
 
 /** 来源独占自己的 CLI 进程。终端和外部常驻 daemon 只借用连接，绝不向其发送 ShutdownDaemon。 */
 export async function grokDaemons(subprocess, { command, env, profileId, sourceId }, signal, changed) {
-  const home = env.GROK_HOME || join(env.HOME || homedir(), '.grok')
+  const home = grokHome(env)
   const directory = join(home, 'agent-host')
   const configured = env.GROK_AGENT_HOST_SOCKET
   const primary = configured || join(directory, 'daemon.sock')

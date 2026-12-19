@@ -64,7 +64,8 @@ export function antigravityActivity(history, log) {
       model = outputs(log, turns[index].start, turns[index + 1]?.start ?? log.length)
       answer = tool = 0
     }
-    const call = { step: row.step, time: row.time, usage: row.usage }
+    const call = { step: row.step, time: row.time, usage: row.usage, ...row.timing }
+    if (!row.compaction && typeof row.model === 'string' && row.model) call.model = row.model
     if (row.compaction) call.compaction = true
     if (typeof row.answer === 'string' && row.answer) {
       const candidate = model.answers[answer++]

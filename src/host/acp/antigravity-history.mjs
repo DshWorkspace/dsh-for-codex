@@ -8,7 +8,7 @@ import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock'
 import { acpAgentBrand } from '../../shared/acp-presets.js'
 import { watchNativeFiles } from '../history-watch.mjs'
 import { replayEntry } from './history-read.mjs'
-import { antigravityDiagnostic, antigravityError, antigravityOutcome } from './antigravity-outcome.mjs'
+import { antigravityDiagnostic, antigravityError, antigravityOutcome, antigravityTimings } from './antigravity-outcome.mjs'
 import { antigravityLaunch, antigravityNotification, antigravityTasks } from './antigravity-tasks.mjs'
 import { antigravityAnswers, antigravityQuestions } from './antigravity-questions.mjs'
 
@@ -223,6 +223,7 @@ function projectStep(row, state, entries, sessionId, compact) {
     state.awaitingReply = true
     state.waking = false
     state.input = String(index)
+    state.inputTime = Date.parse(time)
     calls.length = 0
     const input = userText(content ?? '')
     state.inputText = input.trim()
@@ -271,7 +272,8 @@ function projectStep(row, state, entries, sessionId, compact) {
     const usage = inputTokens != null && outputTokens != null ? { inputTokens, cachedReadTokens, outputTokens } : undefined
     if (type === 'CHECKPOINT' && !usage) return
     const timestamp = Date.parse(time)
-    state.measurements.set(index, { input: state.input, step: index, time: Number.isFinite(timestamp) ? timestamp : undefined, usage,
+    state.measurements.set(index, { input: state.input, inputTime: state.inputTime, step: index, model,
+      time: Number.isFinite(timestamp) ? timestamp : undefined, usage,
       ...(type === 'CHECKPOINT' ? { compaction: true } : { answer: content, tools: calls.map(entry => entry.update) }) })
   }
 }
@@ -280,6 +282,7 @@ function projectStep(row, state, entries, sessionId, compact) {
 export async function readAntigravityHistory(home, sessionId, previous, signal, changed = true) {
   const next = changed ? await readAntigravitySteps(home, sessionId, previous, signal) : previous
   if (!next?.stepCount) return next
+  const measurements = antigravityTimings(home, sessionId, next.measurements)
   // 子智能体既可能主动发消息，也可能由服务代发 idle 通知。普通消息还须有同一父会话的空闲记录。
   let jobs = next.jobs
   for (const job of jobs.values()) {
@@ -306,7 +309,7 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
   }
   const progress = active ? diagnostic ?? (tasks.length ? { kind: 'background' } : next.waking ? { kind: 'finishing' } : undefined) : undefined
   const ending = !active && end
-  if (next === previous && next.status === status && jobs === next.jobs && parentId === next.toolLabels?.parentId
+  if (next === previous && measurements === next.measurements && next.status === status && jobs === next.jobs && parentId === next.toolLabels?.parentId
     && isDeepStrictEqual(progress, next.progress)
     && Boolean(ending) === (next.log !== openLog)
     && (!ending || ending.update.error === next.log.at(-1)?.update?.error)) return next
@@ -314,7 +317,7 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
   // 管理和发信发生在启动之后，任务结束仍要能回看。只带显示名称，不附带命令和委派正文。
   const toolLabels = parentId || jobs.size ? { parentId, jobs: Object.fromEntries(
     [...jobs.values()].filter(job => typeof job.label === 'string' && job.label).map(job => [job.id, job.label])) } : undefined
-  return { ...next, jobs, tasks, status, log, openLog, progress, toolLabels }
+  return { ...next, measurements, jobs, tasks, status, log, openLog, progress, toolLabels }
 }
 
 /** agy 会原地重写已落盘步骤，即使 inode 不变且文件变长也不能只看尾行。
@@ -340,7 +343,7 @@ async function readAntigravitySteps(home, sessionId, previous, signal) {
   if (!append) hash = createHash('sha256')
   const extra = data.subarray(append ? offset : 0, end)
   const state = append ? { calls: previous.calls.slice(), jobs: new Map(previous.jobs),
-    input: previous.input, inputText: previous.inputText, expectAnswer: previous.expectAnswer, diagnostic: previous.diagnostic, empty: previous.empty,
+    input: previous.input, inputTime: previous.inputTime, inputText: previous.inputText, expectAnswer: previous.expectAnswer, diagnostic: previous.diagnostic, empty: previous.empty,
     measurements: new Map(previous.measurements),
     waking: previous.waking, awaitingReply: previous.awaitingReply, hasPlan: previous.hasPlan, cancelled: previous.cancelled }
     : { calls: [], jobs: new Map(), measurements: new Map() }

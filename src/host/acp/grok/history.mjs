@@ -11,7 +11,7 @@ message Agent { bytes user = 1; repeated bytes steps = 2; string requestId = 3; 
 message Run { string id = 1; uint32 status = 2; uint64 start = 3; uint64 end = 4; }
 message Shell { bytes command = 1; bytes output = 2; }
 message User {
-  string text = 1; string messageId = 2; Context selectedContext = 3; bytes history = 10;
+  string text = 1; string messageId = 2; Context selectedContext = 3; uint32 mode = 4; bytes history = 10;
   bytes textBlobId = 18; bool turnSteer = 24; uint64 startedAtMs = 25;
 }
 message Context { repeated Image selectedImages = 1; repeated File files = 4; }
@@ -83,6 +83,7 @@ async function readPage(peer, sessionId, ids, cache, submitted, signal) {
     if (user.textBlobId) user.text = Buffer.from(cache.get(user.textBlobId), 'base64').toString()
     for (const image of user.selectedContext?.selectedImages ?? []) if (image.blobId) image.data = cache.get(image.blobId)
     const entry = userEntry(user, agent.run?.start, submitted?.get(user.messageId))
+    if (agent.run?.start && entry.kind === 'prompt') entry.time = agent.run.start
     entry.nativeTurn = agent.requestId ?? agent.run?.id
     entry.before = user.history
     log.push(entry)

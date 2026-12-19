@@ -202,7 +202,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     transport.signal.throwIfAborted()
     record.capabilities = capabilities
     const home = localHistory(transport, record, capabilities)
-    if (home && record.transport === transport && !readOnly && (transcriptChanged || record.running)) {
+    if (home && record.transport === transport && !readOnly) {
       const previous = snapshots.get(record)
       const next = await readAntigravityHistory(home, record.info.sessionId, previous, signal, transcriptChanged).catch(() => previous)
       signal.throwIfAborted()

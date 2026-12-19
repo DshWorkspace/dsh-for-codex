@@ -12,8 +12,15 @@ message Part { string text = 1; }
 message Reply { string text = 1; repeated bytes tools = 7; string visible = 8; }
 message Failure { Detail detail = 3; }
 message Detail { string message = 2; }
+message Time { int64 seconds = 1; int32 nanos = 2; }
+message Metadata { Time created = 1; Time completed = 8; string execution = 12; Source source = 20; }
+message Source { uint32 step = 2; uint32 generation = 3; }
+message Generation { Chat chat = 1; repeated uint32 steps = 2; string execution = 4; }
+message Chat { Time firstToken = 11; }
 `)
 const step = root.lookupType('Step')
+const metadata = root.lookupType('Metadata')
+const generation = root.lookupType('Generation')
 const user = 14, planner = 15, failure = 17, done = 3
 
 const errors = {
@@ -67,6 +74,62 @@ function readSteps(home, sessionId, read) {
   } catch {
     // 并非每个版本都会保存本地步骤。缺表、锁定、原地替换或无法解码均不提供结束证据。
   }
+}
+
+function milliseconds(time) {
+  if (time) return Number(time.seconds) * 1000 + Math.round(time.nanos / 1e6)
+}
+
+/** transcript 只记步骤开始时间，精度为秒。按步骤位置、类型和时间核对同一份
+ * SQLite 快照，只为每个输入的第一次生成读取原生首 Token 计时。 */
+export function antigravityTimings(home, sessionId, rows) {
+  if (!rows?.size) return rows
+  return readSteps(home, sessionId, db => {
+    const lookup = db.prepare('SELECT metadata FROM steps WHERE idx = ? AND step_type = ? AND status = ?')
+    let timing, result, input
+    function read(index, kind, time) {
+      const data = lookup.get(index, kind, done)?.metadata
+      if (!data) return
+      const item = metadata.decode(data)
+      const started = milliseconds(item.created)
+      if (Math.floor(started / 1000) === Math.floor(time / 1000)) return { item, started }
+    }
+    for (const row of rows.values()) {
+      const first = row.input !== input
+      input = row.input
+      if (row.compaction || !first && (!row.answer || row.tools.length)) continue
+      if (row.timing && (!first || row.timing.ttftMs != null)) continue
+      const reply = read(row.step, planner, row.time)
+      if (!reply) continue
+      const { completed, execution, source } = reply.item
+      const completedAt = milliseconds(completed)
+      if (!(completedAt >= reply.started)) continue
+      const values = { completedAt }
+      if (first) {
+        const start = read(Number(input), user, row.inputTime)
+        if (start && start.started <= reply.started) {
+          values.startedAt = start.started
+          if (execution && source?.step === row.step) {
+            // 生成信息可晚于步骤完成，旧库也可能没有该表。保留已核实的起止时间。
+            if (timing === undefined) {
+              try { timing = db.prepare('SELECT data FROM gen_metadata WHERE idx = ?') } catch { timing = null }
+            }
+            const data = timing?.get(source.generation)?.data
+            const gen = data && generation.decode(data)
+            const latency = milliseconds(gen?.chat?.firstToken)
+            if (gen?.execution === execution && gen.steps.includes(row.step) && latency >= 0) {
+              values.ttftMs = reply.started - start.started + latency
+            }
+          }
+        }
+      }
+      if (row.timing && row.timing.startedAt === values.startedAt && row.timing.completedAt === completedAt
+        && values.ttftMs == null) continue
+      result ??= new Map(rows)
+      result.set(row.step, { ...row, timing: values })
+    }
+    return result
+  }) ?? rows
 }
 
 /** 投递前保留步骤边界。首个 prompt 可能早于数据库创建。 */

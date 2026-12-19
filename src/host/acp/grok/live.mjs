@@ -29,6 +29,35 @@ function queueRows({ turns = [], queueRevision }, submitted) {
   })
 }
 
+// 生命周期和正文是两条独立的流，finished 可能晚于下一轮的输入。只按运行 ID
+// 关联，缺少 requestIndex 的首项是 protobuf 的零值，同一请求的重试不重复计数。
+async function watchTurnMetrics(peer, params, signal, live, record) {
+  const pending = new Map()
+  for await (const { lifecycle } of peer.watch('WatchSessionTurnLifecycle', params, signal)) {
+    if (signal.aborted) return
+    const { turnId, ttftBreakdown, gatewayRequest, finished } = lifecycle ?? {}
+    if (!turnId || !(ttftBreakdown || gatewayRequest || finished)) continue
+    const row = pending.get(turnId) ?? { requests: new Set(), models: new Set() }
+    const first = ttftBreakdown?.serverFirstTokenMs
+    if (Number.isFinite(first) && first >= 0) row.ttftMs ??= Math.round(first)
+    if (gatewayRequest) {
+      row.requests.add(gatewayRequest.requestIndex ?? 0)
+      if (gatewayRequest.modelId) row.models.add(gatewayRequest.modelId)
+    }
+    if (!finished) {
+      pending.set(turnId, row)
+      continue
+    }
+    pending.delete(turnId)
+    if (!row.requests.size && row.ttftMs == null) continue
+    const metrics = { ttftMs: row.ttftMs, model: [...row.models].join(', ') || undefined }
+    // 中途附着可能只看到尾部请求，不能把部分记录当作整轮次数。
+    if (row.requests.size && [...row.requests].every(index => index < row.requests.size)) metrics.calls = row.requests.size
+    live.grokMetrics = { ...live.grokMetrics, [turnId]: metrics }
+    record.nativeChanged()
+  }
+}
+
 /** 每条会话只跟随一个 daemon。退出视图只撤销自己的流，不调用外部会话的 CloseSession。 */
 export async function attachGrok(record, peer, parent, clientInstanceId, verify, submitted) {
   const { sessionId } = record.info
@@ -38,7 +67,7 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
   const stream = peer.watch('AttachSession', { sessionId, clientInstanceId }, signal)
   const live = { signal, children: new Map(), peer, sessionId, clientInstanceId, queue: [], interactions: [], tasks: [],
     close: () => controller.abort(), send, cancel, changeQueue, refreshQueue }
-  let turnId, turnUsage, settledId, observedInput
+  let turnId, turnUsage, startedAt, settledId, observedInput
   let queueRequest = 0
   let historyRevision
   let work = []
@@ -125,6 +154,7 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
     const time = Number(event.recordedAtMs) || Date.now()
     if (turnStarted) {
       turnId = turnStarted.turnId
+      startedAt = Number(event.recordedAtMs) || undefined
       turnUsage = undefined
       record.update({ sessionUpdate: 'state_update', state: 'running' })
     } else if (update) {
@@ -143,6 +173,8 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
           observedInput = user.messageId
           if (live.pending?.requestId === observedInput) live.pending = undefined
           entry.nativeTurn = turnId
+          if (startedAt && entry.kind === 'prompt') entry.time = startedAt
+          if (live.queue.some(item => item.turnId === turnId)) entry.queued = true
         }
         record.nativeEntry(entry)
       }
@@ -166,7 +198,9 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
       const usage = turnSettled.usage ?? turnUsage
       if (usage) record.update({ sessionUpdate: 'turn_completed', usage: { ...usage,
         totalTokens: Number(usage.inputTokens ?? 0) + Number(usage.outputTokens ?? 0) } })
-      record.update({ sessionUpdate: 'state_update', state: 'idle', stopReason: stopReason(turnSettled.outcome) })
+      const end = Number(turnSettled.settledAtMs)
+      record.update({ sessionUpdate: 'state_update', state: 'idle', stopReason: stopReason(turnSettled.outcome),
+        ...(end >= startedAt && { durationMs: end - startedAt }) })
       // 回退锚点只在落盘时生成。只读取这一轮，避免每次回答都为长对话重新请求全部页面。
       const { checkpoint } = await peer.call('ReadSession', params, signal)
       const saved = checkpoint?.conversationState
@@ -199,6 +233,8 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
     signal.throwIfAborted()
     live.start = () => {
       context(state)
+      // 该只读接口没有单独的能力位。缺失或中断时仍保留正文、用量结算和审批。
+      void watchTurnMetrics(peer, params, signal, live, record).catch(() => {})
       void consume(stream, receive)
       void consume(peer.watch('WatchSessionInteractions', params, signal), event => {
         live.interactions = pendingInteractions(peer, sessionId, (event.snapshot ?? event.state).interactions ?? [])

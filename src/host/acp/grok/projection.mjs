@@ -1,3 +1,11 @@
+// 实时 Connect JSON 使用枚举名，历史 protobuf 和提交参数使用相同的枚举序号。
+const modeNames = { AGENT_MODE_AGENT: 'default', AGENT_MODE_ASK: 'ask', AGENT_MODE_PLAN: 'plan' }
+export const grokModes = Object.values(modeNames)
+
+export function grokMode(mode) {
+  return typeof mode === 'number' ? grokModes[mode - 1] : modeNames[mode]
+}
+
 /** 实时事件和落盘步骤共用相同的消息、工具和文件差异映射。仅投影可显示字段。 */
 export function userEntry(message, time, submitted) {
   const { text, messageId, selectedContext, turnSteer } = message
@@ -7,7 +15,9 @@ export function userEntry(message, time, submitted) {
       ? { type: 'image', data, mimeType } : { type: 'text', text: '[图片]' }),
     ...(selectedContext?.files ?? []).map(file => ({ type: 'text', text: file.path })),
   ]
-  return { kind: turnSteer ? 'steer' : 'prompt', time: Number(message.startedAtMs) || time, requestId: messageId, content }
+  const workMode = grokMode(message.mode)
+  return { kind: turnSteer ? 'steer' : 'prompt', time: Number(message.startedAtMs) || time, requestId: messageId, content,
+    ...(!turnSteer && workMode && { environment: { workMode } }) }
 }
 
 export function toolUpdate(call, done, callId) {

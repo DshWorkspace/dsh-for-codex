@@ -14,7 +14,7 @@ function normalize(raw, separate = false) {
   const outputTokens = count(raw.outputTokens ?? raw.output_tokens)
   if (input == null || outputTokens == null) return
   const read = count(raw.cachedReadTokens ?? raw.cacheReadTokens ?? raw.cachedInputTokens ?? raw.cache_read_input_tokens ?? raw.cached_input_tokens)
-  const write = count(raw.cachedWriteTokens ?? raw.cacheWriteTokens ?? raw.cache_creation_input_tokens ?? raw.cache_write_input_tokens)
+  const write = count(raw.cachedWriteTokens ?? raw.cacheWriteTokens ?? raw.cacheCreationTokens ?? raw.cache_creation_input_tokens ?? raw.cache_write_input_tokens)
   const cached = (read ?? 0) + (write ?? 0)
   const reported = count(raw.totalTokens ?? raw.total_tokens)
   const reasoningTokens = count(raw.thoughtTokens ?? raw.reasoningTokens ?? raw.reasoning_tokens)
@@ -54,10 +54,24 @@ function projectCalls(agyCalls, entries) {
       const inputDelta = input != null && previous != null ? input - previous : undefined
       previous = row.compaction ? undefined : input
       return { index, time: row.time, usage, inputDelta, messageId: messages.get(row.messagePosition),
+        ...(row.model && { model: row.model }),
         tools: row.tools?.map(key => ({ id: 'acp:' + id + ':' + key })), ...(row.compaction && { compaction: {} }) }
     }))
   }
   return calls
+}
+
+// 原生调用可能在首帧之后补齐。只有同一轮的记录能更正启动配置，不能借用当前选择器的值。
+function turnEnvironment(row, cwd, native, agy) {
+  const environment = { ...row.start.environment }
+  if (cwd) environment.cwd = cwd
+  const models = agy && [...new Set(agy.map(call => call.model).filter(Boolean))]
+  const model = native?.model ?? (models?.length ? models.join(', ') : row.model)
+  if (model) {
+    if (environment.model && model !== environment.model) delete environment.effort
+    environment.model = model
+  }
+  if (Object.keys(environment).length) return environment
 }
 
 /** 轮次边界沿用聊天的根输入索引。只在有新的计量、轮次或历史替换时更新统计，忽略文字流分片。 */
@@ -65,6 +79,8 @@ export function createAcpUsage() {
   const readings = []
   let result = {}
   let previousCalls
+  let previousMetrics
+  let previousStatus
   let next = 0
   let current
   let cumulative
@@ -72,8 +88,9 @@ export function createAcpUsage() {
   let lastModel
   let pressure
   let resetAt = -1
-  return ({ log, capabilities, agyCalls, configOptions }, from, turns, entries) => {
-    let changed = previousCalls !== agyCalls
+  return ({ log, capabilities, agyCalls, configOptions, info, grokMetrics, status }, from, turns, entries) => {
+    let changed = previousCalls !== agyCalls || previousMetrics !== grokMetrics || previousStatus !== status
+    const showDetails = capabilities?.agentHost || capabilities?.grok || capabilities?.antigravity
     const model = configOptions?.find(option => option.category === 'model')?.currentValue
     if (model && lastModel && model !== lastModel) {
       pressure = undefined
@@ -114,18 +131,34 @@ export function createAcpUsage() {
         }
       }
       if (!current) continue
+      if (showDetails && (kind === 'user_message_chunk' || kind === 'user_message'
+        || kind === 'agent_message_chunk' || kind === 'agent_message' || kind === 'agent_thought_chunk')) {
+        const id = update._meta?.modelId
+        if (!current.model && typeof id === 'string' && id) {
+          current.model = id
+          changed = true
+        }
+      }
       if (!acpTurnEnded(entry)) continue
       const raw = entry.usage ?? update?.usage ?? update?._meta?.quota?.token_count
       const usage = normalize(raw, capabilities?.claude)
       if (usage) current.usage = usage
+      if (capabilities?.grok) {
+        current.calls = count(raw?.modelCalls) ?? current.calls
+        current.durationMs = count(update?.elapsed_ms) ?? current.durationMs
+      }
+      if (capabilities?.agentHost) current.durationMs = count(update?.durationMs) ?? current.durationMs
       // load 时的接收时间不是原轮次的起止时间。Agent Host 历史带原生 run.start/end。
       if (entry.kind === 'done' && (!entry.replay && !current.start.replay || capabilities?.agentHost)
-        && entry.time >= current.start.time) current.durationMs = entry.time - current.start.time
+        && entry.time >= current.start.time) current.durationMs ??= entry.time - current.start.time
       changed = true
     }
     if (!changed) return result
     previousCalls = agyCalls
+    previousMetrics = grokMetrics
+    previousStatus = status
     const calls = projectCalls(agyCalls, entries)
+    const environments = new Map()
     const updates = {}
     let total = cumulative
     let latestInput
@@ -137,7 +170,23 @@ export function createAcpUsage() {
       // 最后一次工具调用可能已经落盘但最终答复还没有。整轮回执优先于残缺的日志前缀。
       const complete = details?.length && details.every(call => call.usage) && (!row.usage || last.messageId || last.compaction)
       const usage = complete ? details.reduce((sum, call) => combine(sum, call.usage), undefined) : row.usage ?? row.delta
-      updates[id] = { calls: details?.length, durationMs: row.durationMs, usage }
+      const key = capabilities?.grok ? turns[row.index].promptIndex : row.start.nativeTurn
+      const native = grokMetrics?.[key]
+      const agy = agyCalls?.[id]
+      const ended = row.index < readings.length - 1 || status === 'idle' || turns[row.index].ended
+      // 终端回放的时间只精确到秒。用同一输入的首个请求与最终回答核对原生起止，
+      // 不把仍在等待工具或子任务的中间回答算作整轮结束。
+      const start = agy?.[0]?.startedAt
+      const end = agy?.at(-1)?.completedAt
+      const measured = ended && last?.messageId && !last.tools?.length && end >= start
+      const durationMs = row.durationMs ?? (measured ? end - start : undefined)
+      const ttftMs = native?.ttftMs ?? agy?.[0]?.ttftMs
+      updates[id] = { calls: details?.length ?? native?.calls ?? row.calls, durationMs, usage,
+        ...(ttftMs != null && { ttftMs }) }
+      if (showDetails && ended) {
+        const environment = turnEnvironment(row, info?.cwd, native, agy)
+        if (environment) environments.set(id, environment)
+      }
       if (row.index > through) {
         if (usage) total = combine(total, usage)
         else partial = true
@@ -154,7 +203,7 @@ export function createAcpUsage() {
       stats.partial = partial
       stats.latestInput = pressure ? undefined : latestInput
     }
-    result = { codexStats: stats, acpCalls: calls, contextPressure: pressure,
+    result = { codexStats: stats, acpCalls: calls, contextPressure: pressure, codexTurnEnvironments: environments,
       tokenUsage: total?.cacheReadTokens != null ? { cacheWriteTokens: 0, ...total } : total }
     return result
   }

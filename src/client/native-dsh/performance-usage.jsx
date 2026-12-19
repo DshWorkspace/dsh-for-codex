@@ -6,6 +6,7 @@ import { formatExactTokens } from '@deepseek-ai/dsh-client-ui-chat/src/client/ch
 import pill from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnUsagePanel.module.css'
 import actionStyles from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/MessageIconActions.module.css'
 import { adaptSlot } from './slot-adapter.js'
+import { acpWorkspaceIdentity } from '../native-acp/workspace-id.js'
 import { turnRate } from './rollout-projection.js'
 import { formatWeekly, weeklyTotal } from '../native-chat/weekly-usage.js'
 import { Efficiency, efficiencyLabels, TurnEnvironment } from './efficiency.jsx'
@@ -146,20 +147,34 @@ function TurnPerformance({ Native, label, node, renderSlot, ...props }) {
   return <Native {...props} node={view} t={usageText} renderSlot={renderWithTiming} />
 }
 
+// 回放中的最后一条消息时间可能是模型开始生成的时间。仅对 DSH 耗时标题
+// 使用和浮卡一致的整轮计时，保留时间线、消息时间和分支位置。
+function AcpTurnProcess({ Native, node, label, ...props }) {
+  const { turn } = node.location
+  const id = turn?.start?.data.codexTurnId
+  const duration = props.useProjection('codexStats', stats => stats?.byTurn.get(id)?.durationMs)
+  if (duration != null && turn?.start && turn.end) {
+    const end = { ...turn.end, time: turn.start.time + duration }
+    node = { ...node, location: { ...node.location, turn: { ...turn, end } } }
+  }
+  return <Native {...props} node={node} />
+}
+
 /** Codex 和 ACP 的底栏、轮次尾部共用 DSH 的「性能与用量」偏好。 */
 export function installPerformanceUsage(ctx, ownsSession) {
   ctx.effect(() => ctx.locale.register(locale, labels))
   const label = ctx.locale.bind(locale)
-  for (const [slot, match, Component] of [
+  for (const [slot, match, Component, applies = ownsSession] of [
     [dock, entry => entry.options.id === 'activity', SessionActivity],
     [dock, entry => entry.options.id === 'usage', SessionUsage],
     ['conversation.chat.node', entry => entry.options.key === 'turn-tail', TurnPerformance],
+    ['conversation.chat.node', entry => entry.options.key === 'turn-process', AcpTurnProcess, acpWorkspaceIdentity],
   ]) {
     adaptSlot(ctx, slot, match, (inject, Native) => ({
-      inject: (id, ...args) => ({ ...inject(id, ...args), codexPerformance: ownsSession(id) }),
+      inject: (id, ...args) => ({ ...inject?.(id, ...args), codexPerformance: applies(id) }),
       component: ({ codexPerformance, ...props }) => codexPerformance
         ? <Component {...props} Native={Native} label={label} />
         : <Native {...props} />,
-    }))
+    }), { optionalInject: Component === AcpTurnProcess })
   }
 }

@@ -3,6 +3,7 @@ import { client, methods, ndJsonStream, PROTOCOL_VERSION } from '@agentclientpro
 import { acpCapabilities, clientCapabilities } from './extensions.mjs'
 import { sessionMcpServers } from './mcp-servers.mjs'
 import { antigravityHome } from './antigravity-history.mjs'
+import { grokAcpTimings } from './grok/acp-timing.mjs'
 import pkg from '../../../package.json' with { type: 'json' }
 
 export class AcpHostError extends Error {
@@ -86,5 +87,6 @@ export function openAcpTransport(subprocess, config, ownerSignal, update, permis
   }).finally(() => clearTimeout(timeout))
   return { agent: connection.agent, signal: connection.signal, ready, close: reason => connection.close(reason),
     antigravityHome: antigravityHome(config),
+    grokTimings: info => grokAcpTimings(config, info, connection.signal),
     mcpServers: capabilities => sessionMcpServers(config, capabilities) }
 }
