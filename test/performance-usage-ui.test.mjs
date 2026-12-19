@@ -15,7 +15,16 @@ import { applyUsageFrame, updateCodexStats } from '../src/client/native-dsh/roll
 
 // 用实际 DSH 底栏与轮尾组件验证数据契约。仅替换依赖浏览器的基础控件。
 const primitives = `
-  export const Button = 'button', DisclosureRow = ({ title }) => title, IconInspectOutlineRegular = 'i', IconSparkleRegular = 'i'
+  import { createElement, Fragment } from '${import.meta.resolve('react')}'
+  export const Button = 'button', DisclosureRow = ({ title, collapsedContent, children }) => createElement(Fragment, null, title, collapsedContent, children),
+    IconInspectOutlineRegular = 'i', IconSparkleRegular = 'i', TextShimmer = props => props.children
+  export const CodeBlock = 'pre', DiffBlock = 'pre', ReadBlock = 'pre', SearchBlock = 'pre', TerminalBlock = 'pre',
+    WebBlock = 'pre', InspectButton = 'button', Tag = 'span', diffTotals = () => ({})
+  export const IconAgentsOutlineRegular = 'i', IconApiOutlineRegular = 'i', IconBrowseOutlineRegular = 'i',
+    IconChecklistOutlineRegular = 'i', IconClockOutlineRegular = 'i', IconCordisPluginOutlineRegular = 'i',
+    IconCursorOutlineRegular = 'i', IconDeliverDocRegular = 'i', IconEditOutlineRegular = 'i', IconGlobeOutlineRegular = 'i',
+    IconHubOutlineRegular = 'i', IconQuestionOutlineRegular = 'i', IconSearchOutlineRegular = 'i', IconSkillOutlineRegular = 'i',
+    IconCodeOutlineRegular = 'i', IconPlayOutlineRegular = 'i', IconEllipsisOutlineRegular = 'i'
   export const IconChevronLeftOutlineMedium = 'i', IconChevronRightOutlineRegular = 'i', IconInfoOutlineRegular = 'i'
   export const IconGaugeOutlineRegular = 'i', IconDatabaseOutlineRegular = 'i',
     IconBranchOutlineRegular = 'i', IconCheckOutlineRegular = 'i', IconCopyOutlineRegular = 'i'
@@ -48,6 +57,8 @@ const hook = registerHooks({
 })
 const { installPerformanceUsage } = await import('../src/client/native-dsh/performance-usage.jsx')
 const { installModelCalls } = await import('../src/client/native-dsh/model-calls.jsx')
+const { toolDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/tool.ts')
+const { ToolCallTree } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/ToolCallTree.tsx')
 const { installTurnViews } = await import('../src/client/native-dsh/turn-views.jsx')
 const { createStatsRows } = await import('../src/client/native-dsh/stats.js')
 const { StatsView } = await import('@deepseek-ai/dsh-experimental-client-ui-stats/src/client/StatsView.tsx')
@@ -329,6 +340,40 @@ test('工具节点使用 conversation 词典时，模型调用仍按 chat 词典
   assert.match(html, /aria-haspopup="dialog"/)
   assert.match(html, /移除引用/)
   assert.doesNotMatch(html, /number\.groupSeparator/)
+})
+
+test('Codex 失败工具行显示工具名和实际原因，展开仍保留完整参数和结构化结果', () => {
+  const tool = { options: { key: 'tool-call' }, inject: () => ({}), component: ToolCallTree }
+  installModelCalls({
+    effect: install => install(), on: () => () => {}, locale: { register() {}, bind: () => key => key },
+    slots: { entries: slot => slot === 'conversation.chat.node' ? [tool] : [] },
+  }, id => id === 'codex')
+  const result = { content: [{ type: 'text', text: "An error occurred invoking 'search_files': 本机查询正忙，请稍后重试。" }],
+    structuredContent: null, _meta: null }
+  const item = { id: 'mcp', type: 'mcpToolCall', tool: 'search_files', status: 'failed', arguments: { text: '燕云十六声' }, result }
+  const entries = projectCodexTurns([{ id: 'turn', status: 'completed', items: [item] }])
+  let state
+  for (const { event } of entries) {
+    const match = toolDefinition.match(event)
+    if (match) state = match.role === 'start' ? toolDefinition.start({}, { event }) : toolDefinition.update({ state }, { event })
+  }
+  const node = { location: { turn: { start: entries[0].event } }, data: { root: state.root } }
+  function render(expanded, sessionId = 'codex') {
+    return renderToStaticMarkup(createElement(tool.component, {
+      node, sessionId, t: key => conversation[key], useDisclosure: () => ({ expanded }), useProjection: () => undefined,
+      useContextMenu: () => ({}), useHostInfo: () => undefined, usePresentation: () => false,
+      renderSlot: (_, owner, { fallback }) => fallback,
+    }))
+  }
+  const collapsed = render(false)
+  assert.match(collapsed, /search_files · 本机查询正忙，请稍后重试。/)
+  assert.doesNotMatch(collapsed, /An error occurred|structuredContent|燕云十六声/)
+  const expanded = render(true)
+  assert.match(expanded, /燕云十六声/)
+  assert.match(expanded, /An error occurred invoking/)
+  assert.match(expanded, /structuredContent/)
+  assert.deepEqual(JSON.parse(state.root.content[0].text), result)
+  assert.doesNotMatch(render(false, 'other'), /本机查询正忙/)
 })
 
 test('DSH 简洁与详细模式显示各自的读数，其他来源保留原生速度和轮尾', () => {

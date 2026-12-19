@@ -376,6 +376,30 @@ test('MCP 和动态工具保留自带参数，空结果不会变成完整事件'
   assert.equal(dynamic.content[0].text, '')
 })
 
+test('Codex 工具失败摘要只取显式错误或文本块，保留原回执及成功状态', () => {
+  const base = { type: 'mcpToolCall', tool: 'lookup', status: 'failed' }
+  const content = [{ type: 'image', data: 'opaque' }, { type: 'text', text: '  ' },
+    { type: 'text', text: '\n invalid input\r\nmore details' }]
+  const result = { content, structuredContent: null, _meta: null }
+  const items = [
+    { ...base, id: 'protocol', error: { message: 'timeout' } },
+    { ...base, id: 'tool', result },
+    { ...base, id: 'other', result: { content: [{ type: 'text', text: "An error occurred invoking 'nested': busy" }] } },
+    { ...base, id: 'empty', result: { content: [] } },
+    { ...base, id: 'success', status: 'completed', result },
+    { id: 'dynamic', type: 'dynamicToolCall', tool: 'request', success: false,
+      contentItems: [{ type: 'inputText', text: 'rejected' }] },
+  ]
+  const entries = projectCodexTurns([turn('tools', items)])
+  const results = types(entries, 'tool/result').map(event => event.data)
+  assert.deepEqual(results.map(row => row.meta?.codexToolError), [
+    'lookup · timeout', 'lookup · invalid input', "lookup · An error occurred invoking 'nested': busy",
+    'lookup', undefined, 'request · rejected',
+  ])
+  assert.deepEqual(results.map(row => row.message.isError), [true, true, true, true, false, true])
+  assert.deepEqual(JSON.parse(results[1].message.content[0].text), result)
+})
+
 test('Codex 协作等待进入 DSH 原生等待工具行，保留目标、结果和超时状态', () => {
   const wait = {
     type: 'collabAgentToolCall', tool: 'wait', receiverThreadIds: ['child'],

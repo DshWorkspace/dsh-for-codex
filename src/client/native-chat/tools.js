@@ -146,12 +146,29 @@ function toolFields(item, cwd, imageId, turnId) {
   }
 }
 
+// MCP 服务返回的失败可能只有 result.content，协议错误则单独提供 error.message。
+// 折叠摘要从结构化字段提取，不能改写轨迹、展开详情和导出共用的原始结果。
+function toolErrorSummary(name, error, output) {
+  const nonempty = value => typeof value === 'string' && value.trim() !== ''
+  const parts = Array.isArray(output) ? output : output?.content
+  const text = Array.isArray(parts) && parts.find(part =>
+    (part?.type === 'text' || part?.type === 'inputText') && nonempty(part.text))?.text
+  const reason = [error?.message, error, text, output?.message, output].find(nonempty)?.trim()
+  if (!reason) return name
+  const prefix = `An error occurred invoking '${name}':`
+  const message = reason.startsWith(prefix) ? reason.slice(prefix.length).trimStart() : reason
+  const line = message.split(/\r?\n/, 1)[0]
+  return line && line !== '{' && line !== '[' ? name + ' · ' + line : name
+}
+
 /** 将原生命令、文件变更和工具输出交给 DSH 已注册的工具行。 */
 export function projectTool(item, cwd, imageId, turnId) {
   const { name, args, output, meta, isError } = toolFields(item, cwd, imageId, turnId)
+  const failed = isError ?? (item.status === 'failed' || item.status === 'declined' || item.success === false)
+  const external = item.type === 'mcpToolCall' || item.type === 'dynamicToolCall'
   return {
-    name, args, meta,
+    name, args, isError: failed,
+    meta: failed && external ? { codexToolError: toolErrorSummary(name, item.error, output) } : meta,
     output: output == null ? '' : typeof output === 'string' ? output : JSON.stringify(output, null, 2),
-    isError: isError ?? (item.status === 'failed' || item.status === 'declined' || item.success === false),
   }
 }
