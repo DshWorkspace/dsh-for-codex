@@ -8,7 +8,7 @@ import { createProjectOpener } from './project-actions.mjs'
 import { readLatestTurn, readThreadTurns } from './live-history.mjs'
 import { updateModelSelection, validateModelDraft } from './models.mjs'
 import { threadModelOptions } from './model-preferences.mjs'
-import { addressableThread, createThreadSubmissionQueue, findThreadSubmission, readConversationQueue, resumeThread,
+import { addressableThread, createThreadSubmissionQueue, findThreadSubmission, isArchived, readConversationQueue, resumeThread,
   unarchiveForSubmission, waitForSubmissionReceipt, waitForThreadActivity } from './thread-runtime.mjs'
 import { createThreadTitles } from './thread-titles.mjs'
 import { resolveInputSkills } from './skills.mjs'
@@ -320,13 +320,27 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
     return result
   }
 
+  // 冷恢复可能领取旧队列，应用默认设置也会写入线程。准备前和入队前都核对用户是否已接管。
+  async function checkFeedbackTarget(rpc, threadId, expectedIdleTurnId, initial) {
+    const [thread, last, queue] = await Promise.all([
+      initial ?? addressableThread(rpc, threadId), readLatestTurn(rpc, threadId, 'summary'), steers.read(rpc, threadId),
+    ])
+    // 仅首次核对允许冷线程。thread/read 此时可能省略归档位。
+    const available = thread.status?.type === 'idle' || (initial?.status?.type === 'notLoaded' && !await isArchived(rpc, threadId))
+    if (!available || (last?.id ?? null) !== expectedIdleTurnId || last?.status === 'inProgress'
+      || queue.data.length || queue.steers.length) {
+      throw conflict('turn-unavailable', '执行会话已变化，未发送自动反馈。')
+    }
+  }
+
   async function sendPrompt(threadId, fields, parts, signal, write, creationPermission) {
-    const { clientUserMessageId, mode, expectedTurnId, planMode } = fields
+    const { clientUserMessageId, mode, expectedTurnId, planMode, expectedIdleTurnId } = fields
     const reportQueuedForLater = fields.reportQueuedForLater === true
     const end = permissions?.holdCreation?.(threadId)
     try {
       return await withCodexReader(socketPath, signal, async rpc => {
         const thread = await submissionThread(rpc, threadId, fields, permissions)
+        if (expectedIdleTurnId !== undefined) await checkFeedbackTarget(rpc, threadId, expectedIdleTurnId, thread)
         const references = hasThreadReferences(parts, threadId)
         const taskConfig = references && thread.status?.type === 'notLoaded' ? await threadTaskToolsConfig(socketPath, signal, models?.directory) : undefined
         const steering = thread.status?.type === 'active' && mode === 'steer' && expectedTurnId && !fields.modelDraft
@@ -349,16 +363,7 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
             if (steering) await submissionRuntime(rpc, await addressableThread(rpc, threadId), {}, signal, permissions, models)
           }
         }
-        // 自动返工只对用户尚未接管的原会话有效。在同一提交队列内、入队前最后核对。
-        if (fields.expectedIdleTurnId !== undefined) {
-          const [current, last, queue] = await Promise.all([
-            addressableThread(rpc, threadId), readLatestTurn(rpc, threadId, 'summary'), steers.read(rpc, threadId),
-          ])
-          if (current.status?.type !== 'idle' || (last?.id ?? null) !== fields.expectedIdleTurnId
-            || last?.status === 'inProgress' || queue.data.length || queue.steers?.length) {
-            throw conflict('turn-unavailable', '执行会话已变化，未发送自动反馈。')
-          }
-        }
+        if (expectedIdleTurnId !== undefined) await checkFeedbackTarget(rpc, threadId, expectedIdleTurnId)
         const result = await (write ? write(rpc, 'thread/queue/add', params) : rpc('thread/queue/add', params)).catch(error => {
           if (!explicitlyRejected(error)) scheduleTitle(thread, clientUserMessageId)
           throw error
@@ -394,6 +399,10 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
         if (local ? action !== 'prompt' : fields.newSession !== undefined) throw badRequest('无效的新会话操作。')
         if (action === 'prompt') {
           if (mode !== 'queue' && mode !== 'steer') throw badRequest('无效的发送方式。')
+          if (fields.expectedIdleTurnId !== undefined
+            && (local || fields.worktree !== undefined || fields.unarchive === true || mode !== 'queue')) {
+            throw badRequest('自动反馈只能投递到原有的未归档会话队列。')
+          }
           const planMode = fields.planMode
           if (planMode !== undefined && (planMode !== 'plan' || mode !== 'queue' || !enablePlan)) throw badRequest('无效的计划提交。')
           const parts = promptInput(input, threadId, resolveFile)

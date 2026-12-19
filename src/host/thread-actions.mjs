@@ -37,6 +37,7 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
         modelDraft, permissionDraft, processId } = input ?? {}
       if (typeof threadId !== 'string' || !threadId.trim()) return json({ error: '缺少 Codex 线程 ID。' }, 400)
       const signal = requestSignal(request, ownerSignal)
+      const lifecycle = action === 'archive' || action === 'unarchive' || action === 'delete'
       let method
       let params
       if (action === 'read' || action === 'unread') {
@@ -51,7 +52,7 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
       } else if (action === 'pin' && typeof pinned === 'boolean') {
         method = 'thread/section/move'
         params = { threadId, sectionId: pinned ? pinnedSectionId : null }
-      } else if (action === 'archive' || action === 'unarchive' || action === 'delete') {
+      } else if (lifecycle) {
         method = `thread/${action}`
         params = { threadId }
       } else if (action === 'fork' && (lastTurnId === undefined || (typeof lastTurnId === 'string' && lastTurnId.trim()))) {
@@ -156,7 +157,7 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
             if (sent.turn?.id) titles?.schedule(runtime, undefined, sent.turn.id)
             return json(permission ? { ...sent, permission } : sent)
           })
-          return await (modifiesHistory ? submit(threadId, run) : run())
+          return await submit(threadId, run)
         }
         const restoreArchived = (action === 'fork' || action === 'rename') && input.unarchive === true
         const forkAtTurn = action === 'fork' && Boolean(lastTurnId)
@@ -177,7 +178,7 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
           if (action === 'rename' && titles) return titles.manualRename(request, params, unarchived)
           return request(method, params)
         })
-        const result = await (action === 'rename' || restoreArchived || forkAtTurn ? submit(threadId, run) : run())
+        const result = await (lifecycle || action === 'rename' || restoreArchived || forkAtTurn ? submit(threadId, run) : run())
         if (action === 'fork' || action === 'unarchive') {
           return json({ ...result, workspacePaths: await resolveWorkspacePaths([result.thread.cwd]) })
         }

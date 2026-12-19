@@ -2826,6 +2826,44 @@ test('会话管理只发送批准的原生 RPC，并保留已读版本冲突', a
     ['thread/readState/update', 'thread/read', 'thread/name/set', 'thread/section/move'])
 })
 
+test('归档、恢复和删除等待同一原生线程的提交，归档在取得执行权后核对活动', { timeout: 5000 }, async t => {
+  const id = '12345678-1234-4123-8123-123456789abc'
+  const thread = { id, cwd: process.cwd(), status: { type: 'idle' } }
+  const adding = Promise.withResolvers()
+  const accepted = Promise.withResolvers()
+  const { get, messages } = await fakeCodex(t, {
+    'thread/read': () => ({ result: { thread } }),
+    'thread/queue/add': async () => {
+      adding.resolve()
+      await accepted.promise
+      thread.status.type = 'active'
+      return { result: { queuedSubmission: { id: 'queued' } } }
+    },
+    'thread/list': () => ({ result: { data: [] } }),
+    'thread/archive': () => ({ result: {} }),
+    'thread/unarchive': () => ({ result: { thread } }),
+    'thread/delete': () => ({ result: {} }),
+  })
+  const sending = postCodex(get, 'conversation-action', { action: 'prompt', mode: 'queue', threadId: id,
+    clientUserMessageId: 'first', input: [{ type: 'text', text: '开始' }] })
+  await adding.promise
+  const alias = id.toUpperCase()
+  const act = (action, stopActivity) => postCodex(get, 'thread-action', { threadId: alias, action, stopActivity })
+  const operations = [act('archive'), act('archive', true), act('unarchive'), act('delete')]
+  // 同一批请求的正文已解析，另一线程能够独立完成写入。
+  const other = await postCodex(get, 'thread-action', { threadId: 'other', action: 'delete' })
+  assert.equal(other.status, 200)
+  const before = messages.filter(row => row.params?.threadId === alias)
+  accepted.resolve()
+  assert.equal((await sending).status, 200)
+  const results = await Promise.all(operations)
+  assert.deepEqual(before, [])
+  assert.deepEqual(results.map(response => response.status), [409, 200, 200, 200])
+  assert.equal((await results[0].json()).reason, 'archiveActive')
+  assert.deepEqual(messages.filter(row => row.params?.threadId === alias).map(row => row.method),
+    ['thread/read', 'thread/archive', 'thread/unarchive', 'thread/delete'])
+})
+
 test('会话生命周期使用原生归档、删除和按轮次分支', async t => {
   const source = { id: 'source', cwd: '/mock', status: { type: 'active' } }
   const branch = { id: 'branch', cwd: source.cwd, forkedFromId: source.id }
@@ -4986,6 +5024,51 @@ test('首轮结束后通过原生会话摘要更新侧栏预览', { timeout: 500
   } finally {
     await reader.cancel()
   }
+})
+
+test('自动返工发现接管、旧轮次或待发项时不恢复会话也不改写模型，准备后仍复查', async t => {
+  let pending = []
+  let archived = []
+  let latest = 'current'
+  const { get, messages, source } = await modelSessions(t, {
+    'thread/queue/list': () => ({ result: { data: pending } }),
+    'thread/turns/list': () => ({ result: { data: [{ id: latest, status: 'completed' }] } }),
+    'thread/list': () => ({ result: { data: archived } }),
+    'thread/settings/update': ({ model, effort }) => {
+      Object.assign(source, { model, reasoningEffort: effort })
+      latest = 'takeover'
+      return { result: {} }
+    },
+  })
+  const send = extra => postCodex(get, 'conversation-action', {
+    threadId: source.id, action: 'prompt', mode: 'queue', clientUserMessageId: 'fix', expectedIdleTurnId: 'current',
+    input: [{ type: 'text', text: '返工' }], ...extra,
+  })
+  const writes = () => messages.filter(row => ['thread/resume', 'thread/settings/update', 'thread/queue/add'].includes(row.method))
+    .map(row => row.method)
+  source.status.type = 'active'
+  assert.equal((await send()).status, 409)
+  assert.deepEqual(writes(), [])
+  source.status.type = 'notLoaded'
+  archived = [source]
+  assert.equal((await send()).status, 409)
+  assert.equal((await send({ unarchive: true })).status, 400)
+  archived = []
+  pending = [{ id: 'user-message' }]
+  assert.equal((await send()).status, 409)
+  pending = []
+  latest = 'new-turn'
+  assert.equal((await send()).status, 409)
+  assert.deepEqual(writes(), [])
+  source.status.type = 'idle'
+  latest = 'current'
+  assert.equal((await send({ mode: 'steer' })).status, 400)
+  assert.equal((await send()).status, 409)
+  assert.deepEqual(writes(), ['thread/settings/update'])
+  source.status.type = 'notLoaded'
+  latest = 'current'
+  assert.equal((await send()).status, 200)
+  assert.deepEqual(writes(), ['thread/settings/update', 'thread/resume', 'thread/queue/add'])
 })
 
 test('任务摘要不传正文，自动返工在入队前核对执行会话和原生轮次', async t => {
