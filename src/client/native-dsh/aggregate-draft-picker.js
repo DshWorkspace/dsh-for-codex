@@ -1,5 +1,8 @@
 import { harnessPresetId } from './harness-controllers.js'
 
+const editable = input => input.phase === 'plain' || input.phase === 'claimed'
+const hasDraft = input => input.draft !== '' || input.attachmentIds.length > 0
+
 /** 空态和侧栏预览读取同一个来源。已有工作区的草稿以实际打开的会话为准。 */
 export function createAggregateDraftPicker(sources, { sessionIdentity, sessions, workspaces }, staged) {
   const choices = sources.filter(source => !source.retiring)
@@ -57,14 +60,36 @@ export function createAggregateDraftPicker(sources, { sessionIdentity, sessions,
         if (current() && state.blank && state.openState !== 'error') return target
       })
     },
-    choose(navigation, sourceId, sessionId) {
+    async choose(scope, sourceId, sessionId, t) {
       if (!available(sourceId)) return
       const current = currentSession()
       // 快速切换后，可能仍有一个旧菜单等待事件。只允许编辑当前草稿。
       if (sessionId !== current?.id || (current && !current.blank)) return
       const workspace = current && workspaceOf(current.id)
-      if (!workspace) staged.set(sourceId)
-      else if (sourceId !== sessionSource(current.id)?.id) start(navigation, sourceId, workspace.workspaceId)
+      if (!workspace) return staged.set(sourceId)
+      if (sourceId === sessionSource(sessionId)?.id) return
+
+      const { uiWorkspace, conversation, slots } = scope
+      const input = id => conversation.input.for(sessions.scope(id))
+      const from = input(sessionId)
+      try {
+        // DSH 仅在导航仍有效且两边绑定都保留时调用。此时再读编辑器，包含等待期间的修改。
+        await uiWorkspace.openWorkspace(workspace.workspaceId, target => {
+          const rows = sessions.list.getSnapshot().byId
+          if (!rows[sessionId]?.blank || !rows[target]?.blank || sessionSource(target)?.id !== sourceId) {
+            throw new Error(t('draftChanged'))
+          }
+          const source = from.state.getSnapshot()
+          const destination = input(target).state.getSnapshot()
+          if (!editable(source) || !editable(destination)) throw new Error(t('draftBusy'))
+          if (!hasDraft(source)) return
+          if (hasDraft(destination)) throw new Error(t('draftConflict'))
+          // 沿用原生工作区切换的语义文档搬移和附件重新上传，避免直接写入纯文本丢失引用。
+          slots.hostFace().factoryOf('conversation.content').inject(sessionId).moveDraft(target)
+        }, { agentPreset: harnessPresetId(sourceId) })
+      } catch (error) {
+        from.notify('error', error.message)
+      }
     },
     openWorkspace(open, workspaceId, adopt, options) {
       const current = currentSession()

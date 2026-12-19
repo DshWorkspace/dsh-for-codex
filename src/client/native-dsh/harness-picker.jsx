@@ -20,8 +20,12 @@ const iconKey = id => `harness.session.source.${id}`
 const noClockCatalog = { subscribe: () => () => {}, getSnapshot: () => null }
 const locale = 'harness.picker'
 const labels = {
-  zh: { create: '使用来源新建会话', manage: '管理原生工作区', choose: '选择会话来源' },
-  en: { create: 'New session with', manage: 'Manage original workspace', choose: 'Choose session source' },
+  zh: { create: '使用来源新建会话', manage: '管理原生工作区', choose: '选择会话来源',
+    draftConflict: '两个来源都有未发送的内容，已保留各自的草稿。请先处理其中一份再切换。',
+    draftChanged: '会话已有消息，无法切换草稿来源。', draftBusy: '请等待提交完成后再切换来源。' },
+  en: { create: 'New session with', manage: 'Manage original workspace', choose: 'Choose session source',
+    draftConflict: 'Both sources have unsent drafts. Resolve one before switching. Both drafts have been kept.',
+    draftChanged: 'The session already has messages. Cannot switch draft source.', draftBusy: 'Wait for submission to finish before switching sources.' },
 }
 
 function SourceMenu({ picker, selected, onPick, ...props }) {
@@ -249,7 +253,7 @@ export function installHarnessPicker(ctx, sources, combined) {
       .find(entry => entry.options.id === 'schedule-mark')?.inject?.()?.hooks?.catalog ?? noClockCatalog,
     subscribe: listener => ctx.slots.subscribe(rowSource, listener),
   }
-  ctx.inject(['uiWorkspace'], scope => {
+  ctx.inject(['uiWorkspace', 'conversation'], scope => {
     scope.effect(() => installDraftWorkspaceNavigation(scope.uiWorkspace, picker))
     scope.slots.inject(newSession, () => scope.slots.register({
       name: newSession,
@@ -258,7 +262,7 @@ export function installHarnessPicker(ctx, sources, combined) {
     }, HarnessMenu))
     scope.slots.inject(heroSource, () => scope.slots.register({
       name: heroSource, priority: -1, locale,
-      inject: () => ({ picker, choose: (id, sessionId) => picker.choose(scope.uiWorkspace, id, sessionId) }),
+      inject: () => ({ picker, choose: (id, sessionId) => picker.choose(scope, id, sessionId, t) }),
     }, DraftSourceSeat))
   })
   ctx.slots.inject(heroMark, () => ctx.slots.register({ name: heroMark, priority: -1 }, function DraftBrandMark(props) {
