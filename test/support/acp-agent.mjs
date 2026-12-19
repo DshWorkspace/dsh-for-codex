@@ -40,6 +40,8 @@ async function fixture() {
         : { ...(capabilityMode !== 'resume' && { loadSession: true }), sessionCapabilities: { list: {}, resume: {} } }
       if (capabilityMode === 'grok') return { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } },
         _meta: { grokShell: true, agentVersion: '1.0.96', availableCommands: [{ name: 'compact' }], hostname: secret } }
+      if (capabilityMode === 'antigravity') return { protocolVersion: 1,
+        agentCapabilities: { ...agentCapabilities, _meta: { antigravity: {} } } }
       if (capabilityMode === 'claude') return { protocolVersion: 1, agentCapabilities: { _meta: { claudeCode: { promptQueueing: true } } },
         _meta: { steering: { supported: true } } }
       return { protocolVersion: PROTOCOL_VERSION, agentCapabilities }
@@ -99,7 +101,11 @@ async function fixture() {
         process.exit(5)
       }
       if (text === 'fail') throw new Error(secret)
-      if (text === 'background') {
+      if (text === 'retry-then-empty') {
+        await reply(client, sessionId, 'agent_message_chunk', '\n⚠ Model produced invalid output.\n')
+        while (!existsSync(file + '.gate')) await new Promise(resolve => setTimeout(resolve, 10))
+        await reply(client, sessionId, 'agent_message_chunk', '\n')
+      } else if (text === 'background') {
         const state = state => client.notify('session/update', {
           sessionId, update: { sessionUpdate: 'subagent_update', sessionId: 'worker', state: { state } },
         })

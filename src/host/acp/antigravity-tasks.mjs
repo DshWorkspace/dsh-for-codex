@@ -1,0 +1,56 @@
+// 只认原生回执头。终端输出、模型文字和日志中的文件路径均不能声明后台任务。
+export function antigravityLaunch(sessionId, row, call) {
+  const { title, rawInput, toolCallId } = call
+  if (title === 'run_command' && row.status === 'RUNNING') {
+    const id = /^(?:Created At: [^\n]+\n)?Tool is running as a background task with task id: (\S+)/.exec(row.content)?.[1]
+    if (id === sessionId + '/task-' + row.step_index) {
+      return { kind: 'task', id, toolCallId, command: rawInput?.CommandLine || rawInput?.toolSummary }
+    }
+  }
+  if (title === 'invoke_subagent' && row.status === 'DONE') {
+    const id = /^(?:Created At: [^\n]+\nCompleted At: [^\n]+\n)?Created the following subagent:\s*\{\s*"conversationId":\s*"([\w-]+)"/.exec(row.content)?.[1]
+    if (id && id !== sessionId) return { kind: 'child', id, toolCallId, command: rawInput?.Role || rawInput?.TypeName }
+  }
+}
+
+/** 结束通知可以跨过多条输入，仍更新发起调用。子智能体发消息未必已经退出，另查原生空闲状态。 */
+export function antigravityNotification(row, jobs, emit) {
+  const header = /^(?:[^\n]*\n\s*)?<SYSTEM_MESSAGE>\r?\n\[Message\] timestamp=\S+ sender=(\S+) priority=\S+ content=(.*)/.exec(row.content)
+  if (!header) return false
+  const [, sender, text] = header
+  function finish(job, status, rawOutput) {
+    if (!job || job.result) return false
+    const result = { sessionUpdate: 'tool_call_update', toolCallId: job.toolCallId, status, rawOutput }
+    jobs.set(job.id, { ...job, result, wake: row.step_index })
+    if (job.kind === 'task') emit(result)
+    return true
+  }
+  if (sender === 'system') {
+    if (text.startsWith('[Notice] All your subagents and background tasks have been stopped due to server restart.')) {
+      for (const job of jobs.values()) finish(job, 'cancelled', 'Antigravity 服务重启，任务已停止。')
+      return false
+    }
+    const id = /^Subagent ([\w-]+) has gone idle\./.exec(text)?.[1]
+    if (jobs.get(id)?.kind === 'child') return finish(jobs.get(id), 'completed')
+    return false
+  }
+  const job = jobs.get(sender)
+  if (!job || job.result) return false
+  if (job.kind === 'child') {
+    jobs.set(sender, { ...job, wake: row.step_index })
+    return true
+  }
+  const message = /^Task id "([^"]+)" (finished|was canceled) with result:$/.exec(text)
+  if (!message || message[1] !== sender) return false
+  const exit = /\nDuration: [\dhms. ]+\r?\nCommand exited with code (-?\d+)\./.exec(row.content)
+  const status = message[2] === 'was canceled' ? 'cancelled' : exit && exit[1] !== '0' ? 'failed' : 'completed'
+  return finish(job, status, exit?.[0].trim() ?? 'Task id "' + sender + '" ' + message[2])
+}
+
+export function antigravityTasks(jobs) {
+  const tasks = []
+  for (const { kind, id, command, result } of jobs.values()) {
+    if (!result) tasks.push({ kind, id, command, canStop: false })
+  }
+  return tasks
+}

@@ -1,6 +1,6 @@
 import { acpHistoryTurns } from '../../shared/acp-history.js'
 
-function inputText(blocks) {
+export function inputText(blocks) {
   return blocks.filter(block => block.type === 'text').map(block => block.text).join('').trim()
 }
 
@@ -28,10 +28,8 @@ function outputs(log, from, end) {
   return { answers, tools }
 }
 
-/** 终端历史与在线会话只交换调用计数、用量和关联键，绝不把日志中的原文带入在线流。 */
-export function antigravityUsage(history, log) {
-  if (!history?.measurements?.size) return
-  const turns = acpHistoryTurns(log)
+/** 本地记录和 ACP 都按输入顺序核对，不能用最后一条同名输入替代未到达的插话。 */
+function antigravityInputs(history, log, turns) {
   const inputs = new Map()
   const native = history.log === log
   const source = native ? turns : acpHistoryTurns(history.log)
@@ -47,6 +45,15 @@ export function antigravityUsage(history, log) {
     if (!native) for (let i = turn.start; i < end; i++) if (log[i].kind === 'steer') match(log[i].content)
   }
 
+  return inputs
+}
+
+/** 终端历史与在线会话只交换调用计数、用量和关联键，绝不把日志中的原文带入在线流。 */
+export function antigravityActivity(history, log) {
+  if (!history?.measurements) return {}
+  const turns = acpHistoryTurns(log)
+  const inputs = antigravityInputs(history, log, turns)
+  const native = history.log === log
   const byTurn = {}
   let model, current, answer, tool
   for (const row of history.measurements.values()) {
@@ -74,5 +81,29 @@ export function antigravityUsage(history, log) {
     const calls = byTurn[index + 1] ??= []
     calls.push(call)
   }
-  return byTurn
+  const currentInputs = new Set()
+  for (const [id, index] of inputs) if (index === turns.length - 1) currentInputs.add(id)
+  return { calls: history.measurements.size ? byTurn : undefined, currentInputs, latest: byTurn[turns.length] }
+}
+
+/** session/load 可能省略空白正文和执行器报错。只接回同一位置、同一输入且没有新答案的失败记录。 */
+export function restoreAntigravityFailures(previous, replay) {
+  if (!previous.some(entry => entry.errorCode || entry.update?.errorCode)) return
+  const before = acpHistoryTurns(previous)
+  const loaded = acpHistoryTurns(replay)
+  for (let i = loaded.length - 1; i >= 0; i--) {
+    const turn = before[i]
+    if (!turn || inputText(turn.content) !== inputText(loaded[i].content)) continue
+    const end = previous[(before[i + 1]?.start ?? previous.length) - 1]
+    const failure = end.kind === 'done' ? end : end.update
+    if (!failure?.errorCode || failure.stopReason !== 'error') continue
+    const start = loaded[i].start
+    const limit = loaded[i + 1]?.start ?? replay.length
+    if (replay.slice(start, limit).some(entry => entry.update?.sessionUpdate === 'turn_completed')) continue
+    const { answers, tools } = outputs(replay, start, limit)
+    if (tools.length || answers.some(answer => answer.text.trim())) continue
+    const { errorCode, error, stopReason } = failure
+    replay.splice(limit, 0, { kind: 'update', replay: true, time: end.time,
+      update: { sessionUpdate: 'turn_completed', stopReason, errorCode, error } })
+  }
 }

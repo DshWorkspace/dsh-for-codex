@@ -20,13 +20,13 @@ const sessionId = 'existing'
 const id = 'acp:fixture:existing'
 const options = { timeout: 20_000 }
 
-async function fixture(t) {
+async function fixture(t, capabilities) {
   await mkdir('.runtime', { recursive: true })
   const dir = await mkdtemp(join(cwd, '.runtime', 'acp-service-'))
   const profile = { dir, installAnchor: fileURLToPath(import.meta.resolve('@deepseek-ai/dsh/package.json')) }
   const location = await serviceLocation(profile)
   const file = join(dir, 'agent.jsonl')
-  const agent = fixtureAgent(file)
+  const agent = fixtureAgent(file, capabilities)
   const attachments = await createLocalAttachmentStore(dir)
   const pid = async () => Number(await readFile(location.lock + '.lock', 'utf8'))
   const clients = []
@@ -354,4 +354,30 @@ test('跨服务流先传完整快照再传增量，重新订阅不会沿用旧�
   assert.equal(fresh.baseRevision, undefined)
   assert.deepEqual(fresh.log.slice(0, first.log.length), first.log)
   assert.deepEqual(fresh.acceptedRequestIds, ['first', 'second'])
+})
+
+test('agy 重试期间重连同一 ACP 服务，空白成功只结算一次并暂停原待发项', options, async t => {
+  const f = await fixture(t, 'antigravity')
+  const host = await f.open()
+  const { session } = await host.action({ action: 'new', cwd })
+  const first = prompt(session.sessionId, 'first', 'retry-then-empty')
+  await host.action(first)
+  await host.action(prompt(session.sessionId, 'queued', 'queued'))
+  const before = await host.watch(session.sessionId)
+  await before(snapshot => snapshot.agyProgress?.kind === 'retry')
+  host.close()
+  const next = await f.open()
+  const observe = await next.watch(session.sessionId)
+  const resumed = await observe(() => true)
+  assert.equal(resumed.agyProgress.reason, 'invalid')
+  assert.equal(resumed.status, 'running')
+  assert.doesNotMatch(JSON.stringify(resumed.log), /Model produced invalid/)
+  await next.action(first)
+  await f.gate()
+  const complete = await observe(finished(1))
+  assert.equal(complete.log.at(-1).errorCode, 'EMPTY_RESPONSE')
+  assert.equal(complete.agyProgress, undefined)
+  assert.equal(complete.queuePaused, true)
+  assert.deepEqual(complete.queue.map(row => row.requestId), ['queued'])
+  assert.deepEqual((await f.messages()).filter(row => row.method === 'prompt').map(row => row.text), ['retry-then-empty'])
 })

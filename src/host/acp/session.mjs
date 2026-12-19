@@ -5,7 +5,9 @@ import { acpCommands, sessionOptions } from './extensions.mjs'
 import { grokApproval, requestGrokApproval } from './grok-approval.mjs'
 import { acpInteraction, cancelledInteraction } from './interactions.mjs'
 import { antigravityInteraction, antigravityQuestions, restoreAntigravityAnswers } from './antigravity-questions.mjs'
-import { antigravityUsage } from './antigravity-usage.mjs'
+import { AntigravityTurn } from './antigravity-turn.mjs'
+import { antigravityDiagnostic, antigravityError } from './antigravity-outcome.mjs'
+import { antigravityActivity, restoreAntigravityFailures } from './antigravity-usage.mjs'
 import { AcpQueue, sendAcpPrompt, turnFailure } from './turns.mjs'
 import { liveTasks } from './managed-tasks.mjs'
 import { acpManagement } from './management.mjs'
@@ -42,6 +44,7 @@ export class AcpSession {
   #log = []
   #transcript
   #agyCalls
+  #agyHome
   #observedTasks
   #running
   #opening
@@ -115,12 +118,15 @@ export class AcpSession {
       ? [...this.#configOptions, { ...grokApproval, currentValue: this.#requestedApproval,
         defaultOnly: !this.capabilities.grokSessionApproval }]
       : this.#configOptions
+    const agy = this.#running?.agy
+    const agyProgress = this.#status === 'running' && (this.transport ? agy?.progress : this.#transcript?.progress)
     return {
+      ...(agyProgress && { agyProgress }),
       info: this.info, status: this.#status, revision: this.#revision, log: this.#log,
       ...(this.#agyCalls && { agyCalls: this.#agyCalls }),
       capabilities: this.capabilities, commands: this.#commands ?? this.capabilities.commands ?? [],
       acpManagement: this.#native ? { attached: true, agentHost: true, tasks: this.#native.tasks }
-        : acpManagement(this.capabilities, this.#log, Boolean(this.transport), this.#observedTasks),
+        : acpManagement(this.capabilities, this.#log, Boolean(this.transport), agy?.tasks ?? this.#observedTasks),
       tier: this.#tier,
       queue: this.#native?.queue ?? this.#queue.items, queuePaused: this.#native ? false : this.#queue.paused,
       permissions: this.#native?.interactions.map(item => item.view) ?? Array.from(this.#permissions.values(), ({ view }) => view),
@@ -152,6 +158,8 @@ export class AcpSession {
   }
 
   updateInfo(info) {
+    // agy 的目录摘要可能落后于本连接正在处理的轮次。
+    if (this.capabilities.antigravity && this.transport) info = { ...info, running: this.running }
     if (this.#setInfo(info)) this.#publish()
   }
 
@@ -183,7 +191,7 @@ export class AcpSession {
     }
     this.#native?.close()
     this.#native = undefined
-    this.transport = undefined
+    this.transport = this.#agyHome = undefined
     this.#requestedApproval = undefined
     this.#status = archived ? 'idle' : 'opening'
     this.#commands = undefined
@@ -197,7 +205,7 @@ export class AcpSession {
     if (this.running || transport.signal.aborted || (this.transport && this.transport !== transport)) return
     this.#log = log
     this.#transcript = transcript
-    this.#agyCalls = antigravityUsage(transcript, log)
+    this.#agyCalls = antigravityActivity(transcript, log).calls
     this.#observedTasks = tasks
     this.#setInfo(info ?? {})
     this.#status = status
@@ -206,13 +214,19 @@ export class AcpSession {
     this.#publish()
   }
 
-  /** 在线落盘只更新计量，不替换 ACP 持有的对话、工具和审批。 */
-  observeUsage(transcript) {
-    if (this.#transcript === transcript) return
+  /** 在线落盘补充计量和运行证据。只有 ACP 拥有聊天、投递和交互句柄。 */
+  observeAntigravity(home, transcript) {
+    this.#agyHome = home
+    const agy = this.#running?.agy
+    if (this.#transcript === transcript) {
+      if (agy?.checkDiagnostics()) this.#publish()
+      return
+    }
     this.#transcript = transcript
-    const calls = antigravityUsage(transcript, this.#log)
-    if (!calls && !this.#agyCalls) return
-    this.#agyCalls = calls
+    const activity = antigravityActivity(transcript, this.#log)
+    if (!activity.calls && !this.#agyCalls && !agy) return
+    this.#agyCalls = activity.calls
+    agy?.observe(transcript, activity)
     this.#publish()
   }
 
@@ -285,9 +299,12 @@ export class AcpSession {
           && acpHistoryTurns(opening.replay).length < acpHistoryTurns(this.#log).length) {
           throw new AcpHostError('Antigravity 重放的会话缺少最近的输入，请重新连接 Agent 后再发送。', 409)
         }
-        if (capabilities.antigravity) restoreAntigravityAnswers(this.#log, opening.replay)
+        if (capabilities.antigravity) {
+          restoreAntigravityAnswers(this.#log, opening.replay)
+          restoreAntigravityFailures(this.#log, opening.replay)
+        }
         this.#log = opening.replay
-        this.#agyCalls = antigravityUsage(this.#transcript, this.#log)
+        this.#agyCalls = antigravityActivity(this.#transcript, this.#log).calls
         opening.replay = undefined
       } else if (capabilities.sessionCapabilities?.resume != null) {
         response = await transport.agent.request(methods.agent.session.resume, input)
@@ -378,13 +395,27 @@ export class AcpSession {
     const entries = historical ?? this.#log
     const time = Date.now()
     if (!replay && (this.#running || ['agent_message_chunk', 'user_message_chunk', 'tool_call'].includes(type))) this.#recordActivity(time)
+    if (root && this.capabilities.antigravity && type === 'agent_message_chunk' && update.content?.type === 'text') {
+      const diagnostic = antigravityDiagnostic(update.content.text)
+      if (diagnostic) {
+        if (replay && diagnostic.kind === 'failure') {
+          entries.push({ kind: 'update', replay, time,
+            update: { sessionUpdate: 'turn_completed', ...antigravityError(diagnostic.reason) } })
+        } else if (!replay) {
+          this.#running?.agy?.diagnostic(diagnostic)
+          this.#publish()
+        }
+        return
+      }
+    }
     const entry = { kind: 'update', time, replay, update }
     if (root && this.capabilities.antigravity && type === 'tool_call' && update.name === 'ask_question') {
       entry.questions = antigravityQuestions(update.rawInput)
     }
     entries.push(entry)
+    if (!replay && root) this.#running?.agy?.update(update)
     if (!replay && root && acpAnswerUpdate(type)) this.#confirmPrompt(this.#running)
-    if (!replay && root && type === 'state_update') {
+    if (!replay && root && type === 'state_update' && !this.#running?.agy) {
       if (update.state === 'idle' && this.#running) return this.#finish(this.#running, { stopReason: update.stopReason })
       if (['running', 'requires_action'].includes(update.state) && !this.#running) {
         this.#running = { cancelling: false }
@@ -398,7 +429,7 @@ export class AcpSession {
   #unavailable(message) {
     this.#native?.close()
     this.#native = undefined
-    this.transport = undefined
+    this.transport = this.#agyHome = undefined
     this.#requestedApproval = undefined
     this.#queue.paused = true
     this.#queue.native = []
@@ -408,6 +439,8 @@ export class AcpSession {
     this.#error = message
     if (this.#running) {
       this.#rememberDelivery()
+      if (this.#running.agy) this.info = { ...this.info, running: false }
+      this.#running.agy?.dispose()
       this.#running = undefined
       this.#appendTurnActivity({ kind: 'done', error: 'ACP 连接已断开，无法确认上次提交是否完成。' })
     }
@@ -491,21 +524,29 @@ export class AcpSession {
     const running = { cancelling: false, entry, start: this.#log.length - 1 }
     this.#running = running
     this.#status = 'running'
+    if (this.capabilities.antigravity && !this.capabilities.v2) {
+      this.info = { ...this.info, running: true }
+      running.agy = new AntigravityTurn(this.info.sessionId, this.#agyHome, this.#log,
+        () => this.#publish(), result => this.#finish(running, result))
+      running.agy.send(entry.content)
+    }
     void sendAcpPrompt(this, entry, false).then(
       result => {
-        if (result) this.#finish(running, result)
+        if (result && running.agy) running.agy.reply(result)
+        else if (result) this.#finish(running, result)
         else if (this.#confirmPrompt(running)) this.#publish()
       },
-      error => this.#finish(running, turnFailure(error)),
+      error => running.agy ? running.agy.reply(turnFailure(error)) : this.#finish(running, turnFailure(error)),
     )
   }
 
   #finish(running, result) {
     if (this.#running !== running) return
-    if (!this.#native && !result.error && !result.rejected) this.#confirmPrompt(running)
-    if (this.#native) this.info = { ...this.info, running: false }
+    running.agy?.dispose()
+    if (!this.#native && !result.rejected && (!result.error || running.agy && result.errorCode)) this.#confirmPrompt(running)
+    if (this.#native || running.agy) this.info = { ...this.info, running: false }
     this.#appendTurnActivity({ kind: 'done', ...result })
-    if (this.#transcript) this.#agyCalls = antigravityUsage(this.#transcript, this.#log)
+    if (this.#transcript) this.#agyCalls = antigravityActivity(this.#transcript, this.#log).calls
     this.#rememberDelivery()
     this.#running = undefined
     this.#status = 'idle'
@@ -521,7 +562,7 @@ export class AcpSession {
         // 已从编辑器交接的输入保留在暂停队列，等待用户处理，不会因重放而消失。
         if (!entry.scheduled) this.#queue.waiting.unshift({ ...entry, rejected: true })
       }
-      this.transport = undefined
+      this.transport = this.#agyHome = undefined
       this.#error = result.error
     }
     if (result.error || result.stopReason === 'cancelled') this.#queue.paused = true
@@ -534,12 +575,11 @@ export class AcpSession {
     const running = this.#running
     if (!running || running.cancelling) throw new AcpHostError('当前轮次无法接收插话。', 409)
     const transport = this.transport
-    // agy 的第二次 prompt 和首次一样在轮次结束才答复。插话回执不能抢先结束主轮次。
+    // agy 允许原请求在插话抵达时先返回，也可能先回复插话。两者都属于原轮次。
+    running.agy?.send(entry.content)
     const sending = sendAcpPrompt(this, entry, true)
-    if (this.capabilities.antigravity) {
-      void sending.catch(error => {
-        if (this.transport === transport) { this.#error = publicAcpError(error).message; this.#publish() }
-      })
+    if (running.agy) {
+      void sending.then(result => running.agy.reply(result), error => running.agy.reply(turnFailure(error)))
     } else await sending
     transport.signal.throwIfAborted()
     this.#appendTurnActivity({ kind: 'steer', ...entry })
@@ -589,12 +629,17 @@ export class AcpSession {
       if (!this.#permissions.delete(requestId)) return
       signal.removeEventListener('abort', abort)
       resolve(outcome)
-      if (publish) { this.#publish(); this.#onTurnEnded() }
+      if (publish) {
+        this.#running?.agy?.permission(this.#permissions.size > 0)
+        this.#publish()
+        this.#onTurnEnded()
+      }
     }
     const turn = params.sessionId === this.info.sessionId ? this.#running : undefined
     this.#permissions.set(requestId, { turn, view: { requestId, ...interaction.view }, settle, cancelled,
       answer: interaction.answer, elicitationId: params.elicitationId })
     signal.addEventListener('abort', abort, { once: true })
+    this.#running?.agy?.permission(true)
     this.#publish()
     return promise
   }
@@ -632,7 +677,10 @@ export class AcpSession {
     if (running) running.cancelling = true
     try {
       await transport.agent.notify(methods.agent.session.cancel, { sessionId: this.info.sessionId })
-      if (this.#running === running) this.cancelPermissions()
+      if (this.#running === running) {
+        running?.agy?.cancel()
+        if (this.#running === running) this.cancelPermissions()
+      }
     } catch (error) {
       if (running) running.cancelling = false
       throw error

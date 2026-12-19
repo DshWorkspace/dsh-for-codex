@@ -1,7 +1,7 @@
 import { AcpHostError } from './transport.mjs'
 import { catalogInfo, listHistory, searchHistory } from './history-catalog.mjs'
 import { readGrokHistory, readTranscript, readHistoryOptions } from './history-read.mjs'
-import { readAntigravityHistory, readAntigravitySteps, terminalOwnsSession, watchAntigravity } from './antigravity-history.mjs'
+import { readAntigravityHistory, terminalOwnsSession, watchAntigravity } from './antigravity-history.mjs'
 import { mutateHistory } from './history-actions.mjs'
 import { grokRequest } from './extensions.mjs'
 import { waitForRead } from '../../shared/wait-for-read.js'
@@ -202,13 +202,13 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     transport.signal.throwIfAborted()
     record.capabilities = capabilities
     const home = localHistory(transport, record, capabilities)
-    if (home && record.transport === transport && !readOnly && transcriptChanged) {
+    if (home && record.transport === transport && !readOnly && (transcriptChanged || record.running)) {
       const previous = snapshots.get(record)
-      const next = await readAntigravitySteps(home, record.info.sessionId, previous, signal).catch(() => previous)
+      const next = await readAntigravityHistory(home, record.info.sessionId, previous, signal, transcriptChanged).catch(() => previous)
       signal.throwIfAborted()
       if (record.transport === transport && !transport.signal.aborted && snapshots.get(record) === previous) {
         snapshots.set(record, next)
-        record.observeUsage(next)
+        record.observeAntigravity(home, next)
       }
     }
     if (record.running || writing.has(record) || users.has(record)) return
@@ -259,7 +259,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         combined.throwIfAborted()
         if (record.transport || record.running || records.get(sessionId) !== record) return
         if (next.log !== record.snapshot.log || record.snapshot.status !== (next.status ?? 'idle')
-          || home && next.measurements !== previous?.measurements) {
+          || home && next !== previous) {
           record.applyHistory(transport, next.log, next.info, next.status, next.tasks, home ? next : undefined)
         } else if (next.info) record.updateInfo(next.info)
         snapshots.set(record, next)
@@ -289,6 +289,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
       recent.delete(record)
       releases.get(record)?.()
       users.set(record, (users.get(record) ?? 0) + 1)
+      let release
       try {
         if (closing.has(record)) await waitForRead(closing.get(record), signal)
         const read = pending.get(record.info.sessionId)
@@ -300,14 +301,40 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         // 加载由同一会话的多个观察者共享。单次投递超时只能终止它自己的等待。
         await waitForRead(record.open(transport), signal)
         signal.throwIfAborted()
+        const home = localHistory(transport, record, record.capabilities)
+        if (home && !record.running) {
+          release = await followAntigravityRun(record, transport)
+          record.observeAntigravity(home, snapshots.get(record))
+        }
         return await operation(transport)
       } finally {
         const count = users.get(record) - 1
         if (count) users.set(record, count)
         else users.delete(record)
+        release?.()
         releaseWhenIdle(record)
       }
     })
+  }
+
+  // 服务和网页共享一次文件订阅。没有网页的计划任务，以及关页后的在途工作也需要结束信号。
+  async function followAntigravityRun(record, transport) {
+    const controller = new AbortController()
+    const signal = AbortSignal.any([controller.signal, transport.signal, ownerSignal])
+    try {
+      await watch(record, signal)
+      signal.throwIfAborted()
+    } catch (error) {
+      controller.abort()
+      throw error
+    }
+    return () => {
+      if (signal.aborted || !record.busy) return controller.abort()
+      const stop = record.subscribe(() => {
+        if (!record.busy) controller.abort()
+      })
+      signal.addEventListener('abort', stop, { once: true })
+    }
   }
 
   async function watch(record, signal = ownerSignal) {
@@ -339,14 +366,33 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     lifecycle.throwIfAborted()
     if (capabilities.air?.includes('sessionListSubscribe')) followDirectory(transport, record.info.cwd, lifecycle)
     const home = localHistory(transport, record, capabilities)
-    if (home) watchAntigravity(home, record.info.sessionId, async changed => {
+    // 外部会话只有在页面跟随时才需要静默提示。目录和其他会话的写入不能重置计时。
+    let waiting
+    let observed
+    function trackExternalProgress() {
+      const snapshot = snapshots.get(record)
+      if (lifecycle.aborted || record.transport || !snapshot || observed === snapshot) return
+      observed = snapshot
+      clearTimeout(waiting)
+      if (snapshot.status !== 'running' || snapshot.progress) return
+      waiting = setTimeout(() => {
+        if (record.transport || snapshots.get(record) !== snapshot) return
+        record.applyHistory(transport, snapshot.log, snapshot.info, snapshot.status, snapshot.tasks,
+          { ...snapshot, progress: { kind: 'waiting' } })
+      }, 60_000)
+      waiting.unref()
+    }
+    if (home) lifecycle.addEventListener('abort', () => clearTimeout(waiting), { once: true })
+    if (home) watchAntigravity(home, record.info.sessionId, async (changed, database) => {
       const loading = pending.get(record.info.sessionId)
       if (loading) await loading.promise.catch(() => {})
       // 只凭摘要停下的轮次仍可能收到纠正信号。明确的最终回复或后台任务无需再查摘要。
       const last = snapshots.get(record)
-      if (!changed && (last?.tasks?.length || (!last?.awaitingReply && last?.status !== 'running'))) return
+      if (!changed && !database && !last?.tasks?.some(task => task.kind === 'child')
+        && (last?.tasks?.length || (!last?.awaitingReply && last?.status !== 'running'))) return
       if (!lifecycle.aborted && records.get(record.info.sessionId) === record) {
         await read(record, lifecycle, false, changed)
+        trackExternalProgress()
       }
     }, lifecycle)
     if (capabilities.sessionRead || capabilities.grok) {
@@ -364,6 +410,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
       }, { once: true, signal })
     }
     await read(record, lifecycle)
+    if (home) trackExternalProgress()
     if (record.transport || record.info.running || lifecycle.aborted || users.has(record) || writing.has(record)
       || options.get(record) === transport) return
     options.set(record, transport)

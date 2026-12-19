@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { appendFile, mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { appendFile, open, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock'
 import { AcpSession } from '../src/host/acp/session.mjs'
-import { createAcpHistory } from '../src/host/acp/history.mjs'
+import { cwd, sessionId, info, chunk, fixture, terminal, step, input, untilLog, background, notification } from './support/acp-history.mjs'
 import { antigravityHome } from '../src/host/acp/antigravity-history.mjs'
 import { attachAcpHistory, searchAcpMessages } from '../src/client/native-acp/history.js'
 import { createAcpEventProjector, projectAcpEvents } from '../src/client/native-acp/events.js'
@@ -13,58 +13,8 @@ import { acpProjections, createAcpProjections } from '../src/client/native-acp/p
 import { acpContextTimeline } from '../src/client/native-chat/context-timeline.js'
 import { acpHistoryTurns } from '../src/shared/acp-history.js'
 
-const cwd = '/workspace'
-const sessionId = 'same-id'
-const info = { sessionId, cwd }
 const claude = { sessionRead: true, sessionCapabilities: { list: {}, fork: {}, title: {}, delete: {} },
   air: ['sessionIndex', 'sessionTranscriptText', 'sessionArchive', 'sessionRewind', 'sessionListSubscribe'] }
-const chunk = (role, text, messageId, _meta) => ({
-  sessionUpdate: role + '_message_chunk', messageId, content: { type: 'text', text }, _meta,
-})
-function fixture(capabilities, respond) {
-  const controller = new AbortController()
-  const { signal } = controller
-  const calls = []
-  const record = new AcpSession(info, () => {})
-  const records = new Map([[sessionId, record]])
-  const discovered = new Map([[sessionId, info]])
-  const transport = { signal, ready: Promise.resolve(capabilities), agent: {
-    async request(method, params) {
-      calls.push([method, params])
-      return respond(method, params, update => history.notify(transport, 'session/update', { sessionId: params.sessionId ?? sessionId, update }))
-    },
-  } }
-  const history = createAcpHistory({ records, discovered, session: id => records.get(id),
-    connect: () => transport, write: (_, operation) => operation(transport), ownerSignal: signal })
-  return { history, record, transport, calls, records, discovered, controller,
-    act: (action, fields) => history.action({ ...info, action, ...fields }, signal) }
-}
-
-async function terminal(t, respond = () => ({})) {
-  const f = fixture({ antigravity: true, loadSession: true, sessionCapabilities: { list: {}, close: {} } }, respond)
-  await mkdir('.runtime', { recursive: true })
-  const home = await mkdtemp(join(process.cwd(), '.runtime/agy-history-'))
-  f.transport.antigravityHome = home
-  const logs = join(home, 'brain', sessionId, '.system_generated', 'logs')
-  await mkdir(logs, { recursive: true })
-  await mkdir(join(home, 'presence'))
-  t.after(async () => {
-    f.controller.abort()
-    await rm(home, { recursive: true, force: true })
-  })
-  return { ...f, file: join(logs, 'transcript.jsonl'), full: join(logs, 'transcript_full.jsonl'),
-    lock: join(home, 'presence', sessionId + '.lock') }
-}
-
-function step(index, type, content, extra) {
-  return JSON.stringify({ step_index: index, type, status: 'DONE', created_at: new Date(1700000000000 + index * 1000).toISOString(),
-    content, ...extra }) + '\n'
-}
-
-function input(index, text) {
-  return step(index, 'USER_INPUT', '<USER_REQUEST>\n' + text + '\n</USER_REQUEST>\n<ADDITIONAL_METADATA>private</ADDITIONAL_METADATA>')
-}
-
 function meteredHistory(snapshot) {
   const { log, status, capabilities } = snapshot
   const turns = acpHistoryTurns(log)
@@ -148,18 +98,6 @@ test('agy 在线续聊只接收匹配输入的计量，迟到日志替换回执�
     if (text === 'second') assert.equal(tokenUsage.cacheReadTokens, 80)
   }
 })
-
-function untilLog(record, matches) {
-  return new Promise(resolve => {
-    function check() {
-      if (!matches(record.snapshot.log)) return
-      unsubscribe()
-      resolve()
-    }
-    const unsubscribe = record.subscribe(check)
-    check()
-  })
-}
 
 test('agy 外部历史按文件事件跟进三轮输入、半行和替换，重连补读，保留已发布前缀', { timeout: 5000 }, async t => {
   const f = await terminal(t)
@@ -501,17 +439,6 @@ test('agy 简版日志把步骤存成 JSON 文本，截断的清单不会覆盖�
   assert.deepEqual(acpProjections(f.record.snapshot).todos, [{ content: 'check', status: 'in_progress' }])
   assert.equal(f.record.snapshot.status, 'idle')
 })
-
-function background(index) {
-  return step(index, 'GENERIC', 'Created At: 2026-12-17T03:06:04+08:00\nTool is running as a background task with task id: '
-    + sessionId + '/task-' + index + '\nTask Description: command', { status: 'RUNNING' })
-}
-
-function notification(index, sender, content) {
-  return step(index, 'SYSTEM_MESSAGE', 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n'
-    + '[Message] timestamp=2026-12-16T19:14:30Z sender=' + sender + ' priority=MESSAGE_PRIORITY_HIGH content='
-    + content + '\n</SYSTEM_MESSAGE>', { source: 'SYSTEM' })
-}
 
 test('agy 后台任务跨过同一步空闲摘要、模型等待回复和超时提醒，完成后等待模型收尾', { timeout: 5000 }, async t => {
   const f = await terminal(t)

@@ -11,9 +11,9 @@ function appendChunk(blocks, type, text) {
   else blocks.push({ type, text })
 }
 
-function reasonOf({ stopReason, error }) {
+function reasonOf({ stopReason, error, errorCode }) {
   if (stopReason === 'error' && !error) error = 'Agent 未能完成此轮任务。'
-  if (error) return { kind: 'error', error: { code: 'UNKNOWN', message: error.message ?? String(error) } }
+  if (error) return { kind: 'error', error: { code: errorCode ?? 'UNKNOWN', message: error.message ?? String(error) } }
   if (stopReason === 'cancelled') return { kind: 'aborted', reason: { kind: 'legacy' } }
   if (stopReason === 'refusal') return { kind: 'blocked' }
   if (stopReason === 'max_tokens') return { kind: 'max-tokens' }
@@ -83,6 +83,11 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
         current.items.push({ kind: 'user', time, position, blocks: blocks(), rpcId: entry.requestId, steer: entry.kind === 'steer' })
         continue
       }
+      if (entry.kind === 'agyTask') {
+        const tool = turn?.tools.get(entry.toolCallId)
+        if (tool) tool.task = entry.task
+        continue
+      }
       if (entry.kind === 'done') {
         finish(time, reasonOf(entry))
         continue
@@ -120,7 +125,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
         }
         case 'turn_completed':
         case 'state_update':
-          if (entry.replay && acpTurnEnded(entry)) finish(time, reasonOf({ stopReason: update.stopReason ?? update.stop_reason }))
+          if (entry.replay && acpTurnEnded(entry)) finish(time, reasonOf({ stopReason: update.stopReason ?? update.stop_reason, error: update.error, errorCode: update.errorCode }))
           break
         case 'terminal_update':
         case 'terminal_output_chunk':
@@ -297,16 +302,20 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
             ? { toolCallId: call.toolCallId, questions: item.questions, answers } : undefined
           const reply = question ? projectQuestionReply(question) : item.card
           const name = reply?.name ?? (changes.length ? 'edit' : call.title ?? call.name ?? call.toolCallId)
-          const args = reply?.args ?? call.rawInput ?? (call.locations ? { locations: call.locations } : {})
+          const terminal = ['completed', 'failed', 'cancelled'].includes(call.status)
+          const task = !terminal && item.task
+          const args = task ? { ...reply?.args, run_in_background: true }
+            : reply?.args ?? call.rawInput ?? (call.locations ? { locations: call.locations } : {})
           emit('tool/call', item.time, { turn, step, callId, name, arguments: JSON.stringify(args),
             ...(question && { acpQuestion: question }) })
           // DSH 的后台命令在启动时返回任务回执。缺少回执会被下一步视为中断。
           const launched = backgroundTools.get(call.toolCallId) === item
-          if (launched || ['completed', 'failed', 'cancelled'].includes(call.status)) {
-            const content = [{ type: 'text', text: reply?.output ?? toolOutput(call, terminals) }]
+          if (launched || terminal || task) {
+            const text = task ? task.output ?? task.id : reply?.output ?? toolOutput(call, terminals)
+            const content = [{ type: 'text', text }]
             emit('tool/result', item.updatedAt, { turn, step, ...(meta && { meta }),
               ...(item.timed && item.updatedAt > item.time && { acpCompletedAtMs: item.updatedAt }), message: {
-              id, role: 'tool', source: { kind: 'tool', callId }, toolCallId: callId, content, isError: !launched && call.status !== 'completed',
+              id, role: 'tool', source: { kind: 'tool', callId }, toolCallId: callId, content, isError: task ? ['failed', 'cancelled'].includes(task.status) : !launched && call.status !== 'completed',
             } }, 'append')
           }
           usedStep = true

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { open, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
@@ -7,6 +8,8 @@ import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock'
 import { acpAgentBrand } from '../../shared/acp-presets.js'
 import { watchNativeFiles } from '../history-watch.mjs'
 import { replayEntry } from './history-read.mjs'
+import { antigravityDiagnostic, antigravityError, antigravityOutcome } from './antigravity-outcome.mjs'
+import { antigravityLaunch, antigravityNotification, antigravityTasks } from './antigravity-tasks.mjs'
 import { antigravityAnswers, antigravityQuestions } from './antigravity-questions.mjs'
 
 /** 只解析本机 agy 的数据目录。CLI 自身的日志目录 cli_dir_name 不影响会话库。 */
@@ -48,11 +51,11 @@ function transcripts(home, sessionId) {
 }
 
 // IDLE 只描述当前推理循环。旧版摘要表可能没有 not_fully_idle，缺少该列时仍核对步数。
-function idleSummary(home, sessionId, stepCount) {
+function idleSummary(home, sessionId, stepCount, parent) {
   try {
     using db = new DatabaseSync(join(home, 'conversation_summaries.db'), { readOnly: true })
     const row = db.prepare('SELECT * FROM conversation_summaries WHERE conversation_id = ?').get(sessionId)
-    if (row?.step_count !== stepCount) return
+    if (!row || (parent ? row.parent_conversation_id !== parent : row.step_count !== stepCount)) return
     if (row.not_fully_idle || row.status === 'CASCADE_RUN_STATUS_RUNNING') return false
     if (row.status === 'CASCADE_RUN_STATUS_IDLE') return true
   } catch {
@@ -70,6 +73,8 @@ export function watchAntigravity(home, sessionId, refresh, signal) {
   function bind() {
     watcher?.abort()
     watcher = new AbortController()
+    const database = join(home, 'conversations', sessionId + '.db')
+    watchNativeFiles([database, database + '-wal'], () => schedule(false, true), watcher.signal)
     let targets = paths
     while (!watchNativeFiles(targets, schedule, watcher.signal, schedule)) {
       const parent = dirname(targets[0])
@@ -78,9 +83,11 @@ export function watchAntigravity(home, sessionId, refresh, signal) {
     }
   }
   let transcriptChanged = false
-  function schedule(changed = true) {
+  let databaseChanged = false
+  function schedule(changed = true, database = false) {
     if (signal.aborted) return
     transcriptChanged ||= changed
+    databaseChanged ||= database
     dirty = true
     if (timer || reading) return
     timer = setTimeout(async () => {
@@ -88,12 +95,13 @@ export function watchAntigravity(home, sessionId, refresh, signal) {
       reading = true
       dirty = false
       const changed = transcriptChanged
-      transcriptChanged = false
+      const database = databaseChanged
+      transcriptChanged = databaseChanged = false
       if (changed) bind()
       // 在途读取可能已取到旧文件的末尾。收到后续通知时再补读一次。
-      try { await refresh(changed) } catch { /* 保留上次完整快照，下一次通知继续。 */ }
+      try { await refresh(changed, database) } catch { /* 保留上次完整快照，下一次通知继续。 */ }
       reading = false
-      if (dirty) schedule()
+      if (dirty) schedule(false)
     }, 50)
   }
   bind()
@@ -114,21 +122,6 @@ function userText(content) {
   return content.slice(start.length, end).replace(/^\r?\n|\r?\n$/gu, '')
 }
 
-// 通知可能是超时提醒或子 Agent 消息。只认原任务自己发出的结束通知，不回显系统正文。
-function finishTask(content, tasks) {
-  const header = /^(?:[^\n]*\n\s*)?<SYSTEM_MESSAGE>\r?\n\[Message\] timestamp=\S+ sender=(\S+) priority=\S+ content=(.*)/.exec(content)
-  if (!header || !tasks.has(header[1])) return
-  const message = /^Task id "([^"]+)" (finished|was canceled) with result:$/.exec(header[2])
-  if (!message || message[1] !== header[1]) return
-  const [, id, outcome] = message
-  const task = tasks.get(id)
-  tasks.delete(id)
-  const exit = /\nDuration: [\dhms. ]+\r?\nCommand exited with code (-?\d+)\./.exec(content)
-  const status = outcome === 'was canceled' ? 'cancelled' : exit && exit[1] !== '0' ? 'failed' : 'completed'
-  return { sessionUpdate: 'tool_call_update', toolCallId: task.toolCallId, status,
-    rawOutput: exit?.[0].trim() ?? 'Task id "' + id + '" ' + outcome }
-}
-
 // transcript.jsonl 将复合参数编码成字符串，截断时只能保留上次确认的整份计划。
 function planItems(steps) {
   if (typeof steps === 'string') {
@@ -141,7 +134,8 @@ function planItems(steps) {
 
 /** 计划提交成功后再替换清单。后台命令的启动回执与任务退出分别落盘。 */
 function projectTool(row, state, sessionId, emit) {
-  const { update: { toolCallId, title, rawInput }, questions } = state.calls.shift()
+  const { update: call, questions } = state.calls.shift()
+  const { toolCallId, title, rawInput } = call
   const status = row.status === 'DONE' ? 'completed' : row.status === 'RUNNING' ? 'in_progress'
     : row.status === 'CANCELED' ? 'cancelled' : 'failed'
   const result = { sessionUpdate: 'tool_call_update', toolCallId, status, rawOutput: row.content ?? row.error }
@@ -153,15 +147,16 @@ function projectTool(row, state, sessionId, emit) {
       emit({ sessionUpdate: 'plan', entries: todos })
       return
     }
-  } else if (title === 'run_command' && status === 'in_progress') {
-    const id = /^(?:Created At: [^\n]+\n)?Tool is running as a background task with task id: (\S+)/.exec(row.content)?.[1]
-    if (id === sessionId + '/task-' + row.step_index) {
-      const command = rawInput?.CommandLine
-      state.background.set(id, { toolCallId, command: command || rawInput?.toolSummary })
+  }
+  const job = antigravityLaunch(sessionId, row, call)
+  if (job) {
+    state.jobs.set(job.id, { ...job, input: state.input })
+    if (job.kind === 'task') {
       result.title = 'bash'
-      result.rawInput = { command, description: rawInput?.toolSummary || command, run_in_background: true }
+      result.rawInput = { command: job.command, description: rawInput?.toolSummary || job.command, run_in_background: true }
     }
   }
+  if (job?.kind === 'child') result.rawOutput = { conversationId: job.id }
   const entry = emit(result)
   if (questions && status === 'completed') entry.answers = antigravityAnswers(questions, result.rawOutput)
 }
@@ -178,12 +173,12 @@ function compactArguments(args) {
 /** 只转换可展示的步骤。原生 USER_INPUT 的环境附录、系统提示和工具内嵌指令不作为用户消息。 */
 function projectStep(row, state, entries, sessionId, compact) {
   const { step_index: index, type, content, model } = row
-  const { calls, background } = state
+  const { calls, jobs } = state
   let time = row.created_at
   if (type === 'USER_INPUT' || type === 'PLANNER_RESPONSE') {
     // 下一条输入确认上一轮已结束。同轮模型继续回复则说明只是个别步骤取消。
-    if (type === 'USER_INPUT' && state.cancelled) entries.push(state.cancelled)
-    state.cancelled = undefined
+    if (type === 'USER_INPUT' && (state.cancelled || state.empty)) entries.push(state.cancelled ?? state.empty)
+    state.cancelled = state.empty = undefined
   }
   if (row.status === 'CANCELED' && (type === 'GENERIC' || type === 'PLANNER_RESPONSE')) {
     // agy 的 created_at 是步骤开始时间。只读原生工具回执头，不能从命令输出推断取消。
@@ -202,11 +197,25 @@ function projectStep(row, state, entries, sessionId, compact) {
     if (typeof value === 'string' && value) emit({ sessionUpdate, content: { type: 'text', text: value },
       messageId: String(index), ...(model && { _meta: { modelId: model } }) })
   }
+  if (type === 'ERROR_MESSAGE') {
+    const diagnostic = antigravityDiagnostic(row.error ?? content, true)
+    if (diagnostic) {
+      state.diagnostic = diagnostic
+      state.awaitingReply = diagnostic.kind === 'retry'
+      if (!state.awaitingReply) emit({ sessionUpdate: 'turn_completed', ...antigravityError(diagnostic.reason) })
+    }
+    return
+  }
+  if (type === 'USER_INPUT' || type === 'PLANNER_RESPONSE' || type === 'GENERIC') state.diagnostic = undefined
   if (type === 'USER_INPUT') {
     state.awaitingReply = true
+    state.waking = false
     state.input = String(index)
     calls.length = 0
-    text('user_message_chunk', userText(content ?? ''))
+    const input = userText(content ?? '')
+    state.inputText = input.trim()
+    state.expectAnswer = Boolean(input.trim()) && !input.trimStart().startsWith('/')
+    text('user_message_chunk', input)
     // 清空计划属于新轮次，不能让它的时间戳延长上一轮。
     if (state.hasPlan) {
       emit({ sessionUpdate: 'plan_removed', planId: 'plan' })
@@ -215,6 +224,12 @@ function projectStep(row, state, entries, sessionId, compact) {
   } else if (type === 'PLANNER_RESPONSE') {
     state.awaitingReply = Boolean(row.tool_calls?.length || row.status === 'RUNNING' || (row.status === 'DONE' && !content))
     text('agent_thought_chunk', row.thinking)
+    if (content?.trim() || row.media?.length) state.waking = false
+    if (content?.trim() || row.tool_calls?.length || row.media?.length) state.expectAnswer = false
+    if (state.expectAnswer && row.status === 'DONE' && !row.tool_calls?.length && !state.cancelled) {
+      state.awaitingReply = false
+      state.empty = replayEntry({ sessionUpdate: 'turn_completed', ...antigravityError('empty') }, time)
+    } else state.empty = undefined
     text('agent_message_chunk', content)
     // 同批工具的 GENERIC 步骤按调用顺序写入，可能在下一次文件通知里才有结果。
     calls.length = 0
@@ -233,12 +248,8 @@ function projectStep(row, state, entries, sessionId, compact) {
     state.awaitingReply = true
     if (calls.length) projectTool(row, state, sessionId, emit)
   } else if (type === 'SYSTEM_MESSAGE' && row.source === 'SYSTEM') {
-    const update = finishTask(content, background)
-    if (update) {
-      emit(update)
-      // 通知会唤醒模型。即使最后一条后台命令已经退出，仍需等下一次回复。
-      state.awaitingReply = true
-    }
+    // 任务退出后仍需等待主模型的下一次回复。
+    if (antigravityNotification(row, jobs, emit)) state.waking = state.awaitingReply = true
   }
   // 一次响应可同时产生文字和多个工具。计量只跟随原生步骤，不随展示条目复制。
   if (state.input != null && (type === 'PLANNER_RESPONSE' || type === 'CHECKPOINT')
@@ -255,20 +266,42 @@ function projectStep(row, state, entries, sessionId, compact) {
 /** 只在正文变化时重读文件，摘要单独更新时复用已经发布的步骤。 */
 export async function readAntigravityHistory(home, sessionId, previous, signal, changed = true) {
   const next = changed ? await readAntigravitySteps(home, sessionId, previous, signal) : previous
-  // 其他 agy 进程可能把同一步数的摘要改写成完全空闲。原生后台任务的生命周期优先。
-  if (!next?.stepCount || next.background.size) return next
-  const idle = idleSummary(home, sessionId, next.stepCount)
-  const status = idle == null ? next.status : idle ? 'idle' : 'running'
-  if (next === previous && status === next.status) return next
-  // 摘要可被后来的运行信号纠正。临时补出的结束事件不写入下一次增量解析的前缀。
+  if (!next?.stepCount) return next
+  // 子智能体既可能主动发消息，也可能由服务代发 idle 通知。普通消息还须有同一父会话的空闲记录。
+  let jobs = next.jobs
+  for (const job of jobs.values()) {
+    if (job.kind !== 'child' || job.result || job.wake == null || !idleSummary(home, job.id, undefined, sessionId)) continue
+    if (jobs === next.jobs) jobs = new Map(jobs)
+    jobs.set(job.id, { ...job, result: { status: 'completed' } })
+  }
+  const tasks = jobs === next.jobs ? next.tasks : antigravityTasks(jobs)
+  // 执行器失败时 1.5 可能只在步骤库写 ERROR_MESSAGE。只接纳紧接当前日志的本轮错误。
+  const outcome = next.awaitingReply && next.inputText && !next.cancelled
+    ? antigravityOutcome(home, sessionId, { index: Number(next.input) - 1 }, [next.inputText]) : undefined
+  const diagnostic = outcome?.step === next.stepCount ? outcome.diagnostic : next.diagnostic
+  const idle = !tasks.length && idleSummary(home, sessionId, next.stepCount)
+  const active = tasks.length || diagnostic?.kind === 'retry' || (diagnostic?.kind !== 'failure'
+    && ((next.waking && !next.cancelled) || (idle == null ? next.awaitingReply : !idle)))
+  const status = active ? 'running' : 'idle'
+  // 只有摘要确认的结束仍可撤回。不能把临时条目写进下一次增量的前缀。
   const openLog = next.openLog ?? next.log
-  if (status === 'idle' && next.cancelled) return { ...next, status, openLog, log: openLog.concat(next.cancelled) }
-  return status === next.status ? next : { ...next, status, log: openLog }
+  let end = next.cancelled ?? next.empty
+  if (diagnostic?.kind === 'failure' && diagnostic !== next.diagnostic) {
+    end = replayEntry({ sessionUpdate: 'turn_completed', ...antigravityError(diagnostic.reason) }, openLog.at(-1)?.time)
+  }
+  const progress = active ? diagnostic ?? (tasks.length ? { kind: 'background' } : next.waking ? { kind: 'finishing' } : undefined) : undefined
+  const ending = !active && end
+  if (next === previous && next.status === status && jobs === next.jobs
+    && isDeepStrictEqual(progress, next.progress)
+    && Boolean(ending) === (next.log !== openLog)
+    && (!ending || ending.update.error === next.log.at(-1)?.update?.error)) return next
+  const log = ending ? openLog.concat(ending) : openLog
+  return { ...next, jobs, tasks, status, log, openLog, progress }
 }
 
 /** agy 会原地重写已落盘步骤，即使 inode 不变且文件变长也不能只看尾行。
  * 校验已提交字节的摘要后只解析新增完整行，沿用旧条目对象以便订阅只发送增量。 */
-export async function readAntigravitySteps(home, sessionId, previous, signal) {
+async function readAntigravitySteps(home, sessionId, previous, signal) {
   let data
   let compact = false
   for (const path of transcripts(home, sessionId)) {
@@ -288,10 +321,11 @@ export async function readAntigravitySteps(home, sessionId, previous, signal) {
   if (append && end === offset) return previous
   if (!append) hash = createHash('sha256')
   const extra = data.subarray(append ? offset : 0, end)
-  const state = append ? { calls: previous.calls.slice(), background: new Map(previous.background),
-    input: previous.input, measurements: new Map(previous.measurements),
-    awaitingReply: previous.awaitingReply, hasPlan: previous.hasPlan, cancelled: previous.cancelled }
-    : { calls: [], background: new Map(), measurements: new Map() }
+  const state = append ? { calls: previous.calls.slice(), jobs: new Map(previous.jobs),
+    input: previous.input, inputText: previous.inputText, expectAnswer: previous.expectAnswer, diagnostic: previous.diagnostic, empty: previous.empty,
+    measurements: new Map(previous.measurements),
+    waking: previous.waking, awaitingReply: previous.awaitingReply, hasPlan: previous.hasPlan, cancelled: previous.cancelled }
+    : { calls: [], jobs: new Map(), measurements: new Map() }
   const entries = []
   let stepCount
   for (const line of extra.toString('utf8').split('\n')) {
@@ -302,7 +336,7 @@ export async function readAntigravitySteps(home, sessionId, previous, signal) {
   }
   const prefix = previous?.openLog ?? previous?.log
   const log = append ? entries.length ? prefix.concat(entries) : prefix : entries
-  const tasks = Array.from(state.background, ([id, { command }]) => ({ kind: 'task', id, command, canStop: false }))
+  const tasks = antigravityTasks(state.jobs)
   const status = state.awaitingReply || tasks.length ? 'running' : 'idle'
   return { ...state, offset: end, digest: hash.update(extra).digest(), log, tasks, status, stepCount,
     info: log.length ? { updatedAt: new Date(log.at(-1).time).toISOString() } : undefined }

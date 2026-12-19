@@ -165,6 +165,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     publishInput(next => {
       next.blank &&= !entries.length
       next.acpManagement = snapshot.acpManagement
+      next.agyProgress = snapshot.agyProgress
       next.acpCapabilities = snapshot.capabilities
       next.commands = snapshot.commands ?? []
       next.goal = projected.goal

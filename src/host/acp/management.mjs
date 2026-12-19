@@ -9,7 +9,13 @@ import { AcpHostError } from './transport.mjs'
 
 /** 只发布可用于当前会话的入口和任务状态，真实查询仍由当前连接执行。 */
 export function acpManagement(capabilities = {}, log = [], attached = true, observedTasks = []) {
-  return { grok: Boolean(capabilities.grok), attached, tasks: attached ? liveTasks(capabilities, log) : observedTasks }
+  const tasks = attached ? liveTasks(capabilities, log) : observedTasks
+  if (attached && capabilities.antigravity) {
+    for (const task of observedTasks) {
+      if (!tasks.some(item => item.kind === task.kind && item.id === task.id)) tasks.push(task)
+    }
+  }
+  return { grok: Boolean(capabilities.grok), attached, tasks }
 }
 
 function invalid() {
