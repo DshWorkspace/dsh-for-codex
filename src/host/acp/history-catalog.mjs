@@ -1,4 +1,3 @@
-import { acpHistoryTurns } from '../../shared/acp-history.js'
 import { acpMessageText } from '../../shared/acp-messages.js'
 import { turnMessages } from './history-read.mjs'
 import { AcpHostError } from './errors.mjs'
@@ -45,17 +44,8 @@ export async function listHistory(transport, cwd, signal) {
 function loadedMessages(log) {
   if (!log?.length) return []
   const messages = []
-  const turns = acpHistoryTurns(log)
-  const backgroundTools = new Map()
-  // 旧记录可能从助手消息开始。保留这段前缀，每遇到根输入就重置消息身份。
-  let from = 0
-  for (let index = 0; index <= turns.length; index++) {
-    const end = turns[index]?.start ?? log.length
-    if (from === end) continue
-    for (const item of turnMessages(log, from, end, backgroundTools)) {
-      if (item.kind !== 'tool') messages.push(acpMessageText(item.blocks))
-    }
-    from = end
+  for (const item of turnMessages(log)) {
+    if (item.kind !== 'tool') messages.push(acpMessageText(item.blocks))
   }
   return messages
 }

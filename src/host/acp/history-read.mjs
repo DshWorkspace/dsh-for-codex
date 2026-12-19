@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
-import { acpContentParts, acpMessageText, acpStandaloneItem, mergeAcpMessage, mergeAcpTool } from '../../shared/acp-messages.js'
+import { acpHistoryTurns } from '../../shared/acp-history.js'
+import { acpContentParts, acpMessageText, acpStandaloneItem, acpSubagentId, collectAcpSteers,
+  mergeAcpMessage, mergeAcpTool } from '../../shared/acp-messages.js'
 import { AcpHostError } from './errors.mjs'
 import { grokRequest } from './extensions.mjs'
 
@@ -10,36 +12,53 @@ export function replayEntry(update, timestamp) {
 
 /**
  * 搜索和 agy 调用关联只取根轮次正文。沿用聊天的分片归并，不解码附件或构造工具卡片。
- * 保留工具调用的位置，防止无 ID 的前后两段回复被拼成一条。
+ * 全文检索跨轮记住后台调用、插话和子会话。agy 已确定单轮范围时只读该段，不重扫历史。
  */
-export function turnMessages(log, from, end, backgroundTools = new Map()) {
-  const messages = new Map()
-  const tools = new Map()
-  const items = []
-  const sent = log[from]?.kind === 'prompt' && log[from].requestId !== undefined
-  for (let position = from; position < end; position++) {
-    const entry = log[position]
-    const { update } = entry
-    if (update?.childSessionId) continue
-    const kind = update?.sessionUpdate
-    if (entry.kind === 'prompt' || entry.kind === 'steer') {
-      items.push({ kind: 'user', blocks: [{ type: 'text', text: acpMessageText(entry.content ?? []) }] })
-    } else if (kind === 'interjection' && update.text) {
-      items.push({ kind: 'user', blocks: [{ type: 'text', text: update.text }] })
-    } else if (kind === 'tool_call' || kind === 'tool_call_update') {
-      mergeAcpTool(items, tools, entry, backgroundTools)
-    } else if (kind === 'agent_thought_chunk' || kind === 'agent_thought') {
-      // 独立推理占用消息位置，推理内容不进入检索。
-      mergeAcpMessage(items, messages, entry, position, [])
-    } else if (kind === 'agent_message_chunk' || kind === 'agent_message'
-      || (kind === 'user_message_chunk' || kind === 'user_message') && (entry.replay || !sent)) {
-      mergeAcpMessage(items, messages, entry, position, acpContentParts(entry))
-    } else {
-      const standalone = acpStandaloneItem(entry, position)
-      if (standalone) items.push(standalone)
+export function* turnMessages(log, from, end = log.length) {
+  const turns = from === undefined ? acpHistoryTurns(log) : []
+  const sent = new Set()
+  collectAcpSteers(sent, log, from ?? 0, end)
+  const children = new Set()
+  const backgroundTools = new Map()
+  // 旧记录可能从助手消息开始。保留这段前缀，每遇到根输入就重置本轮消息和调用身份。
+  let start = from ?? 0
+  for (let index = 0; index <= turns.length; index++) {
+    const limit = turns[index]?.start ?? end
+    if (start === limit) continue
+    const messages = new Map()
+    const tools = new Map()
+    const items = []
+    const promptSent = log[start].kind === 'prompt' && log[start].requestId !== undefined
+    for (let position = start; position < limit; position++) {
+      const entry = log[position]
+      const { update } = entry
+      if (update?.childSessionId) continue
+      const kind = update?.sessionUpdate
+      if (entry.kind === 'prompt' || entry.kind === 'steer') {
+        items.push({ kind: 'user', blocks: [{ type: 'text', text: acpMessageText(entry.content ?? []) }] })
+      } else if (kind === 'tool_call' || kind === 'tool_call_update') {
+        mergeAcpTool(items, tools, entry, backgroundTools)
+      } else if (kind === 'agent_thought_chunk' || kind === 'agent_thought') {
+        // 独立推理占用消息位置，推理内容不进入检索。
+        mergeAcpMessage(items, messages, entry, position, [])
+      } else if (kind === 'agent_message_chunk' || kind === 'agent_message'
+        || (kind === 'user_message_chunk' || kind === 'user_message') && (entry.replay || !promptSent)) {
+        mergeAcpMessage(items, messages, entry, position, acpContentParts(entry))
+      } else {
+        const standalone = acpStandaloneItem(entry, position, sent)
+        if (standalone) items.push(standalone)
+        const id = acpSubagentId(update)
+        if (id && !children.has(id)) {
+          children.add(id)
+          items.push({ kind: 'subagent' })
+        }
+      }
     }
+    for (const item of items) {
+      if (item.kind === 'user' || item.kind === 'tool' || item.answerPosition != null) yield item
+    }
+    start = limit
   }
-  return items.filter(item => item.kind === 'user' || item.kind === 'tool' || item.answerPosition != null)
 }
 
 /** 通知先入暂存区。取消、失败以及无效游标恢复都不能污染上一份成功的历史。 */

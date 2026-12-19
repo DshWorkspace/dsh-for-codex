@@ -1264,6 +1264,49 @@ test('跨轮结束的后台调用只更新原位置，不切断当前轮次的�
   assert.equal(log[1].update.status, 'in_progress')
 })
 
+test('ACP 检索按原生 ID 排除插话回显，只在子智能体首次出现时分隔正文', async () => {
+  const f = fixture({ v2: true }, assert.fail)
+  const echo = { kind: 'update', update: { sessionUpdate: 'interjection', interjectionId: 's', text: '插话回显' } }
+  const steer = { kind: 'steer', requestId: 's', content: [{ type: 'text', text: '插话原稿' }] }
+  const answer = text => ({ kind: 'update', update: chunk('agent', text) })
+  const log = [
+    { kind: 'prompt', requestId: 'a', content: [{ type: 'text', text: '开始' }] },
+    answer('工具前'), { kind: 'update', update: { sessionUpdate: 'subagent_spawned', subagentSessionId: 'kid' } },
+    answer('工具后'), echo, answer('续写'), steer,
+    { kind: 'prompt', requestId: 'b', content: [{ type: 'text', text: '继续' }] },
+    answer('下一'), { kind: 'update', update: { sessionUpdate: 'subagent_finished', subagent_id: 'kid', result: '内部结果' } },
+    answer('步'), { kind: 'update', update: { sessionUpdate: 'interjection', interjectionId: 'other', text: '外部插话' } },
+  ]
+  f.record.applyHistory(f.transport, log)
+  const entries = projectAcpEvents(log, 'idle', 'test')
+  for (const [query, count] of [['工具前工具后', 0], ['工具后续写', 1], ['插话回显', 0], ['插话原稿', 1],
+    ['下一步', 1], ['内部结果', 0], ['外部插话', 1]]) {
+    assert.equal(searchAcpMessages(entries, query).data.length, count, query)
+    assert.equal((await f.act('search', { query })).items.length, count, query)
+  }
+})
+
+test('没有消息 ID 的推理和正文共享助手节点，完整消息只替换同类预览', async () => {
+  const f = fixture({ v2: true }, assert.fail)
+  const full = (sessionUpdate, text) => ({ sessionUpdate, content: [{ type: 'text', text }] })
+  const log = [chunk('user', '问题'),
+    { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '推理预览' } },
+    chunk('agent', '回答预览'), full('agent_message', '回答正文'), full('agent_thought', '完整推理'),
+  ].map((update, time) => ({ kind: 'update', time, update, replay: true }))
+  f.record.applyHistory(f.transport, log)
+  const expected = [{ type: 'reasoning', text: '完整推理' }, { type: 'text', text: '回答正文' }]
+  const entries = projectAcpEvents(log, 'idle', 'test')
+  assert.deepEqual(entries.filter(row => row.event.type === 'assistant/message').map(row => row.event.data.message.content), [expected])
+  const project = createAcpEventProjector('test')
+  const turns = acpHistoryTurns(log)
+  const preview = project(log.slice(0, 3), 0, 'running', new Map(), turns)
+  assert.deepEqual(project(log, 3, 'idle', new Map(), turns), entries)
+  assert.deepEqual(preview.find(row => row.event.type === 'assistant/message').event.data.message.content.map(item => item.text),
+    ['推理预览', '回答预览'])
+  assert.deepEqual((await f.act('search', { query: '回答正文' })).items.map(item => item.snippet), ['回答正文'])
+  for (const query of ['完整推理', '预览']) assert.deepEqual((await f.act('search', { query })).items, [])
+})
+
 test('v2 完整消息覆盖增量内容，保留用户附件和精确的助手消息锚点', () => {
   const file = { type: 'resource_link', uri: 'file:///workspace/ref', name: 'ref' }
   const log = [chunk('user', 'partial', 'u'), {

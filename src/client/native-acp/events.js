@@ -3,7 +3,8 @@ import { parseAcpTool, projectAcpTool } from './tools.js'
 import { projectFileLinks } from '../native-chat/file-links.js'
 import { createTurnEmitter } from '../native-chat/conversation-events.js'
 import { questionMarkdown } from '../native-chat/questions.js'
-import { acpStandaloneItem, appendAcpText, mergeAcpMessage, mergeAcpTool } from '../../shared/acp-messages.js'
+import { acpStandaloneItem, acpSubagentId, appendAcpText, collectAcpSteers,
+  mergeAcpMessage, mergeAcpTool } from '../../shared/acp-messages.js'
 import { acpHistoryTurns, acpTurnEnded } from '../../shared/acp-history.js'
 
 function reasonOf({ stopReason, error, errorCode }) {
@@ -85,7 +86,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
       changedItem(items.at(-1))
       appendAcpText(items.at(-1).blocks, type, text)
     }
-    for (let i = from; i < log.length; i++) if (log[i].kind === 'steer') sent.add(log[i].requestId)
+    collectAcpSteers(sent, log, from)
     for (let position = from; position < log.length; position++) {
       const entry = log[position]
       const { time, update } = entry
@@ -134,10 +135,30 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
         const missing = changed.filter(path => !shown.has(path))
         if (missing.length) textItem('assistant', time, 'text', '\n\n' + missing.map(path => '- ' + path).join('\n'))
       }
-      const standalone = acpStandaloneItem(entry, position)
+      const standalone = acpStandaloneItem(entry, position, sent)
       if (standalone) {
         const current = turn ?? open(time)
         current.items.push(standalone)
+        continue
+      }
+      const childId = acpSubagentId(update)
+      if (childId) {
+        let child = children.get(childId)
+        if (!child) {
+          child = { kind: 'tool', time, call: { toolCallId: 'subagent:' + childId, rawOutput: '', rawInput: { sessionId: childId } } }
+          children.set(childId, child)
+          const current = turn ?? open(time)
+          child.turnIndex = turns.length - 1
+          current.items.push(child)
+        }
+        changedItem(child)
+        child.updatedAt = time
+        child.call.title = update.title ?? update.description ?? update.name ?? child.call.title ?? 'Agent'
+        const state = update.state?.state ?? update.state
+        if (kind === 'subagent_finished' || ['idle', 'completed', 'failed', 'cancelled'].includes(state)) {
+          child.call.status = state === 'failed' ? 'failed' : 'completed'
+          if (!child.call.rawOutput) child.call.rawOutput = update.result ?? update.summary ?? state
+        }
         continue
       }
       switch (kind) {
@@ -149,36 +170,6 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
         case 'terminal_output_chunk': {
           const terminal = observeTerminal(terminals, update)
           if (terminal?.firstTool) changedItem(terminal.firstTool)
-          break
-        }
-        case 'interjection':
-          if (!sent.has(update.interjectionId) && update.text) {
-            const current = turn ?? open(time)
-            current.items.push({ kind: 'user', time, position, steer: true, blocks: [{ type: 'text', text: update.text }] })
-          }
-          break
-        case 'subagent_update':
-        case 'subagent_spawned':
-        case 'subagent_finished':
-        case 'subagent_state_update': {
-          const id = update.subagentSessionId ?? update.subagent_id ?? update.sessionId
-          if (!id) break
-          let child = children.get(id)
-          if (!child) {
-            child = { kind: 'tool', time, call: { toolCallId: 'subagent:' + id, rawOutput: '', rawInput: { sessionId: id } } }
-            children.set(id, child)
-            const current = turn ?? open(time)
-            child.turnIndex = turns.length - 1
-            current.items.push(child)
-          }
-          changedItem(child)
-          child.updatedAt = time
-          child.call.title = update.title ?? update.description ?? update.name ?? child.call.title ?? 'Agent'
-          const state = update.state?.state ?? update.state
-          if (kind === 'subagent_finished' || ['idle', 'completed', 'failed', 'cancelled'].includes(state)) {
-            child.call.status = state === 'failed' ? 'failed' : 'completed'
-            if (!child.call.rawOutput) child.call.rawOutput = update.result ?? update.summary ?? state
-          }
           break
         }
         case 'notice':
