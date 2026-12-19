@@ -256,11 +256,29 @@ test('同版本覆盖安装后复用 Host 模块，重连时按新的服务代�
   }
   const old = await attach()
   assert.equal(await attach(), old)
-  await appendFile(join(dir, 'src/host/acp/session.mjs'), '\nexport const revision = 2\n')
+  // 实际运行的审批转换在 acp 目录之外。只更新它也应替换旧实例。
+  await appendFile(join(dir, 'src/host/mcp-elicitation.mjs'), '\nexport const revision = 2\n')
   const updated = await attach()
   assert.notEqual(updated, old)
   await assertProcessExited(old)
   assert.equal(await attach(), updated)
+  await appendFile(join(dir, 'src/host/acp/session.mjs'), '\nexport const revision = 2\n')
+  assert.notEqual(await attach(), updated)
+  await assertProcessExited(updated)
+})
+
+test('安装包在同版本替换 Markdown 导出模块时更新握手摘要', async t => {
+  const { profile } = await fixture(t)
+  const protocol = join(profile.dir, 'src/host/acp/service-protocol.mjs')
+  await cp('src/host/acp/service-protocol.mjs', protocol)
+  await cp('package.json', join(profile.dir, 'package.json'))
+  await mkdir(join(profile.dir, 'dist'))
+  const file = join(profile.dir, 'dist/session-markdown.mjs')
+  await writeFile(file, 'export const revision = 1')
+  const { serviceBuild } = await import(pathToFileURL(protocol))
+  const previous = await serviceBuild()
+  await writeFile(file, 'export const revision = 2')
+  assert.notEqual(await serviceBuild(), previous)
 })
 
 test('只有旧服务安全空闲时才换代，服务意外退出后不重放写入', options, async t => {

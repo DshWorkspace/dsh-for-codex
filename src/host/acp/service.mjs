@@ -1,5 +1,4 @@
 import { createRequire } from 'node:module'
-import { existsSync } from 'node:fs'
 import { lstat, readFile, unlink } from 'node:fs/promises'
 import { createSecureServer } from 'node:http2'
 import { createInterface } from 'node:readline'
@@ -7,7 +6,7 @@ import { pipeline } from 'node:stream/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { openAcpSettings } from '../acp-settings.mjs'
 import { createAcpRuntime } from './routes.mjs'
-import { identity, protocol, serviceBuild, serviceLocation, transportOptions } from './service-protocol.mjs'
+import { identity, markdownModule, protocol, serviceBuild, serviceLocation, transportOptions } from './service-protocol.mjs'
 import { AcpHostError, publicAcpError } from './transport.mjs'
 
 // 独立进程没有插件加载器。通过 DSH 提供的安装位置复用宿主及 Web 组合自带的同版模块。
@@ -19,9 +18,7 @@ const reference = host('@deepseek-ai/dsh-session-reference')
 const web = createRequire(host.resolve('@deepseek-ai/dsh-web-app'))
 const { formatSessionMarkdown } = web('@deepseek-ai/dsh-session-log-export')
 
-// 源码测试可直接加载投影，安装包使用构建时已合并客户端依赖的模块。
-const { formatAcpMarkdown } = await import(existsSync(new URL('../../client/', import.meta.url))
-  ? '../session-markdown.mjs' : '../../../dist/session-markdown.mjs')
+const { formatAcpMarkdown } = await import(markdownModule.href)
 const referenceTools = { ...reference, render: (snapshot, agentId, context) =>
   formatAcpMarkdown(snapshot, agentId, formatSessionMarkdown, context) }
 
