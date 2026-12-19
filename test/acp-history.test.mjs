@@ -1363,6 +1363,82 @@ test('最后一个观察者离开才关闭，短暂重连撤销关闭，再次�
   assert.deepEqual(f.calls.map(([method]) => method), ['session/prompt', '_session/batch_get', 'session/close', '_session/read'])
 })
 
+test('空闲核对短暂失败或延迟落盘、关闭短暂失败时退避重试，每次复查落盘状态', async t => {
+  const advance = idleClock(t)
+  let checks = 0, closes = 0
+  const f = fixture(readable, method => {
+    if (method === 'session/prompt') return { stopReason: 'end_turn' }
+    if (method === '_session/batch_get') {
+      if (++checks === 1) throw new Error('offline')
+      return { sessions: checks === 2 ? [] : [info] }
+    }
+    if (method === 'session/close' && ++closes === 1) throw new Error('busy')
+    return {}
+  })
+  f.record.useNewSession(f.transport, {}, readable)
+  await f.history.use(f.record, t.signal, () => f.record.prompt('first', prompt))
+  for (const [index, delay] of [5000, 10000, 20000, 40000].entries()) {
+    await advance(delay - 1)
+    assert.equal(checks, index)
+    await advance(1)
+    assert.equal(checks, index + 1)
+    assert.equal(closes, Math.max(0, index - 1))
+  }
+  assert.equal(f.record.transport, undefined)
+  assert.equal(f.record.receipt('first', prompt), true)
+})
+
+test('重复关闭失败不会无限轮询，复访取消重试，后续写入不受失败影响', async t => {
+  const advance = idleClock(t)
+  let closes = 0
+  const f = fixture(readable, method => {
+    if (method === 'session/prompt') return { stopReason: 'end_turn' }
+    if (method === '_session/batch_get') return { sessions: [info] }
+    if (method === 'session/close' && ++closes < 6) throw new Error('busy')
+    return {}
+  })
+  f.record.useNewSession(f.transport, {}, readable)
+  const send = id => f.history.use(f.record, t.signal, () => f.record.prompt(id, prompt))
+  await send('a')
+  await advance()
+  const view = new AbortController()
+  await f.history.watch(f.record, view.signal)
+  await advance(60000)
+  assert.equal(closes, 1)
+  view.abort()
+  for (let i = 0; i < 8; i++) await advance(120000)
+  assert.equal(closes, 5)
+  assert.equal(f.record.transport, f.transport)
+  await send('b')
+  await advance()
+  assert.equal(f.record.transport, undefined)
+})
+
+test('关闭期间复访又取消，迟到的失败仍允许无人查看的会话继续释放', async t => {
+  const advance = idleClock(t)
+  const closing = Promise.withResolvers()
+  let attempts = 0
+  const f = fixture(readable, method => {
+    if (method === 'session/prompt') return { stopReason: 'end_turn' }
+    if (method === '_session/batch_get') return { sessions: [info] }
+    if (method === 'session/close' && ++attempts === 1) return closing.promise
+    return {}
+  })
+  f.record.useNewSession(f.transport, {}, readable)
+  await f.history.use(f.record, t.signal, () => f.record.prompt('first', prompt))
+  await advance()
+  const view = new AbortController()
+  const opening = f.history.watch(f.record, view.signal)
+  await advance(0)
+  view.abort()
+  await assert.rejects(opening, { name: 'AbortError' })
+  closing.reject(new Error('offline'))
+  await advance(0)
+  await advance()
+  assert.equal(attempts, 2)
+  assert.equal(f.record.transport, undefined)
+})
+
 test('暂停队列、审批及已公布的后台任务都阻止释放，未落盘前不关闭', async t => {
   const advance = idleClock(t)
   const done = Promise.withResolvers()

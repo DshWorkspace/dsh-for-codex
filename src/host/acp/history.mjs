@@ -9,6 +9,7 @@ import { waitForRead } from '../../shared/wait-for-read.js'
 
 const actions = new Set(['search', 'hasPrompts', 'rename', 'archive', 'unarchive', 'delete', 'fork', 'rewind'])
 const recentLimit = 16
+const idleDelays = [5000, 10000, 20000, 40000]
 
 /** 每个来源独立保管游标、目录及待提交的重放。只读查阅不启动会话写进程。 */
 export function createAcpHistory({ records, discovered, session, connect, write, ownerSignal }) {
@@ -66,7 +67,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
   async function stored(record, transport, log) {
     if (log.some(entry => entry.replay && !entry.update?.childSessionId
       && ['user_message', 'user_message_chunk'].includes(entry.update?.sessionUpdate))) return true
-    if (!log.some(entry => entry.kind === 'prompt')) return false
+    if (!log.some(entry => entry.kind === 'prompt')) return
     const { sessionId, cwd } = record.info
     const { air, sessionCapabilities } = record.capabilities
     let rows
@@ -88,7 +89,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
       || observers.has(record) || users.has(record) || writing.has(record) || releases.has(record)
       || closing.has(record) || records.get(record.info.sessionId) !== record) return
 
-    let timer
+    let timer, checking = false
     const stop = record.subscribe(schedule)
     function cancel() {
       clearTimeout(timer)
@@ -103,8 +104,20 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         keepRecent(record)
         return
       }
-      if (record.busy) return
-      timer = setTimeout(() => { void closeIdle().catch(() => {}) }, 5000)
+      if (!record.busy && !checking) wait(0)
+    }
+    function wait(attempt) {
+      timer = setTimeout(async () => {
+        if (transport.signal.aborted || ownerSignal.aborted) return cancel()
+        const revision = record.revision
+        checking = true
+        // 核对和关闭串行执行。临时失败或列表暂未更新时有限重试，每次重新确认写入者。
+        const released = await closeIdle().catch(error => error?.status === 409 ? undefined : false)
+        checking = false
+        if (releases.get(record) !== cancel) return
+        if (record.revision !== revision) schedule()
+        else if (released === false && attempt + 1 < idleDelays.length) wait(attempt + 1)
+      }, idleDelays[attempt])
       timer.unref()
     }
     async function closeIdle() {
@@ -118,11 +131,11 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         keepRecent(record)
         return
       }
-      if (!await stored(record, transport, log)) return
+      const persisted = await stored(record, transport, log)
+      if (!persisted) return persisted
       await checkWriter(transport, record)
       // 落盘核对期间重新进入的页面或写操作会撤销本次释放。已发出的 close 则必须等响应。
       if (releases.get(record) !== cancel || transport.signal.aborted || record.snapshot.revision !== revision) return
-      cancel()
       const task = transport.agent.request('session/close', { sessionId: record.info.sessionId }).then(() => {
         if (transport.signal.aborted || record.transport !== transport) return
         snapshots.delete(record)
@@ -130,9 +143,14 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         record.detach(transport)
       }).catch(() => {
         // 关闭被 Agent 拒绝时保留原绑定，不让后台回收失败连带拒绝新视图和输入。
-      }).finally(() => { closing.delete(record); keepRecent(record) })
+        return false
+      }).finally(() => {
+        closing.delete(record)
+        // 关闭中短暂复访又离开时，旧观察已取消，新观察的释放曾被 closing 阻止。
+        if (!releases.has(record)) releaseWhenIdle(record)
+      })
       closing.set(record, task)
-      await task
+      return task
     }
     releases.set(record, cancel)
     schedule()
