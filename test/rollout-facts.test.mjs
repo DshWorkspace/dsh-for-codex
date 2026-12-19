@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { appendFile, mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, open, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
+import { zstdCompressSync } from 'node:zlib'
 import { estimateMessage, estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import { createRolloutFacts } from '../src/host/rollout-facts.mjs'
 
@@ -421,6 +422,68 @@ test('累计用量按轮拆分，重复快照、迟到计时和回退只推送�
   })
   await writeFile(path, event('task_started', { turn_id: 'other' }))
   assert.deepEqual(await read(), { tokenUsage: null, contextPressure: null, turnStats: { a: null } })
+})
+
+test('压缩历史沿用逐次和累计用量，续聊优先读取普通日志并继续增量更新', async t => {
+  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'usage-zstd-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'native.jsonl')
+  const row = (type, payload) => JSON.stringify({ type, payload }) + '\n'
+  const start = turn_id => row('event_msg', { type: 'task_started', turn_id })
+  const usage = { input_tokens: 120, cached_input_tokens: 70, output_tokens: 30, total_tokens: 150 }
+  const first = start('a') + row('token_usage_record', {
+    turn_id: 'a', response_id: 'response', usage, turn_token_usage: usage, thread_token_usage: usage,
+  })
+  const snapshot = total => row('event_msg', { type: 'token_count', info: { total_token_usage: total } })
+  await writeFile(path + '.zst', zstdCompressSync(first))
+  const facts = createRolloutFacts(path, t.signal)
+  const read = () => facts.read({ changesOnly: true })
+  const saved = await read()
+  assert.equal(saved?.tokenUsage.totalTokens, 150)
+  assert.equal(saved.turnStats.a.calls, 1)
+  assert.equal(saved.turnModelCalls.a[0].usage.cacheReadTokens, 70)
+  assert.deepEqual(await createRolloutFacts(path + '.zst', t.signal).read(), saved)
+  assert.equal(await read(), null)
+  assert.deepEqual(await readdir(dir), ['native.jsonl.zst'])
+
+  // 同一文件重压后即使更大也不能从旧压缩位置续读。无轮次 ID 的早期日志只保留会话用量。
+  await writeFile(path + '.zst', zstdCompressSync(snapshot(usage) + row('response_item', { type: 'message',
+    role: 'user', content: [{ type: 'input_text', text: '旧版历史' }] })))
+  const old = await read()
+  assert.deepEqual(old.turnModelCalls, { a: null })
+  assert.deepEqual(old.turnStats, { a: null })
+  assert.deepEqual((await createRolloutFacts(path, t.signal).read()).tokenUsage, saved.tokenUsage)
+
+  await writeFile(path, first + snapshot(usage) + start('b'))
+  assert.equal((await read()).turnStats.a.calls, 1)
+  await appendFile(path, snapshot({ ...usage, input_tokens: 200, total_tokens: 230 }))
+  const delta = await read()
+  assert.equal(delta.tokenUsage.totalTokens, 230)
+  assert.deepEqual(Object.keys(delta.turnStats), ['b'])
+  assert.equal(delta.turnStats.b.usage.totalTokens, 80)
+})
+
+test('截断的压缩日志不发布部分统计或留下图片引用，补全后可以重读', async t => {
+  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'broken-zstd-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'native.jsonl.zst')
+  const images = new Map()
+  const facts = createRolloutFacts(path, t.signal, 'thread', images)
+  const event = (type, fields) => JSON.stringify({ type: 'event_msg', payload: { type, turn_id: 'a', ...fields } }) + '\n'
+  const log = zstdCompressSync(event('task_started') + event('token_count', { info: {
+    total_token_usage: { input_tokens: 10, cached_input_tokens: 5, output_tokens: 1 },
+  } }) + event('item_completed', { item: {
+    type: 'Extension', kind: 'image_gen.generation', status: 'completed', id: 'image', result: 'AA==',
+  } }) + event('ignored', { text: 'x'.repeat(300_000) }) + event('task_complete', { duration_ms: 50 }))
+  await writeFile(path, log.subarray(0, -1))
+  assert.equal(await facts.read(), null)
+  assert.equal(images.size, 0)
+  assert.equal(await facts.read(), null)
+  await appendFile(path, log.subarray(-1))
+  const restored = await facts.read()
+  assert.equal(restored?.tokenUsage.totalTokens, 11)
+  assert.equal(restored.turnStats.a.durationMs, 50)
+  assert.equal(images.size, 1)
 })
 
 test('读取文件状态期间取消 rollout 扫描会安全结束', async t => {

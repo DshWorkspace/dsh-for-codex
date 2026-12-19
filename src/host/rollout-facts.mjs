@@ -1,4 +1,3 @@
-import { open } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { isDeepStrictEqual } from 'node:util'
@@ -6,6 +5,7 @@ import { permissionOf } from '../shared/permissions.js'
 import { planModeOf } from '../shared/plan-mode.js'
 import { goalCommandObjective } from '../shared/user-input.js'
 import { goalCompletion } from '../shared/goal-completion.js'
+import { openRollout } from './rollout-file.mjs'
 import { recordResponseUsage, recordTokenUsage, recordTurnTiming } from './rollout-usage.mjs'
 import { completeModelExecution, recordCompaction, recordContextSize, recordModelOutput, recordModelUsage,
   recordOutputMeasurement } from './rollout-model-calls.mjs'
@@ -488,13 +488,14 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
 
   async function scan(filePath, changesOnly) {
     signal.throwIfAborted()
-    const file = await open(filePath, 'r')
+    const { file, compressed, read } = await openRollout(filePath, signal)
     try {
-      const { size, dev, ino } = await file.stat()
-      // 连接可能在等待文件状态时关闭。用已取消的信号创建读流会提前触发流错误。
+      const { size, dev, ino, mtimeMs } = await file.stat()
       signal.throwIfAborted()
-      const current = `${dev}:${ino}`
-      if (identity !== current || size < offset) {
+      // 压缩文件没有可续读的 JSONL 偏移。只在版本变化时重新解压，未变化时仍能补发周额度系数。
+      const current = compressed ? `${dev}:${ino}:${size}:${mtimeMs}` : `${dev}:${ino}`
+      const replaced = identity !== current || size < offset
+      if (replaced) {
         if (identity !== undefined) invalidateProjection()
         identity = current
         generation++
@@ -515,9 +516,9 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
         line = ''
         decoder = new StringDecoder('utf8')
       }
-      if (size > offset) {
-        for await (const chunk of file.createReadStream({ start: offset, end: size - 1, autoClose: false, signal })) {
-          offset += chunk.length
+      if (compressed ? replaced : size > offset) {
+        for await (const chunk of compressed ? read() : read(offset, size - 1)) {
+          if (!compressed) offset += chunk.length
           // 只在新块里找换行。图片可能跨数百个块，反复切分已读前缀会产生平方级拷贝。
           const lines = decoder.write(chunk).split('\n')
           lines[0] = line + lines[0]
@@ -552,6 +553,13 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
         ...(turnImageViews.size && { turnImageViews: Object.fromEntries(turnImageViews) }),
         ...(turnAgentMessages.size && { turnAgentMessages: Object.fromEntries(turnAgentMessages) }),
       }
+    } catch (error) {
+      // 损坏的压缩帧可能已经解出完整行。撤销未发布的图片，下次从头读取。
+      if (compressed) {
+        forgetImages(turns)
+        identity = null
+      }
+      throw error
     } finally {
       await file.close()
     }

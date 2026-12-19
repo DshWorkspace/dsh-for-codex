@@ -2,6 +2,7 @@ import { watch } from 'node:fs'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { historyProjectionId } from '../shared/history-projection.js'
+import { rolloutPaths } from './rollout-file.mjs'
 
 /** 回退会更换 rollout ID，历史统计和实时检查点须指向同一个原生文件。 */
 export function historyIndexLocation(thread, databaseHome) {
@@ -44,7 +45,7 @@ export function watchNativeHistory({ thread, codexHome, sqliteHome }, onChange, 
     checkpoint = readCheckpoint()
     signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
   }
-  const watchingRollout = !!(thread?.path && isAbsolute(thread.path) && watchNativeFiles([thread.path], () => {
+  const watchingRollout = !!(thread?.path && isAbsolute(thread.path) && watchNativeFiles(rolloutPaths(thread.path), () => {
     if (checkpoint == null) onChange()
     else onRolloutChange()
   }, signal))

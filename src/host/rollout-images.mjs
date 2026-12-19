@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { createReadStream } from 'node:fs'
 import { json } from 'node:stream/consumers'
 import { generatedImageUrl, isComposerImageUrl } from '../shared/composer-images.js'
+import { openRollout } from './rollout-file.mjs'
 
 /** 嵌套 ImageView 没有外层调用 ID。并行调用归属不明确时，整批都不能再用顺序推断。 */
 export function recordImageView(pendingCalls, id) {
@@ -68,7 +68,9 @@ export function createImageViewRoute(images) {
       if (!ref) return missing()
       try {
         const { path, start, end, callId, index } = ref
-        const { type, payload } = await json(createReadStream(path, { start, end, signal: request.signal }))
+        const { file, read } = await openRollout(path, request.signal)
+        await using handle = file
+        const { type, payload } = await json(read(start, end))
         // 订阅可能已经回退或换了历史文件，过期的位置不能指向其他调用。
         if (images.get(key) !== ref) return missing()
         let url

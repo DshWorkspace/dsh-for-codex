@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { setTimeout as delay } from 'node:timers/promises'
+import { zstdCompressSync } from 'node:zlib'
 import { WebSocketServer } from 'ws'
 import { createLiveTranscript } from '../src/client/native-chat/live.js'
 import { readCodex } from '../src/host/app-server.mjs'
@@ -4419,6 +4420,43 @@ test('查看图片按同一调用中的顺序点读，追加、回退和断开�
   assert.equal((await read(again)).status, 200)
   await reader.cancel()
   assert.equal((await read(again)).status, 404)
+})
+
+test('历史订阅跟随压缩日志替换，按解压后的字节范围读取图片', { timeout: 5000 }, async t => {
+  const turn = { id: 'round', status: 'completed', items: [] }
+  const fixture = await fakeCodex(t, {
+    'thread/read': () => ({ result: { thread: { id: 'thread', historyMode: 'paginated', path, status: { type: 'idle' } } } }),
+    'thread/turns/list': () => ({ result: { data: [turn] } }),
+    'thread/items/list': () => ({ result: { data: [] } }),
+  })
+  const path = join(fixture.directory, 'native.jsonl')
+  using db = openHistoryProjection(fixture.directory)
+  db.prepare('INSERT INTO thread_history_projection_state VALUES (?, ?, ?)').run('thread', 1, 1)
+  const event = (type, fields) => JSON.stringify({ type: 'event_msg', payload: { type, turn_id: turn.id, ...fields } }) + '\n'
+  const usage = input_tokens => event('token_count', { info: {
+    total_token_usage: { input_tokens, cached_input_tokens: 0, output_tokens: 1 },
+  } })
+  const result = 'R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
+  const padding = event('ignored', { text: '图'.repeat(100_000) })
+  const log = event('task_started') + usage(20) + padding + event('item_completed', { item: {
+    type: 'Extension', kind: 'image_gen.generation', status: 'completed', id: 'image', result,
+    savedPath: '图'.repeat(30_000),
+  } }) + padding
+  await writeFile(path + '.zst', zstdCompressSync(log))
+  const reader = (await fixture.get('/api/codex/watch?threadId=thread')).body.getReader()
+  t.after(() => reader.cancel())
+  const frame = async () => JSON.parse(new TextDecoder().decode((await reader.read()).value).slice(6))
+  assert.equal((await frame()).type, 'snapshot')
+  const initial = await frame()
+  assert.equal(initial.tokenUsage.totalTokens, 21)
+  const url = '/api/codex/image-view?id=' + initial.turnImageViews.round.image
+  assert.deepEqual(Buffer.from(await (await fixture.get(url)).arrayBuffer()), Buffer.from(result, 'base64'))
+  await writeFile(path + '.tmp', zstdCompressSync(event('task_started') + usage(40)))
+  await rename(path + '.tmp', path + '.zst')
+  const updated = await frame()
+  assert.equal(updated.tokenUsage.totalTokens, 41)
+  assert.deepEqual(updated.turnImageViews, { round: null })
+  assert.equal((await fixture.get(url)).status, 404)
 })
 
 test('分页历史 WAL 只唤醒检查点变动的会话，rollout 单独推送变化字段', { timeout: 5000 }, async t => {
