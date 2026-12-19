@@ -1164,6 +1164,55 @@ test('Grok ACP 按原生索引读取首次输出，复用的索引、子会话�
   assert.deepEqual([...codexTurnEnvironments.values()], [{ cwd, model: 'grok-4.5' }, { cwd, model: 'grok-4.7' }])
 })
 
+test('Grok 计时只解析新增行，跨批次保留未完成轮次，重写和截断后不沿用旧计时', async t => {
+  const f = await terminal(t)
+  const config = { command: 'grok', env: { GROK_HOME: f.transport.antigravityHome } }
+  const folder = join(config.env.GROK_HOME, 'sessions', encodeURIComponent(cwd), sessionId)
+  await mkdir(folder, { recursive: true })
+  const file = join(folder, 'events.jsonl')
+  const event = (type, ms, turn_number) => JSON.stringify({ type, session_id: sessionId, turn_number,
+    session_relationship: 'primary', model_id: 'model', ts: new Date(ms).toISOString() }) + '\n'
+  const start = index => event('turn_started', 0, index)
+  const finish = ms => event('first_token', ms) + event('turn_ended', 1000)
+  const read = previous => grokAcpTimings(config, info, t.signal, previous)
+  const prefix = start(0) + finish(10) + start(1)
+  await writeFile(file, prefix)
+  const first = await read()
+  assert.deepEqual(first, { 0: { ttftMs: 10, model: 'model' } })
+  const parse = t.mock.method(JSON, 'parse')
+  assert.equal(await read(first), first)
+  assert.equal(parse.mock.callCount(), 0)
+  await appendFile(file, finish(25))
+  const second = await read(first)
+  assert.equal(parse.mock.callCount(), 2)
+  parse.mock.restore()
+  assert.equal(first[1], undefined)
+  assert.equal(second[1].ttftMs, 25)
+  await appendFile(file, start(0))
+  const reused = await read(second)
+  assert.deepEqual(reused, { 1: second[1] })
+  assert.equal(second[0].ttftMs, 10)
+  // 即使同一个 inode 变长，替换过的前缀仍要重新关联。
+  await writeFile(file, start(3) + finish(30) + prefix + finish(35))
+  const replaced = await read(reused)
+  assert.deepEqual(Object.keys(replaced), ['0', '1', '3'])
+  assert.equal(replaced[1].ttftMs, 35)
+  await writeFile(file, start(4) + finish(40).slice(0, -7))
+  const partial = await read(replaced)
+  assert.deepEqual(partial, {})
+  await appendFile(file, finish(40).slice(-7))
+  assert.deepEqual(await read(partial), { 4: { ttftMs: 40, model: 'model' } })
+  await assert.rejects(grokAcpTimings(config, info, AbortSignal.abort(), replaced), { name: 'AbortError' })
+  const stop = new AbortController()
+  await appendFile(file, event('other', 42).repeat(3000))
+  const original = JSON.parse
+  t.mock.method(JSON, 'parse', line => {
+    stop.abort()
+    return original(line)
+  }, { times: 1 })
+  await assert.rejects(grokAcpTimings(config, info, stop.signal), { name: 'AbortError' })
+})
+
 test('Grok 搜索越过被筛掉的分页，按原生提示位置分支且保留来源目录', async () => {
   const f = fixture({ grok: true }, (method, params) => {
     if (method === '_x.ai/session/search') return params.offset

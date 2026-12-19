@@ -246,8 +246,8 @@ export class AcpSession {
     }
     this.#log = log
     this.#preview = undefined
-    this.#grokMetrics = undefined
     this.#readGrokTimings(transport)
+    this.#grokMetrics = undefined
     this.#transcript = transcript
     this.#agyCalls = antigravityActivity(transcript, log).calls
     this.#observedTasks = tasks
@@ -263,8 +263,8 @@ export class AcpSession {
     if (!this.capabilities.grok || !transport?.grokTimings) return
     const log = this.#log
     const reading = ++this.#grokReading
-    void transport.grokTimings(this.info).then(metrics => {
-      if (!metrics || transport.signal.aborted || this.#log !== log || this.#grokReading !== reading) return
+    void transport.grokTimings(this.info, this.#grokMetrics).then(metrics => {
+      if (!metrics || metrics === this.#grokMetrics || transport.signal.aborted || this.#log !== log || this.#grokReading !== reading) return
       this.#grokMetrics = metrics
       this.#publish()
     }).catch(() => {})
@@ -363,8 +363,8 @@ export class AcpSession {
         }
         this.#log = opening.replay
         this.#terminals = opening.terminals
-        this.#grokMetrics = undefined
         this.#readGrokTimings(transport)
+        this.#grokMetrics = undefined
         this.#agyCalls = antigravityActivity(this.#transcript, this.#log).calls
         opening.replay = undefined
       } else if (capabilities.sessionCapabilities?.resume != null) {

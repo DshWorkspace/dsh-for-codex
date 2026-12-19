@@ -71,6 +71,6 @@ export function openAcpTransport(subprocess, config, ownerSignal, update, permis
   }).finally(() => clearTimeout(timeout))
   return { agent: connection.agent, signal: connection.signal, ready, close: reason => connection.close(reason),
     antigravityHome: antigravityHome(config),
-    grokTimings: info => grokAcpTimings(config, info, connection.signal),
+    grokTimings: (info, previous) => grokAcpTimings(config, info, connection.signal, previous),
     mcpServers: capabilities => sessionMcpServers(config, capabilities) }
 }

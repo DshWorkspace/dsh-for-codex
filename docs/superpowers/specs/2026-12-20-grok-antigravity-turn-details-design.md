@@ -16,6 +16,7 @@
 
 - Grok Agent Host 的 `WatchSessionTurnLifecycle` 与正文流按 `turnId` 匹配。采用 `ttftBreakdown.serverFirstTokenMs`，按 `gatewayRequest.requestIndex` 去重，缺少连续前缀时不报告总次数。生命周期流不可用时仍可聊天和结算用量。Grok Build 2.0.21 不回放此流。历史可从运行起止时间和用户消息恢复耗时和已记录的工作模式。
 - Grok ACP 采用 `turn_completed.elapsed_ms` 和 `usage.modelCalls`。本机旧版 `events.jsonl` 只按同一来源、目录、主会话及提示索引关联，取 `turn_started` 到首个 `first_token` 的时间。跳过不完整或回退后编号重复的记录。
+- 计时读取按块处理，计时快照持有读取位置、去重索引和未完成轮次。文件身份、大小和时间均未变化时复用快照。日志增长时按块核对已提交前缀的摘要，通过后只解析新增行。截断、替换或前缀变化时重新关联。无末尾换行的记录不作为下次续读起点。
 - agy 沿用 transcript 的输入和调用关联。通过步骤号、类型和创建时间核对只读步骤库。在首个生成步骤上再核对生成记录的执行 ID 和步骤列表，首 Token 延迟包括输入到生成开始的间隔和原生 `time_to_first_token`。历史整轮耗时从原生输入开始计到最后一条已配对的最终回复完成。迟到的计时通过现有文件订阅补齐，缺项保留空白。
 - 过程标题与轮尾共用有记录的整轮耗时。统计页沿用同一份轮次数据。只有调用计数时不虚构逐次用量或调用明细。
 
