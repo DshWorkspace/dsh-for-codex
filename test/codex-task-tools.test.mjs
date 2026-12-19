@@ -1,3 +1,4 @@
+import { serializeTaskResult } from '../src/host/codex-task-read.mjs'
 import { createTask } from '../src/host/codex-task-write.mjs'
 import assert from 'node:assert/strict'
 import { writeFile } from 'node:fs/promises'
@@ -328,4 +329,17 @@ test('跨目录的原生委派先核对目标权限再投递，配置不符时�
   assert.ok(starts.every(p => !p.runtimeWorkspaceRoots && p.cwd === '/other/sub' && p.permissions === ':danger-full-access'
     && p.approvalPolicy === 'never' && p.approvalsReviewer === 'user' && p.config.model_reasoning_effort === 'high'))
   assert.equal(calls.at(-1)[1].toolOutput.name, 'create_thread')
+})
+
+test('超长状态原因只裁剪说明，保留调用身份、状态和审查结论', () => {
+  const result = serializeTaskResult({ session: callerId, turnId: 'turn', taskStatus: {
+    status: 'done', verdict: 'rejected', reason: '离线变更丢失'.repeat(800),
+  } })
+  assert.ok(Buffer.byteLength(result) <= 8000)
+  const data = JSON.parse(result)
+  assert.equal(data.taskStatus.truncated, true)
+  assert.equal(data.session, callerId)
+  assert.equal(data.turnId, 'turn')
+  assert.equal(data.taskStatus.status, 'done')
+  assert.equal(data.taskStatus.verdict, 'rejected')
 })

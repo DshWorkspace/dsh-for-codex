@@ -332,7 +332,8 @@ function shortenContent(value, limit) {
   const compact = {}
   let shortened = false
   for (const [key, child] of Object.entries(value)) {
-    if (compressibleFields.has(key) && typeof child === 'string') {
+    // 裁剪声明的长说明，保留 wait_threads 用于判断唤醒类型的 reason 枚举。
+    if ((compressibleFields.has(key) || key === 'reason' && value.status) && typeof child === 'string') {
       compact[key] = truncate(child, limit, false)
       shortened ||= compact[key] !== child
     } else compact[key] = shortenContent(child, limit)

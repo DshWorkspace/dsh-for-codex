@@ -3,7 +3,7 @@ import { CodexRpcError, readCodex, withCodexReader } from './app-server.mjs'
 import { catalogSourceKinds, createCatalogReader, readArchivedCatalog, readChildThreads, readProjectPage, readThreadSummary } from './catalog.mjs'
 import { createWatchRoute } from './live-watch.mjs'
 import { createImageViewRoute } from './rollout-images.mjs'
-import { readThreadTurns } from './live-history.mjs'
+import { readLatestTurn, readThreadTurns } from './live-history.mjs'
 import { createThreadActionRoute } from './thread-actions.mjs'
 import { createProjectActionRoute, createProjectOpener } from './project-actions.mjs'
 import { createPermissionActions } from './permissions.mjs'
@@ -147,7 +147,14 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
     }),
     route('thread-summary', (query, signal) => {
       const threadId = requiredParam(query, 'threadId', '缺少 Codex 线程 ID。')
-      return withCodexReader(socketPath, signal, request => readThreadSummary(request, threadId))
+      return withCodexReader(socketPath, signal, async request => {
+        if (query.get('latestTurn') !== '1') return readThreadSummary(request, threadId)
+        // 任务状态只需要最后一轮的身份与终态，避免传输历史正文和工具输出。
+        const [summary, turn] = await Promise.all([
+          readThreadSummary(request, threadId), readLatestTurn(request, threadId, 'summary'),
+        ])
+        return { ...summary, latestTurn: turn && { id: turn.id, status: turn.status, failed: !!turn.error } }
+      })
     }),
     route('models', async (query, signal) => {
       const cwd = query.get('cwd')

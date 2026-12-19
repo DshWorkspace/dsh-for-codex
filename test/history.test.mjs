@@ -4944,3 +4944,30 @@ test('首轮结束后通过原生会话摘要更新侧栏预览', { timeout: 500
     await reader.cancel()
   }
 })
+
+test('任务摘要不传正文，自动返工在入队前核对执行会话和原生轮次', async t => {
+  const thread = { id: 'worker', status: { type: 'idle' } }
+  const last = { id: 'current', status: 'completed', items: [{ text: '私有正文' }] }
+  let pending = []
+  const { get, messages } = await fakeCodex(t, {
+    'thread/read': () => ({ result: { thread } }),
+    'thread/turns/list': () => ({ result: { data: [last] } }),
+    'thread/queue/list': () => ({ result: { data: pending } }),
+    'thread/queue/add': () => ({ result: { queuedSubmission: { id: 'feedback' } } }),
+  })
+  const summary = await (await get('/api/codex/thread-summary?threadId=worker&latestTurn=1')).json()
+  assert.deepEqual(summary.latestTurn, { id: 'current', status: 'completed', failed: false })
+  const send = expectedIdleTurnId => postCodex(get, 'conversation-action', {
+    threadId: 'worker', action: 'prompt', mode: 'queue', clientUserMessageId: 'fix', expectedIdleTurnId,
+    input: [{ type: 'text', text: '请修复问题' }],
+  })
+  assert.equal((await send('old')).status, 409)
+  pending = [{ id: 'queued' }]
+  assert.equal((await send('current')).status, 409)
+  pending = []
+  thread.status.type = 'active'
+  assert.equal((await send('current')).status, 409)
+  thread.status.type = 'idle'
+  assert.equal((await send('current')).status, 200)
+  assert.equal(messages.filter(x => x.method === 'thread/queue/add').length, 1)
+})

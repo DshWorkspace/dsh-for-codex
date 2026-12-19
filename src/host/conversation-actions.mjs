@@ -357,6 +357,16 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
             if (steering) await submissionRuntime(rpc, await addressableThread(rpc, threadId), {}, signal, permissions, models)
           }
         }
+        // 自动返工只对用户尚未接管的原会话有效。在同一提交队列内、入队前最后核对。
+        if (fields.expectedIdleTurnId !== undefined) {
+          const [current, last, queue] = await Promise.all([
+            addressableThread(rpc, threadId), readLatestTurn(rpc, threadId, 'summary'), steers.read(rpc, threadId),
+          ])
+          if (current.status?.type !== 'idle' || (last?.id ?? null) !== fields.expectedIdleTurnId
+            || last?.status === 'inProgress' || queue.data.length || queue.steers?.length) {
+            throw conflict('turn-unavailable', '执行会话已变化，未发送自动反馈。')
+          }
+        }
         const result = await (write ? write(rpc, 'thread/queue/add', params) : rpc('thread/queue/add', params)).catch(error => {
           if (!explicitlyRejected(error)) scheduleTitle(thread, clientUserMessageId)
           throw error

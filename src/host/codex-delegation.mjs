@@ -6,6 +6,7 @@ import { codexTaskToolsConfig } from './codex-task-tools-config.mjs'
 import { createTask, sendToTask } from './codex-task-write.mjs'
 import { addressableThread, canonicalThreadId, isArchived, readConversationQueue } from './thread-runtime.mjs'
 import { readWorktreeOptions, requireWorktreeDestination, resolveWorktreeCwd, validateWorktreeSelection } from './git-worktrees.mjs'
+import { readLatestTurn } from './live-history.mjs'
 import { openDelegationHost } from './task-bridge.mjs'
 
 /** 相对路径始终相对调用线程。按分支选择时读取 Git 的登记目录，包含项目子目录。 */
@@ -46,6 +47,13 @@ export function installDelegation(ctx, models, submit, available) {
           throw new Error('无法核对调用者身份或目录。')
         }
         caller.threadId = source.id
+        // 状态声明只允许来自正在运行的原生轮次，迟到的工具调用不能改写下一轮。
+        if (name === 'report_task_status') {
+          const turn = await readLatestTurn(request, source.id, 'summary')
+          if (!caller.turnId || turn?.id !== caller.turnId || turn.status !== 'inProgress') {
+            throw new Error('无法核对当前执行轮次，未记录任务状态。')
+          }
+        }
         return dispatch(name, args, caller, {
           source,
           destination: () => delegationDestination(source, args, signal),
