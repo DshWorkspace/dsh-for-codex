@@ -452,6 +452,12 @@ Host 在原有 rollout 扫描里按轮次对 `token_usage_record.response_id` �
 
 会话、轮尾和模型调用复用 DSH 的 `useStatDialog` 和统计卡片样式。浮卡打开时将触发器的视口位置同步给同层锚点，避免滚动容器内的 CSS 锚点在浏览器选择翻转方向后才补偿滚动量。工具节点由 `conversation` 提供文案，模型调用标题及明细的数字格式统一绑定 `chat` 词典。
 
+### WhitePlusMS Git Graph
+
+共存 Web 中，`@whiteplusms/dsh-git-graph` 的原生调用要求 DSH Agent。Codex 和 ACP 会话只在各自来源中存在。独立页和聚合页按发起调用的会话分流，原生 DSH 保留原调用。仅在原插件提供对应服务时，为外部会话复用它的 Typert 方法、参数及结果校验，卸载时撤销适配。
+
+外部会话的 Git 请求只接受 Host 所有者。Host 通过文件侧栏的 `workspaceFileScope` 取得目录，保留 ACP 来源和完整会话 ID。草稿使用所选目录和已存在的工作树，查看图谱不创建工作树。目录不可用时终止请求。只给原插件的 Git 服务传入带工作目录的会话头，不注册 Agent 或修改全局会话查找。原服务继续负责仓库边界、监听、写入互斥和实际 Git 操作，失败不重放。
+
 ### 交互式终端
 
 Codex 页面使用 DSH 右侧栏的终端 UI、浏览器模型和 Host 控制器。Codex 的 Typert 路由只接收 Host owner 的调用，并以独立的控制器保存终端和进程。已创建线程通过冷读取得当前目录，网页草稿由 Host 校验目录和 Git 检出。创建草稿终端与首发使用同一个提交队列和工作树选择 ID。首发确认时将原生线程关联到草稿终端，侧栏接续已有进程和屏幕。

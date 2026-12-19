@@ -1,4 +1,5 @@
 import { installAggregateSearch } from './native-dsh/aggregate-search.js'
+import { installGitGraphClient } from './native-dsh/git-graph.js'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { FileUploadRuntime } from '@deepseek-ai/dsh-client-file-upload/src/client/runtime.ts'
 import { createCodexAdapter } from './codex-adapter.js'
@@ -152,6 +153,7 @@ export async function apply(ctx) {
   }
   const open = await installClientSubscriptions(ctx)
   if (controller.signal.aborted) return
+  if (!standalone) installGitGraphClient(ctx, aggregate || Boolean(acpChoice))
   if (aggregate) {
     if (standalone) installAggregatePage(ctx, controller.signal, mode, open)
     else await withNativeControllers(ctx, native => installAggregatePage(ctx, controller.signal, mode, open, native))

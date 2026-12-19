@@ -4,6 +4,7 @@ import { createHistoryRoutes } from './history.mjs'
 import { readCodex } from './app-server.mjs'
 import { createDshTitleProvider } from './dsh-thread-title-provider.mjs'
 import { resolveWorktreeCwd } from './git-worktrees.mjs'
+import { installGitGraphHost } from './git-graph.mjs'
 import { createThreadSubmissionQueue } from './thread-runtime.mjs'
 import { createModelPreferences } from './model-preferences.mjs'
 import { createSidebarTerminalOwners, installCodexSidebarTerminals } from './sidebar-terminals.mjs'
@@ -84,6 +85,7 @@ export async function installCodexHost(ctx, signal, profile, standalone, registe
         if (!sessionId.startsWith(codexFileScopePrefix)) return workspaceFileScope.resolve(sessionId)
         if (codexAvailable()) return readFileScope(sessionId.slice(codexFileScopePrefix.length))
       })
+      scope.inject(['gitGraph'], installGitGraphHost)
     }
     const search = cwd => new WorkspaceFileSearch(cwd, searchConfig)
     const references = createFileReferenceRoute(readFileScope, search, signal)
