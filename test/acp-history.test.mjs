@@ -9,6 +9,7 @@ import { AcpSession } from '../src/host/acp/session.mjs'
 import { cwd, sessionId, info, chunk, fixture, terminal, step, input, untilLog, background, notification } from './support/acp-history.mjs'
 import { antigravityHome } from '../src/host/acp/antigravity-history.mjs'
 import { grokAcpTimings } from '../src/host/acp/grok/acp-timing.mjs'
+import { stepEntry, userEntry } from '../src/host/acp/grok/projection.mjs'
 import { attachAcpHistory, searchAcpMessages } from '../src/client/native-acp/history.js'
 import { createAcpEventProjector, projectAcpEvents } from '../src/client/native-acp/events.js'
 import { acpProjections, createAcpProjections } from '../src/client/native-acp/projections.js'
@@ -1203,6 +1204,64 @@ test('ACP 全局搜索与会话正文共用消息边界，完整消息替换分�
   for (const query of ['草稿', '旧正文', '第一段旧正文', '子会话正文', '修订正文工具之后']) {
     assert.deepEqual((await f.act('search', { query })).items, [], query)
   }
+})
+
+test('Grok 历史只有完成回执时仍分隔正文，已显示工具的后续更新不切断分片', async () => {
+  const caps = { agentHost: true }
+  const f = fixture(caps, assert.fail)
+  const tool = { callId: 'shell', toolCall: { shellToolCall: { args: { command: 'pwd' }, result: { success: { stdout: cwd } } } } }
+  const log = [
+    userEntry({ text: '开始', messageId: 'request' }, 1),
+    stepEntry({ textDelta: { text: '调用前' } }, 2),
+    stepEntry({ toolCallCompleted: tool }, 3),
+    stepEntry({ textDelta: { text: '调用后' } }, 4),
+    stepEntry({ toolCallCompleted: tool }, 5),
+    stepEntry({ textDelta: { text: '续写' } }, 6),
+  ].map(entry => ({ ...entry, replay: true }))
+  f.record.applyHistory(f.transport, log)
+  const events = projectAcpEvents(log, 'idle', 'grok', new Map(), cwd, caps)
+  assert.equal(events.filter(row => row.event.type === 'tool/call').length, 1)
+  for (const [query, expected] of [['调用前调用后', []], ['调用前', ['调用前']], ['调用后续写', ['调用后续写']]]) {
+    const snippets = (await f.act('search', { query })).items.map(row => row.snippet)
+    assert.deepEqual(snippets, expected)
+    assert.deepEqual(searchAcpMessages(events, query).data.map(row => row.snippet), expected)
+  }
+})
+
+test('ACP 检索不会跨计划、压缩或独立推理消息拼接无 ID 正文', async () => {
+  const f = fixture({ v2: true }, assert.fail)
+  for (const middle of [
+    { sessionUpdate: 'plan_update', plan: { type: 'markdown', content: '计划' } },
+    { sessionUpdate: 'compaction_update', status: 'completed' },
+    { sessionUpdate: 'agent_thought_chunk', messageId: 'thinking', content: { type: 'text', text: '推理' } },
+  ]) {
+    const log = [chunk('user', '问题'), chunk('agent', '左'), middle, chunk('agent', '右')]
+      .map((update, time) => ({ kind: 'update', update, replay: true, time }))
+    f.record.applyHistory(f.transport, log)
+    const events = projectAcpEvents(log, 'idle', 'test')
+    assert.equal(searchAcpMessages(events, '左右').data.length, 0)
+    assert.deepEqual((await f.act('search', { query: '左右' })).items, [])
+    assert.deepEqual((await f.act('search', { query: '推理' })).items, [])
+  }
+})
+
+test('跨轮结束的后台调用只更新原位置，不切断当前轮次的检索正文', async () => {
+  const f = fixture({ v2: true }, assert.fail)
+  const log = [
+    chunk('user', '开始'),
+    { sessionUpdate: 'tool_call', toolCallId: 'job', title: 'job', status: 'in_progress',
+      rawInput: { run_in_background: true }, rawOutput: '已启动' },
+    chunk('user', '继续'),
+    chunk('agent', '下一'),
+    { sessionUpdate: 'tool_call_update', toolCallId: 'job', status: 'completed', rawOutput: '已退出' },
+    chunk('agent', '步'),
+  ].map((update, time) => ({ kind: 'update', update, replay: true, time }))
+  f.record.applyHistory(f.transport, log)
+  const events = projectAcpEvents(log, 'idle', 'test')
+  assert.equal(events.filter(row => row.event.type === 'tool/call').length, 1)
+  assert.equal(searchAcpMessages(events, '下一步').data.length, 1)
+  assert.deepEqual((await f.act('search', { query: '下一步' })).items.map(row => row.snippet), ['下一步'])
+  assert.equal(log[1].update.status, 'in_progress')
 })
 
 test('v2 完整消息覆盖增量内容，保留用户附件和精确的助手消息锚点', () => {

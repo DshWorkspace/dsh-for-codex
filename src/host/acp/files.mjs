@@ -1,6 +1,7 @@
 import { pathToFileURL } from 'node:url'
 import { json, readJsonBody } from '../json-route.mjs'
 import { isAcpSessionContext } from '../../shared/acp-files.js'
+import { acpContentParts } from '../../shared/acp-messages.js'
 import { createFileTransfer } from '../file-uploads.mjs'
 import { acpFileUploadPath } from '../../shared/upload-path.js'
 import { AcpHostError } from './transport.mjs'
@@ -47,9 +48,8 @@ export function findAcpFile(state, agentId, sessionId, attachmentId, name) {
   }
   for (const entry of state.log) {
     const user = ['user_message_chunk', 'user_message'].includes(entry.update?.sessionUpdate)
-    const content = user ? entry.update.content : ['prompt', 'steer'].includes(entry.kind) && entry.content
-    if (!content) continue
-    const part = [content].flat().find(matches)
+    if (!user && entry.kind !== 'prompt' && entry.kind !== 'steer') continue
+    const part = acpContentParts(entry).find(matches)
     if (part) return part
   }
   for (const item of state.queue ?? []) {

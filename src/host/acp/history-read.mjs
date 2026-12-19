@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import { acpContentParts, acpMessageText, mergeAcpMessage } from '../../shared/acp-messages.js'
+import { acpContentParts, acpMessageText, acpStandaloneItem, mergeAcpMessage, mergeAcpTool } from '../../shared/acp-messages.js'
 import { AcpHostError } from './transport.mjs'
 import { grokRequest } from './extensions.mjs'
 
@@ -12,8 +12,9 @@ export function replayEntry(update, timestamp) {
  * 搜索和 agy 调用关联只取根轮次正文。沿用聊天的分片归并，不解码附件或构造工具卡片。
  * 保留工具调用的位置，防止无 ID 的前后两段回复被拼成一条。
  */
-export function turnMessages(log, from, end) {
+export function turnMessages(log, from, end, backgroundTools = new Map()) {
   const messages = new Map()
+  const tools = new Map()
   const items = []
   const sent = log[from]?.kind === 'prompt' && log[from].requestId !== undefined
   for (let position = from; position < end; position++) {
@@ -25,14 +26,20 @@ export function turnMessages(log, from, end) {
       items.push({ kind: 'user', blocks: [{ type: 'text', text: acpMessageText(entry.content ?? []) }] })
     } else if (kind === 'interjection' && update.text) {
       items.push({ kind: 'user', blocks: [{ type: 'text', text: update.text }] })
-    } else if (kind === 'tool_call') {
-      items.push({ kind: 'tool', call: update })
+    } else if (kind === 'tool_call' || kind === 'tool_call_update') {
+      mergeAcpTool(items, tools, entry, backgroundTools)
+    } else if (kind === 'agent_thought_chunk' || kind === 'agent_thought') {
+      // 独立推理占用消息位置，推理内容不进入检索。
+      mergeAcpMessage(items, messages, entry, position, [])
     } else if (kind === 'agent_message_chunk' || kind === 'agent_message'
       || (kind === 'user_message_chunk' || kind === 'user_message') && (entry.replay || !sent)) {
       mergeAcpMessage(items, messages, entry, position, acpContentParts(entry))
+    } else {
+      const standalone = acpStandaloneItem(entry, position)
+      if (standalone) items.push(standalone)
     }
   }
-  return items
+  return items.filter(item => item.kind === 'user' || item.kind === 'tool' || item.answerPosition != null)
 }
 
 /** 通知先入暂存区。取消、失败以及无效游标恢复都不能污染上一份成功的历史。 */

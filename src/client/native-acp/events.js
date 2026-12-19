@@ -3,7 +3,7 @@ import { parseAcpTool, projectAcpTool } from './tools.js'
 import { projectFileLinks } from '../native-chat/file-links.js'
 import { createTurnEmitter } from '../native-chat/conversation-events.js'
 import { questionMarkdown } from '../native-chat/questions.js'
-import { appendAcpText, mergeAcpMessage } from '../../shared/acp-messages.js'
+import { acpStandaloneItem, appendAcpText, mergeAcpMessage, mergeAcpTool } from '../../shared/acp-messages.js'
 import { acpHistoryTurns, acpTurnEnded } from '../../shared/acp-history.js'
 
 function reasonOf({ stopReason, error, errorCode }) {
@@ -100,18 +100,13 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
         const missing = changed.filter(path => !shown.has(path))
         if (missing.length) textItem('assistant', time, 'text', '\n\n' + missing.map(path => '- ' + path).join('\n'))
       }
+      const standalone = acpStandaloneItem(entry, position)
+      if (standalone) {
+        const current = turn ?? open(time)
+        current.items.push(standalone)
+        continue
+      }
       switch (kind) {
-        case 'diff_review': {
-          const current = turn ?? open(time)
-          current.items.push({ kind: 'tool', time, updatedAt: time,
-            call: { ...update, title: 'Review', toolCallId: 'changes:' + position, status: 'completed' } })
-          break
-        }
-        case 'plan_kept': {
-          const current = turn ?? open(time)
-          current.items.push({ kind: 'assistant', time, plan: true, blocks: [{ type: 'text', text: update.content }] })
-          break
-        }
         case 'turn_completed':
         case 'state_update':
           if (entry.replay && acpTurnEnded(entry)) finish(time, reasonOf({ stopReason: update.stopReason ?? update.stop_reason, error: update.error, errorCode: update.errorCode }))
@@ -155,12 +150,6 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
         case 'notice':
           if (update.message) textItem('assistant', time, 'text', String(update.message))
           break
-        case 'plan_update':
-          if (update.plan?.type === 'markdown') {
-            const current = turn ?? open(time)
-            current.items.push({ kind: 'assistant', time, plan: true, blocks: [{ type: 'text', text: update.plan.content }] })
-          }
-          break
         case 'user_message':
         case 'user_message_chunk':
         case 'agent_message':
@@ -172,31 +161,12 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           item.model = update._meta?.['_claude/model'] ?? update._meta?.modelId ?? item.model
           break
         }
-        case 'compaction_update':
-        case 'auto_compact_started':
-        case 'auto_compact_completed': {
-          const current = turn ?? open(time)
-          current.items.push({ kind: 'compact', time, start: kind === 'auto_compact_started' || update.status === 'started' })
-          break
-        }
         case 'tool_call':
         case 'tool_call_update': {
           const current = turn ?? open(time)
-          // 后台命令的结束通知可以跨过下一次输入。更新原工具，不能在当前轮创建第二条调用。
-          const id = update.toolCallId
-          let item = current.tools.get(id)
-          if (!item && kind === 'tool_call_update') item = backgroundTools.get(id)
-          if (item) {
-            dirty = Math.min(dirty, item.turnIndex)
-            const meta = { ...item.call._meta, ...update._meta }
-            Object.assign(item.call, update, { _meta: meta })
-            item.updatedAt = time
-          } else {
-            item = { kind: 'tool', turnIndex: turns.length - 1, time, updatedAt: time, call: { ...update },
-              timed: !entry.replay && kind === 'tool_call' }
-            current.items.push(item)
-            current.tools.set(id, item)
-          }
+          const item = mergeAcpTool(current.items, current.tools, entry, backgroundTools)
+          item.turnIndex ??= turns.length - 1
+          dirty = Math.min(dirty, item.turnIndex)
           if (entry.questions) {
             item.questions = entry.questions
             item.readOnly = entry.replay
@@ -212,9 +182,6 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
             terminals.set(terminalId, terminal)
             item.terminal = terminal
           } else item.terminal = undefined
-          if (item.call.status === 'in_progress' && item.call.rawInput?.run_in_background && item.call.rawOutput) {
-            backgroundTools.set(id, item)
-          } else backgroundTools.delete(id)
           if (entry.kind === 'shell') finish(time, { kind: 'completed' })
           break
         }

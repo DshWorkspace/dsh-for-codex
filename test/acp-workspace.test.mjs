@@ -10,6 +10,7 @@ import { AcpSession } from '../src/host/acp/session.mjs'
 import { AcpQueue, promptBlocks } from '../src/host/acp/turns.mjs'
 import { formatAcpMarkdown } from '../src/host/session-markdown.mjs'
 import { acpFileBlock } from '../src/shared/acp-files.js'
+import { projectAcpEvents } from '../src/client/native-acp/events.js'
 import { createFileReferenceRoute } from '../src/host/file-references.mjs'
 import { resolveAcpFileScope } from '../src/host/workspace-paths.mjs'
 import { installFileReferences } from '../src/client/native-dsh/file-references.js'
@@ -81,6 +82,16 @@ test('ACP 受管附件只允许同来源同会话签收，历史和队列之外�
   assert.match(attachmentMarkdown, /文件 1.bin \(6 bytes\)/u)
   active.log[0] = { kind: 'update', time: 2, replay: true, update: { sessionUpdate: 'user_message_chunk', content: block } }
   assert.equal((await fetch(downloadUrl)).status, 200)
+  active.log[0] = { kind: 'update', time: 2, replay: true, update: { sessionUpdate: 'user_message', messageId: 'u',
+    content: [{ type: 'content', content: block }] } }
+  const user = projectAcpEvents(active.log, 'idle', source).find(row => row.event.type === 'user/message')
+  const nestedUrl = user.event.data.content[0].attachment.downloadUrl
+  const nested = await fetch(nestedUrl)
+  assert.equal(nested.status, 200)
+  assert.deepEqual(Buffer.from(await nested.arrayBuffer()), data)
+  active.log[0].update.sessionUpdate = 'agent_message'
+  assert.equal((await fetch(nestedUrl)).status, 404)
+  active.log[0].update.sessionUpdate = 'user_message'
   snapshots.delete(source + ':' + id)
   assert.equal((await fetch(downloadUrl)).status, 404)
   await assert.rejects(promptBlocks(submitted, caps, files, source, id), { status: 400 })

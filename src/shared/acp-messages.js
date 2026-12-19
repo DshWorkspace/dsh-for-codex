@@ -17,6 +17,46 @@ export function appendAcpText(blocks, type, text) {
   else blocks.push({ type, text })
 }
 
+/** 这些独立条目分隔无 ID 的正文，不能把两侧的文字拼成一次回复。 */
+export function acpStandaloneItem({ time, update }, position) {
+  switch (update?.sessionUpdate) {
+    case 'diff_review':
+      return { kind: 'tool', time, updatedAt: time,
+        call: { ...update, title: 'Review', toolCallId: 'changes:' + position, status: 'completed' } }
+    case 'plan_kept':
+      return { kind: 'assistant', time, plan: true, blocks: [{ type: 'text', text: update.content }] }
+    case 'plan_update':
+      if (update.plan?.type === 'markdown') {
+        return { kind: 'assistant', time, plan: true, blocks: [{ type: 'text', text: update.plan.content }] }
+      }
+      break
+    case 'compaction_update':
+    case 'auto_compact_started':
+    case 'auto_compact_completed':
+      return { kind: 'compact', time, start: update.sessionUpdate === 'auto_compact_started' || update.status === 'started' }
+  }
+}
+
+/** Grok 历史可能只有完成回执。首次出现的调用占一个位置，此后的更新留在原位，后台回执可跨轮。 */
+export function mergeAcpTool(items, tools, { time, update, replay }, backgroundTools) {
+  const { toolCallId: id, sessionUpdate: kind } = update
+  let item = tools.get(id)
+  if (!item && kind === 'tool_call_update') item = backgroundTools.get(id)
+  if (item) {
+    const meta = { ...item.call._meta, ...update._meta }
+    Object.assign(item.call, update, { _meta: meta })
+    item.updatedAt = time
+  } else {
+    item = { kind: 'tool', time, updatedAt: time, call: { ...update }, timed: !replay && kind === 'tool_call' }
+    items.push(item)
+    tools.set(id, item)
+  }
+  if (item.call.status === 'in_progress' && item.call.rawInput?.run_in_background && item.call.rawOutput) {
+    backgroundTools.set(id, item)
+  } else backgroundTools.delete(id)
+  return item
+}
+
 /**
  * 同轮内按角色和原生消息 ID 找回首个分片。完整消息替换预览，位置仍指向首次输出。
  * 无 ID 的推理与回答共用相邻的助手节点，调用计时以第一段回答为准。
