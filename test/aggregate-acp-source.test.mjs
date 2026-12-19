@@ -752,6 +752,39 @@ test('ACP 观察重连只发 GET，未知回执人工重试同正文沿用原提
   assert.equal(session.getSnapshot().running, false)
 })
 
+test('ACP 带附件重试沿用原提交 ID，回执到达前后都结算本次输入栏的附件', async t => {
+  const { aggregate, calls, emit, failPrompt } = await fixture(t)
+  const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })
+  t.after(() => reference.release())
+  await emit([], 'idle')
+  const { session } = await reference.ready
+  for (const early of [false, true]) {
+    const outcomes = []
+    const text = early ? '已有回执' : '等待回执'
+    const image = { type: 'image', mediaType: 'image/png', data: 'YWJj' }
+    const send = () => {
+      const { requestId } = session.beginSubmission({ mode: 'queue', text, attachments: [image],
+        onAccept: () => outcomes.push('accepted'), onRetire: result => outcomes.push(result.reason) })
+      return session.prompt([image, { type: 'text', text }], 'queue', undefined, requestId)
+    }
+    const failed = failPrompt()
+    assert.equal((await send()).ok, false)
+    const { requestId } = await failed
+    const confirm = () => emit([], 'idle', { acceptedRequestIds: [requestId] })
+    if (early) await confirm()
+    const count = calls.length
+    assert.equal((await send()).ok, true)
+    if (early) assert.equal(calls.length, count)
+    else {
+      assert.equal(calls.at(-1)[1].requestId, requestId)
+      assert.equal(session.getSnapshot().pendingSubmissions[0]?.requestId, requestId)
+      await confirm()
+    }
+    assert.deepEqual(outcomes, ['failed', 'accepted', 'observed'])
+    assert.deepEqual(session.getSnapshot().pendingSubmissions, [])
+  }
+})
+
 test('ACP 原生重放后用权威回执核对结果，已接纳的人工重试不再提交', async t => {
   const { aggregate, calls, emit, failPrompt } = await fixture(t)
   const reference = aggregate.sessions.retain(displayId, { source: 'mainView' })

@@ -362,6 +362,44 @@ test('重放 v2 全量消息替换同 ID 增量，文件差异和任务投影复
   assert.equal(acpQuotaWindows({ pools: [{ poolId: 'plan', meters: [{ meterId: 'five_hour', window: 'PT5H', usedPercent: 12 }] }] })[0].remaining, 88)
 })
 
+test('插话回执到达前换成排队重试，同一请求只投递一次，正文变化拒绝复用', async () => {
+  const steering = Promise.withResolvers()
+  const calls = []
+  const record = openSession({ steering: true }, (method, { prompt }) => {
+    calls.push([method, prompt[0].text])
+    return method === '_session/steering' ? steering.promise : new Promise(() => {})
+  })
+  const content = message('补充')
+  await record.prompt('now', message('开始'))
+  const first = record.prompt('follow', content, 'steer')
+  const retry = record.prompt('follow', content, 'queue')
+  await assert.rejects(record.prompt('follow', message('其他')), { status: 409 })
+  steering.resolve({ outcome: 'accepted' })
+  await Promise.all([first, retry])
+  record.update({ sessionUpdate: 'state_update', state: 'idle' })
+  assert.deepEqual(calls, [['session/prompt', '开始'], ['_session/steering', '补充']])
+  assert.equal(record.snapshot.log.filter(entry => entry.requestId === 'follow').length, 1)
+})
+
+test('原轮次结束后插话失败，观察者能看到恢复到暂停队列的条目', async () => {
+  const steering = Promise.withResolvers()
+  const record = openSession({ steering: true }, method =>
+    method === '_session/steering' ? steering.promise : new Promise(() => {}))
+  await record.prompt('now', message('开始'))
+  await record.prompt('next', message('补充'))
+  let received
+  const release = record.subscribe(() => { received = record.snapshot })
+  const changing = record.changeQueue('next', { kind: 'steer' })
+  record.update({ sessionUpdate: 'state_update', state: 'idle' })
+  const idle = received
+  steering.resolve({ outcome: 'promptRequired' })
+  await assert.rejects(changing, { status: 409 })
+  release()
+  assert.ok(received.revision > idle.revision)
+  assert.equal(received.queuePaused, true)
+  assert.deepEqual(received.queue.map(item => item.requestId), ['next'])
+})
+
 test('Grok 运行中依据原生变更刷新模式和模型，文件插话被拒绝后保留原稿', async () => {
   const calls = []
   const caps = { grok: true }

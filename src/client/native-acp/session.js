@@ -290,10 +290,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     setConfigOption: (configId, value) => control('config', { configId, value }),
     cancel: () => control('cancel'),
     beginSubmission({ mode, text, attachments: previews, onAccept, onRetire, edit }) {
-      const key = JSON.stringify(text === '' ? [] : [{ type: 'text', text }])
-      // 重发需要新的身份，不能复用输入栏里相同正文的待核对回执。
-      const retry = !edit && previews.length === 0 && receipts.get(key)
-      const requestId = retry && retry !== sending ? retry.requestId : randomUUID()
+      const requestId = randomUUID()
       const echo = { requestId, time: Date.now(), text, attachments: previews,
         placement: mode === 'steer' ? 'steering' : hostRunning ? 'queued' : 'transcript' }
       if (edit) {
@@ -317,8 +314,16 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
       try {
         signal?.throwIfAborted()
         ownerSignal.throwIfAborted()
-        if (receipt.observed) return completePrompt(key, receipt, retry)
         if (sending !== undefined) throw new Error('请等待当前消息确认。')
+        // 图片编码、文件上传完成后才能核对完整输入。将本次草稿的接纳和释放回调交给原提交。
+        if (receipt.requestId !== requestId && submissions.has(requestId)) {
+          const submission = submissions.get(requestId)
+          submissions.delete(requestId)
+          requestId = receipt.requestId
+          submission.echo.requestId = requestId
+          submissions.set(requestId, submission)
+        }
+        if (receipt.observed) return completePrompt(key, receipt, retry)
         receipts.set(key, receipt)
         sending = receipt
         publishInput(next => { next.promptError = null; next.promptAttempted = true })

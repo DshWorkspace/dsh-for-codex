@@ -57,7 +57,7 @@ export class AcpSession {
   #configQueue = Promise.resolve()
   #receipts = new Map()
   #scheduledResults = new Map()
-  #steering = new Map()
+  #pendingPrompts = new Map()
   #permissions = new PendingInteractions(settled => {
     this.#running?.agy?.permission(this.#permissions.size > 0)
     this.#publish()
@@ -539,42 +539,36 @@ export class AcpSession {
   /** 用浏览器原始提交做去重。上传收据和引用解析后的正文可以随历史变化。 */
   async prompt(requestId, content, mode = 'queue', submitted = content) {
     if (this.receipt(requestId, submitted)) return
+    // 原提交仍在等待 Agent 确认时，即使人工重试切换了发送方式，也只能等待同一回执。
+    const digest = contentDigest(submitted)
+    const pending = this.#pendingPrompts.get(requestId)
+    if (pending) {
+      if (pending.digest !== digest) throw new AcpHostError('ACP 提交 ID 已经用于不同的内容。', 409)
+      return pending.promise
+    }
     if (this.#queue.waiting.some(item => item.requestId === requestId)) {
       throw new AcpHostError('此条输入已暂停，请在队列中核对。', 409)
     }
     if (!['idle', 'running'].includes(this.#status)) throw new AcpHostError('当前 ACP 会话尚未就绪。', 409)
     this.transport.signal.throwIfAborted()
     const entry = { requestId, content, ...(mode === 'scheduled' && { scheduled: true }) }
-    if (this.#native) {
-      const digest = contentDigest(submitted)
-      const pending = this.#steering.get(requestId)
-      if (pending) {
-        if (pending.digest !== digest) throw new AcpHostError('Grok 提交 ID 冲突。', 409)
-        return pending.promise
-      }
-      if (this.nativeInputs.has(requestId) || this.#log.some(item => item.requestId === requestId)) {
+    const native = this.#native
+    if (native || mode === 'steer') {
+      if (native && (this.nativeInputs.has(requestId) || this.#log.some(item => item.requestId === requestId))) {
         throw new AcpHostError('Grok 已收到或可能已收到此消息，请核对会话。', 409)
       }
       const { blank } = this.info
-      const promise = this.#native.send(entry, mode === 'steer')
-      this.#steering.set(requestId, { digest, promise })
-      try { await promise } finally { this.#steering.delete(requestId) }
-      this.info = { ...this.info, blank: false }
-      this.#confirmPrompt({ entry, blank })
-    } else if (mode === 'steer') {
-      const pending = this.#steering.get(requestId)
-      if (pending) {
-        if (pending.digest !== contentDigest(submitted)) throw new AcpHostError('ACP 插话 ID 已经用于不同内容。', 409)
-        return pending.promise
+      const promise = native ? native.send(entry, mode === 'steer') : this.steer(entry)
+      this.#pendingPrompts.set(requestId, { digest, promise })
+      try { await promise } finally { this.#pendingPrompts.delete(requestId) }
+      if (native) {
+        this.info = { ...this.info, blank: false }
+        this.#confirmPrompt({ entry, blank })
       }
-      if (!this.running) throw new AcpHostError('当前轮次已结束，插话未送达。', 409)
-      const promise = this.steer(entry)
-      this.#steering.set(requestId, { digest: contentDigest(submitted), promise })
-      try { await promise } finally { this.#steering.delete(requestId) }
     } else if (this.running || this.#queue.waiting.length) {
       this.#queue.waiting.push({ ...entry, queued: true })
     } else this.#start(entry)
-    this.#receipts.set(requestId, contentDigest(submitted))
+    this.#receipts.set(requestId, digest)
     this.#publish()
   }
 
@@ -679,10 +673,14 @@ export class AcpSession {
 
   async changeQueue(id, action, prepare) {
     if (this.#native) return this.#native.changeQueue(id, action)
-    if (action?.kind === 'resume') this.#queue.paused = false
-    else await this.#queue.change(this, id, action, prepare)
-    if (!this.running && !this.#queue.paused && this.#queue.waiting.length) this.#start(this.#queue.waiting.shift())
-    this.#publish()
+    try {
+      if (action?.kind === 'resume') this.#queue.paused = false
+      else await this.#queue.change(this, id, action, prepare)
+      if (!this.running && !this.#queue.paused && this.#queue.waiting.length) this.#start(this.#queue.waiting.shift())
+    } finally {
+      // 等插话回执时原轮可能已经发布空队列。失败恢复的原稿和暂停状态也要交付。
+      this.#publish()
+    }
   }
 
   requestPermission(method, params, signal) {
