@@ -7,6 +7,18 @@ import { reuseOrder, reuseWorkspace } from '../workspaces.js'
 const nativeSource = 'dsh'
 const noPaths = { getSnapshot: () => undefined, subscribe: () => () => {} }
 
+/** 各来源与聚合层都通过自己的 retain 取得绑定，等待或操作失败也只释放这次引用。 */
+export async function usingSession(target, options, operation) {
+  const reference = this.retain(target, options)
+  try {
+    await reference.ready
+    options.signal?.throwIfAborted()
+    return await operation(reference)
+  } finally {
+    reference.release()
+  }
+}
+
 function sourcePrefix(sourceId) {
   return sourceId === 'codex' ? codexFileScopePrefix : `${sourceId}:`
 }
@@ -347,15 +359,7 @@ export function createHarnessControllers(sources, restore, baseId,
       if (result.status === 'rejected') throw result.reason
     },
     retain,
-    async using(target, options, operation) {
-      const reference = retain(target, options)
-      try {
-        await reference.ready
-        return await operation(reference)
-      } finally {
-        reference.release()
-      }
-    },
+    using: usingSession,
     async create({ workspaceId, cwd, sessionId, agentPreset } = {}) {
       const [namedOwner, namedId] = sessionId === undefined ? [] : own(sessionId)
       const [workspaceOwner, rawWorkspaceId] = workspaceId === undefined ? [] : own(workspaceId, workspaceIdentity)

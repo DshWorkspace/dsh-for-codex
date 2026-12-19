@@ -11,6 +11,8 @@ import { workspaceProjectId } from '../workspaces.js'
 import { searchResultLimit } from '../thread-search.js'
 import { isLocalSessionId, worktreeSelection } from '../../shared/local-session.js'
 import { codexDisplaySessionId } from './codex-session-id.js'
+import { usingSession } from './harness-controllers.js'
+import { retentionFor, retainSession } from './session-retention.js'
 
 const flatSessionOrderKey = '__flat_session_order__'
 const workspaceSlot = 'sidebar.workspaces'
@@ -43,12 +45,6 @@ function sessionDraft(storage, threadId) {
   return { ...draft, set: setDraft, clear(selection) {
     if (selection && draft.getSnapshot() === selection) setDraft(undefined)
   } }
-}
-
-function changeRetainCount(counts, key, delta) {
-  const count = (counts[key] ?? 0) + delta
-  if (count > 0) counts[key] = count
-  else delete counts[key]
 }
 
 function codexBinding(ctx, thread, catalog, modelDrafts, permissionDrafts, worktreeDrafts, goalDrafts, retention, openWorktree, reviewSubmissionId, open) {
@@ -188,12 +184,7 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
     list.set(phase === snapshot.phase ? snapshot : { ...snapshot, phase })
   }
 
-  function retainInfo(id) {
-    if (!retention.has(id)) {
-      retention.set(id, createSnapshotStore({ referenceCount: 0, retainedBy: {}, retainedFacets: {} }))
-    }
-    return retention.get(id)
-  }
+  const retainInfo = id => retentionFor(retention, id)
 
   const sessions = {
     list,
@@ -214,7 +205,9 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
         return { ok: false, error: remoteFailure(error.message) }
       }
     },
-    retain(target, { source, facets = {}, connection = source !== 'recentViews' }) {
+    retain(target, options) {
+      options.signal?.throwIfAborted()
+      const { source, connection = source !== 'recentViews' } = options
       const id = typeof target === 'string' ? target : target.childSessionId
       const { threads, childThreads } = catalog.store.getSnapshot()
       const thread = childThreads[id] ?? threads.find(item => item.id === id) ?? localSession(id)
@@ -258,24 +251,9 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
         if (!thread.localDraft) void catalog.loadChildren(id)
       }
       const { binding } = record
-      const heldFacets = Object.keys(facets).filter(facet => facets[facet] === true)
-      // 最近会话保留视图缓存。浏览器会把独立的 SSE 计入同源 HTTP/1.1 连接数。
-      function shiftRetention(delta) {
-        observer.update(state => {
-          state.referenceCount += delta
-          changeRetainCount(state.retainedBy, source, delta)
-          for (const facet of heldFacets) changeRetainCount(state.retainedFacets, facet, delta)
-          if (connection && !thread.localDraft) changeRetainCount(state, 'connectionCount', delta)
-        })
-      }
-      shiftRetention(1)
-      if (source === 'mainView') catalog.select(thread, !thread.localDraft && initialization !== 'opening')
-      let released = false
-      function release() {
-        if (released) return
-        released = true
-        shiftRetention(-1)
-        const info = observer.getSnapshot()
+      // 最近视图只保留已发布的窗口，本地草稿尚无原生历史连接。
+      const opening = connection && !thread.localDraft ? binding.ready : undefined
+      const reference = retainSession(observer, binding, opening, options, info => {
         if (source === 'mainView' && !info.retainedBy.mainView && catalog.store.getSnapshot().selected?.id === id) {
           catalog.select(null)
         }
@@ -283,9 +261,9 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
           bindings.delete(id)
           void record.fiber.dispose()
         }
-      }
-      const ready = connection ? binding.ready.then(() => binding) : Promise.resolve(binding)
-      return { sessionId: id, binding, ready, release, [Symbol.dispose]: release }
+      })
+      if (source === 'mainView') catalog.select(thread, !thread.localDraft && initialization !== 'opening')
+      return reference
     },
     async create({ workspaceId, cwd } = {}) {
       const workspace = workspaces.list.getSnapshot().items.find(item => workspaceId === undefined
@@ -317,15 +295,7 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
       }
       return withForkFeedback ? withForkFeedback(archived, perform) : perform()
     },
-    async using(target, options, operation) {
-      const reference = sessions.retain(target, options)
-      try {
-        await reference.ready
-        return await operation(reference)
-      } finally {
-        reference.release()
-      }
-    },
+    using: usingSession,
   }
   // 保留完整的会话绑定和排序，只对侧栏隐藏成员。聚合页使用带来源的显示 ID。
   const execFilter = combineSnapshots([catalog.showExec, observe(projected, state => state.workspaces.execSessionIds)],

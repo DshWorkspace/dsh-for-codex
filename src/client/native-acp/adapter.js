@@ -9,15 +9,11 @@ import { attachAcpHistory } from './history.js'
 import { searchResultLimit } from '../thread-search.js'
 import { acpHistorySupport } from '../../shared/acp-history.js'
 import { waitForRead } from '../../shared/wait-for-read.js'
+import { usingSession } from '../native-dsh/harness-controllers.js'
+import { retentionFor, retainSession } from '../native-dsh/session-retention.js'
 
 function directoryTitle(cwd) {
   return cwd.split(/[\\/]/u).filter(Boolean).at(-1) ?? cwd
-}
-
-function adjustCount(counts, key, delta) {
-  const count = (counts[key] ?? 0) + delta
-  if (count) counts[key] = count
-  else delete counts[key]
 }
 
 /** ACP 来源使用 Agent 原生 ID，聚合控制器负责添加浏览器展示前缀。 */
@@ -221,16 +217,13 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     })()
   }
 
-  function retainInfo(id) {
-    if (!retention.has(id)) retention.set(id, createSnapshotStore({ referenceCount: 0, retainedBy: {}, retainedFacets: {} }))
-    return retention.get(id)
-  }
+  const retainInfo = id => retentionFor(retention, id)
 
   function retain(id, options) {
     options.signal?.throwIfAborted()
     const info = infos.get(id)
     if (!info) throw new Error('找不到 ACP 会话。')
-    const { source, facets = {}, connection = source !== 'recentViews' } = options
+    const { source, connection = source !== 'recentViews' } = options
     const observer = retainInfo(id)
     let record = bindings.get(id)
     if (!record) {
@@ -262,39 +255,22 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
           return { ok: false, error: acpFailure(error) }
         }
       }
-      record = { ...session, fiber, token, connections: 0 }
+      record = { ...session, fiber, token }
       bindings.set(id, record)
     }
-    const heldFacets = Object.keys(facets).filter(key => facets[key] === true)
-    function shift(delta) {
-      observer.update(state => {
-        state.referenceCount += delta
-        adjustCount(state.retainedBy, source, delta)
-        for (const key of heldFacets) adjustCount(state.retainedFacets, key, delta)
+    const lifetime = options.signal ? AbortSignal.any([options.signal, signal]) : signal
+    const reference = retainSession(observer, record.binding, connection ? record.ready : undefined,
+      { ...options, signal: lifetime }, info => {
+        if (!info.connectionCount) record.disconnect()
+        if (!info.referenceCount) {
+          bindings.delete(id)
+          void record.fiber.dispose()
+        }
+        publish()
       })
-      if (connection) record.connections += delta
-      publish()
-    }
-    shift(1)
+    publish()
     if (connection) record.connect()
-    const waiter = new AbortController()
-    let released = false
-    function release() {
-      if (released) return
-      released = true
-      waiter.abort(options.signal?.reason)
-      options.signal?.removeEventListener('abort', release)
-      shift(-1)
-      if (!record.connections) record.disconnect()
-      if (!observer.getSnapshot().referenceCount) {
-        bindings.delete(id)
-        void record.fiber.dispose()
-      }
-    }
-    options.signal?.addEventListener('abort', release, { once: true })
-    const ready = waitForRead(connection ? record.ready : Promise.resolve(record.binding), AbortSignal.any([waiter.signal, signal]))
-    void ready.catch(() => {})
-    return { sessionId: id, binding: record.binding, ready, release, [Symbol.dispose]: release }
+    return reference
   }
 
   function scopeOf(scope) {
@@ -371,15 +347,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       receipts.update(state => { delete state[id] })
     },
     mark, unreadIds, receipts,
-    async using(target, options, operation) {
-      const reference = retain(target, options)
-      try {
-        await reference.ready
-        return await operation(reference)
-      } finally {
-        reference.release()
-      }
-    },
+    using: usingSession,
   }
   const workspaces = {
     list: workspaceList, initializeDefault: async () => undefined,

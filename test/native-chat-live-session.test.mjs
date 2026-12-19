@@ -297,6 +297,42 @@ function turn(id, status, items) {
 const ask = { id: 'ask', type: 'userMessage', content: [{ type: 'text', text: 'native question' }] }
 const answer = { id: 'answer', type: 'agentMessage', text: 'native reply' }
 
+test('Codex 取消历史等待只释放对应引用，迟到的首帧不执行已取消的操作', async t => {
+  const source = mockTransport(t)
+  const thread = { id: 's', cwd: '/project', status: { type: 'idle' } }
+  const store = createSnapshotStore({ threads: [thread], newThreadIds: [], projects: [], workspacePaths: {}, childThreads: {} })
+  const ctx = {
+    effect: install => t.after(install()),
+    plugin() {
+      const stops = []
+      const ctx = { effect: install => stops.push(install()), extend: extra => ({ ...ctx, ...extra }) }
+      return { ctx, dispose() { for (const stop of stops.reverse()) stop?.() } }
+    },
+  }
+  const { sessions } = createCodexControllers(ctx, { store, loadChildren() {}, select() {} }, undefined, undefined, true)
+  const info = sessions.retainInfo(thread.id)
+  const active = sessions.retain(thread.id, { source: 'mainView', facets: { conversation: true } })
+  const waiter = new AbortController()
+  const operation = t.mock.fn()
+  const pending = sessions.using(thread.id, { source: 'skillCatalog', signal: waiter.signal }, operation)
+  const released = sessions.retain(thread.id, { source: 'sidebarView' })
+  released.release()
+  const cancelled = assert.rejects(pending, { name: 'AbortError' })
+  const dropped = assert.rejects(released.ready, { name: 'AbortError' })
+  waiter.abort()
+  await source().onmessage({ data: JSON.stringify({ type: 'snapshot', mode: 'live', page: { data: [] } }) })
+  await Promise.all([active.ready, cancelled, dropped])
+  assert.equal(operation.mock.callCount(), 0)
+  assert.equal(info.getSnapshot().connectionCount, 1)
+  assert.equal(info.getSnapshot().retainedFacets.conversation, 1)
+  assert.ok(!source().closed)
+  active.release()
+  assert.equal(info.getSnapshot().referenceCount, 0)
+  assert.equal(source().closed, true)
+  assert.throws(() => sessions.retain(thread.id, { source: 'mainView', signal: waiter.signal }), { name: 'AbortError' })
+  assert.equal(sessions.binding(thread.id), undefined)
+})
+
 test('dsh-context 复用原生聊天序号，晚到调用与历史分页不会错配正文，重连清除时间线', async t => {
   const source = mockTransport(t)
   const slots = { entries: name => name === 'conversation.input.overlay' ? [{ options: { id: 'context-modal' } }] : [] }
