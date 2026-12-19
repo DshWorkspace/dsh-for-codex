@@ -38,7 +38,7 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
   const stream = peer.watch('AttachSession', { sessionId, clientInstanceId }, signal)
   const live = { signal, children: new Map(), peer, sessionId, clientInstanceId, queue: [], interactions: [], tasks: [],
     close: () => controller.abort(), send, cancel, changeQueue, refreshQueue }
-  let turnId, settledId, observedInput
+  let turnId, turnUsage, settledId, observedInput
   let queueRequest = 0
   let historyRevision
   let work = []
@@ -125,8 +125,17 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
     const time = Number(event.recordedAtMs) || Date.now()
     if (turnStarted) {
       turnId = turnStarted.turnId
+      turnUsage = undefined
       record.update({ sessionUpdate: 'state_update', state: 'running' })
     } else if (update) {
+      // Grok 2 的整轮用量随 turnEnded 先到，只有匹配的 turnSettled 才能结束本轮。
+      if (update.turnEnded) {
+        const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens } = update.turnEnded
+        if (inputTokens != null && outputTokens != null) {
+          turnUsage = { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens }
+        }
+        return
+      }
       const user = update.userMessageAppended?.userMessage
       const entry = user ? userEntry(user, time, submitted.get(user.messageId)) : stepEntry(update, time)
       if (entry) {
@@ -154,7 +163,7 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
       settledId = turnId
       turnId = undefined
       if (live.pending?.turnId === turnSettled.turnId) live.pending = undefined
-      const usage = turnSettled.usage
+      const usage = turnSettled.usage ?? turnUsage
       if (usage) record.update({ sessionUpdate: 'turn_completed', usage: { ...usage,
         totalTokens: Number(usage.inputTokens ?? 0) + Number(usage.outputTokens ?? 0) } })
       record.update({ sessionUpdate: 'state_update', state: 'idle', stopReason: stopReason(turnSettled.outcome) })

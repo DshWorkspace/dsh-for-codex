@@ -239,6 +239,36 @@ test('原生附着保留共用事件编号的状态及消息，两处观察只�
   assert.equal(requests.some(req => req.method === 'PushAgentHostSessionPermissions'), false)
 })
 
+test('Grok 只在所属轮次结算时采纳 turnEnded 用量，重复回执不叠加，后续缺项不沿用', { timeout: 8000 }, async t => {
+  const { watch, push } = await setup(t)
+  const next = await watch(id)
+  await next(state => state.log.some(entry => entry.update?.content?.text === '第一段'))
+  const emit = event => push('AttachSession', event)
+  const usage = { inputTokens: '205', outputTokens: '45', cacheReadTokens: '60', cacheWriteTokens: '0', reasoningTokens: '7' }
+  emit({ interactionUpdate: { turnEnded: { ...usage, finishReason: 'MODEL_FINISH_REASON_STOP' } } })
+  emit({ turnSettled: { turnId: 'other' } })
+  emit({ conversationState: { tokenDetails: { usedTokens: 250, maxTokens: 1000 } } })
+  const pending = await next(state => state.log.at(-1)?.update?.sessionUpdate === 'usage_update')
+  assert.equal(pending.status, 'running')
+  assert.equal(acpProjections(pending).tokenUsage, undefined)
+  emit({ turnSettled: { turnId: 'external' } })
+  const first = await next(state => state.status === 'idle')
+  assert.deepEqual(acpProjections(first).tokenUsage, {
+    totalTokens: 250, uncachedInputTokens: 145, outputTokens: 45, cacheReadTokens: 60, cacheWriteTokens: 0, reasoningTokens: 7,
+  })
+  for (const turnId of ['missing', 'both']) {
+    emit({ turnStarted: { turnId } })
+    emit({ interactionUpdate: { userMessageAppended: { userMessage: { text: turnId, messageId: turnId } } } })
+    if (turnId === 'both') emit({ interactionUpdate: { turnEnded: usage } })
+    emit({ turnSettled: { turnId, ...(turnId === 'both' && { usage }) } })
+  }
+  const final = await next(state => state.status === 'idle' && state.log.filter(entry => entry.kind === 'done').length === 3)
+  const { codexStats, tokenUsage } = acpProjections(final)
+  assert.equal(codexStats.byTurn.get('2').usage, undefined)
+  assert.equal(codexStats.byTurn.get('3').usage.outputTokens, 45)
+  assert.equal(tokenUsage.totalTokens, 500)
+})
+
 test('Grok 原生队列投递去重，审批跟随另一端的撤销，过期队列版本不能写入', { timeout: 8000 }, async t => {
   const { watch, action, requests, push } = await setup(t)
   const next = await watch(id)

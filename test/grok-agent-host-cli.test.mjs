@@ -11,6 +11,7 @@ import { openAcpSettings } from '../src/host/acp-settings.mjs'
 import { openAcpClient } from '../src/host/acp/service-client.mjs'
 import { serviceLocation } from '../src/host/acp/service-protocol.mjs'
 import { acpHistoryTurns } from '../src/shared/acp-history.js'
+import { acpProjections } from '../src/client/native-acp/projections.js'
 import { acpRequests, assertProcessExited, prompt } from './support/acp-agent.mjs'
 
 const command = process.env.DSH_GROK_TEST_BIN
@@ -48,6 +49,9 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
           created: Math.floor(Date.now() / 1000), choices: [choice] }) + '\n\n')
         await delay(45)
       }
+      res.write('data: ' + JSON.stringify({ id: 'mock', model: 'local-probe', object: 'chat.completion.chunk', choices: [],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, prompt_tokens_details: { cached_tokens: 30 } },
+      }) + '\n\n')
       res.end('data: [DONE]\n\n')
     })
     server.listen(0, '127.0.0.1')
@@ -107,7 +111,14 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     assert.equal(resumed.queue[0].requestId, queued.queue[0].requestId)
     await second.action(submitted)
     await second.action({ action: 'permission', sessionId, requestId, optionId: 'allow' })
-    await next(state => state.status === 'idle' && state.log.filter(item => item.before).length === 2)
+    const settled = await next(state => state.status === 'idle' && state.log.filter(item => item.before).length === 2)
+    // 第一轮调用工具后再答复，第二轮直接答复。整轮速度应包含三次调用的全部输出。
+    const { codexStats, tokenUsage } = acpProjections(settled)
+    assert.equal(codexStats.byTurn.get('1').usage.outputTokens, 40)
+    assert.equal(codexStats.byTurn.get('2').usage.outputTokens, 20)
+    assert.equal(codexStats.timedTokens, 60)
+    assert.equal(tokenUsage.cacheReadTokens, 90)
+    assert.equal(tokenUsage.totalTokens, 360)
     assert.equal(await readFile(file, 'utf8'), 'accepted')
     const draft = (await second.action({ action: 'new', cwd })).session
     await stop()
@@ -121,6 +132,9 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     assert.deepEqual(turns.map(turn => turn.answered), [true, true])
     const fork = await third.action({ action: 'fork', sessionId, turn: 0, turnCount: 2, anchor: turns[0].fork })
     assert.notEqual(fork.session.sessionId, sessionId)
+    const branch = await third.watch(fork.session.sessionId, agentId, third.owner.signal, false, cwd)
+    const child = await branch(state => state.status === 'idle')
+    assert.deepEqual(acpHistoryTurns(child.log).map(turn => turn.content[0].text), ['create the file'])
     await third.action({ action: 'rewind', sessionId, turn: 1, turnCount: 2, anchor: turns[1].rewind })
     await reloaded(state => acpHistoryTurns(state.log).length === 1)
     assert.equal(await readFile(file, 'utf8'), 'accepted')
