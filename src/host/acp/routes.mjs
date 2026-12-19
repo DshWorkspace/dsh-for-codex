@@ -165,7 +165,10 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
         if (!source.brand) quota.configure(undefined)
       }
       for (const session of records.values()) {
-        if (session.transport === transport) session.disconnect(transport.signal.reason, retired)
+        if (session.transport !== transport) continue
+        session.disconnect(transport.signal.reason, retired)
+        // 不支持主动关闭的来源只在连接断开后才有机会回收已加载的正文。
+        history.releaseWhenIdle(session)
       }
       if (retired && (transport.attach || startup?.connection === 'agent-host')) {
         discovered.clear()
@@ -258,6 +261,8 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
         } else record.useNewSession(transport, response, capabilities, approval)
         for (const update of connection.updates.get(response.sessionId) ?? []) record.update(update)
         if (defaults) await record.applyDefaults(defaults)
+        // 原生新建时就已附着，客户端可能在收到会话 ID 之前离开。
+        if (capabilities.agentHost) history.releaseWhenIdle(record)
         return record.info
       } finally {
         if (!--connection.creating) connection.updates.clear()

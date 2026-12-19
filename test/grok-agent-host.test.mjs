@@ -14,6 +14,8 @@ import { toolUpdate } from '../src/host/acp/grok/projection.mjs'
 import { grokHistory } from '../src/host/acp/grok/history.mjs'
 import { mutateHistory } from '../src/host/acp/history-actions.mjs'
 import { projectAcpEvents } from '../src/client/native-acp/events.js'
+import { attachGrok } from '../src/host/acp/grok/live.mjs'
+import { AcpSession } from '../src/host/acp/session.mjs'
 import { acpRequests, fixtureAgent, prompt } from './support/acp-agent.mjs'
 
 const cwd = process.cwd()
@@ -178,8 +180,63 @@ async function setup(t, { managed = false, signedIn = !managed, catalog, checkpo
     assert.equal(list.capabilities.agentHost, true)
     assert.deepEqual(list.capabilities.models[0].options.map(item => item.value), ['grok-4.7', 'grok-4.5'])
   }
-  return { ...api, push, requests, cli, schedule: runtime.schedule }
+  return { ...api, push, requests, cli, schedule: runtime.schedule, watches }
 }
+
+test('原生空草稿没有观察者时释放明细流，再次打开保留身份和已选模式', { timeout: 12000 }, async t => {
+  const { action, json, watch, watches, requests } = await setup(t, { managed: true })
+  const { session: { sessionId } } = await action({ action: 'new', cwd, defaults: { mode: 'plan' } })
+  const closed = ['AttachSession', 'WatchSessionTurnLifecycle', 'WatchSessionInteractions', 'WatchSessionBackgroundWork']
+  // 创建后网页可以在开始观察之前离开。不要依赖另一个视图的关闭事件。
+  await json('sessions', { agentId })
+  await Promise.all(closed.map(method => once(watches.get(method), 'close')))
+  assert.ok(!watches.get('WatchSessions').closed)
+  const next = await watch(sessionId)
+  const restored = await next(state => state.status === 'idle')
+  const listed = await json('sessions', { agentId })
+  assert.equal(listed.sessions[0].sessionId, sessionId)
+  assert.ok(closed.every(method => !watches.get(method).closed))
+  assert.equal(restored.info.blank, true)
+  assert.equal(restored.configOptions.find(option => option.id === 'mode').currentValue, 'plan')
+  assert.equal(requests.filter(req => req.method === 'CreateSession').length, 1)
+  assert.equal(requests.filter(req => req.method === 'AttachSession').length, 2)
+})
+
+test('Grok 队列移除确认后释放原始附件，保留提交去重，移除失败时仍能读取', async t => {
+  const record = new AcpSession({ sessionId: id, cwd }, () => {})
+  let queue = [], sent = 0, fail = true
+  const peer = {
+    async *watch(method, params, signal) {
+      if (method === 'AttachSession') yield { conversationState: {} }
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+    },
+    async call(method, params) {
+      if (method === 'SendAction') {
+        sent++
+        queue = [{ turnId: 'queued', action: params.action }]
+        return { turnId: 'queued' }
+      }
+      if (method === 'ListQueuedTurns') return { turns: queue, queueRevision: 1 }
+      assert.equal(method, 'CancelQueuedTurn')
+      if (fail) throw new Error('refused')
+      queue = []
+    },
+  }
+  await record.open({ signal: t.signal, ready: { agentHost: true },
+    attach: session => attachGrok(session, peer, t.signal, undefined, async () => {}, session.nativeInputs) })
+  const blocks = [{ type: 'image', mimeType: 'image/png', data: 'A'.repeat(1024 * 1024) }]
+  await record.prompt('request', blocks)
+  await record.nativeSession.refreshQueue()
+  const remove = () => record.changeQueue(record.snapshot.queue[0].itemId, { kind: 'remove' })
+  await assert.rejects(remove(), /refused/)
+  assert.equal(record.nativeInputs.get('request'), blocks)
+  fail = false
+  await remove()
+  assert.deepEqual(record.snapshot.queue, [])
+  assert.equal(record.nativeInputs.size, 0)
+  await record.prompt('request', blocks)
+  assert.equal(sent, 1)
+})
 
 test('Grok 冷启动只把确认没有轮次的空闲会话当草稿，外部首发后恢复历史', async t => {
   const idle = { workspace: { workspacePaths: [cwd] }, status: 'AGENT_HOST_SESSION_STATUS_IDLE',

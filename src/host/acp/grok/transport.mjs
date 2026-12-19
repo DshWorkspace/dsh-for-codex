@@ -48,6 +48,7 @@ export function openGrokTransport(subprocess, config, owner, directoryChanged) {
   const signal = AbortSignal.any([owner, lifetime.signal])
   const close = error => lifetime.abort(error)
   const instances = new Map()
+  const draftModes = new WeakMap()
   const clientInstanceId = randomUUID()
   const configured = new Map()
   const home = grokHome(config.env)
@@ -126,7 +127,9 @@ export function openGrokTransport(subprocess, config, owner, directoryChanged) {
     }
     const { state, log, live } = await attachGrok(record, peer, signal, client, verify, record.nativeInputs)
     if (own) live.approval = configured.get(sessionId)
-    live.mode = modes.indexOf(grokMode(state.mode)) + 1 || undefined
+    // 工作模式随首条消息才交给 daemon。空草稿重新附着时保留网页已选的值。
+    if (log.length || !record.info.blank) draftModes.delete(record)
+    live.mode = draftModes.get(record) ?? (modes.indexOf(grokMode(state.mode)) + 1 || undefined)
     live.model = row.requestedModel?.modelId || row.modelId || catalog.defaultModelId
     live.parameters = row.requestedModel?.parameters ?? []
     live.configure = async (configId, value) => {
@@ -139,8 +142,10 @@ export function openGrokTransport(subprocess, config, owner, directoryChanged) {
         }
       } else {
         if (!option?.options.some(item => item.value === value)) throw unavailable()
-        if (configId === 'mode') live.mode = modes.indexOf(value) + 1
-        else {
+        if (configId === 'mode') {
+          live.mode = modes.indexOf(value) + 1
+          if (record.info.blank) draftModes.set(record, live.mode)
+        } else {
           const modelId = configId === 'model' ? value : live.model
           const parameters = configId === 'model' ? [] : [...live.parameters.filter(p => p.id !== configId), { id: configId, value }]
           await peer.call('SetSessionModel', { sessionId, requestedModel: { modelId, parameters } })

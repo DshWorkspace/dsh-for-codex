@@ -112,8 +112,11 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
       order.splice(order.indexOf(row.turnId), 1)
       order.splice(change.index, 0, row.turnId)
       await peer.call('ReorderQueuedTurns', { sessionId, turnIds: order })
-    } else if (change?.kind === 'remove') await peer.call('CancelQueuedTurn', target)
-    else if (change?.kind === 'edit') {
+    } else if (change?.kind === 'remove') {
+      await peer.call('CancelQueuedTurn', target)
+      // 只有原生队列确认取消后才释放附件。提交去重仍由会话回执负责。
+      submitted.delete(row.requestId)
+    } else if (change?.kind === 'edit') {
       const text = change.content?.map(block => block.text).join('')
       if (!text?.trim()) throw new AcpHostError('请输入新的消息正文。', 400)
       await peer.call('EditQueuedTurn', { ...target, userMessage: { text } })

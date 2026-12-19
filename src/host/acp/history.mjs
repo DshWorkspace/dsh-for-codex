@@ -96,7 +96,12 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     }
     function schedule() {
       clearTimeout(timer)
-      if (record.transport !== transport || transport.signal.aborted) return cancel()
+      if (record.transport !== transport || transport.signal.aborted) {
+        // 视图已经离开，连接在关闭前自行断开。撤销自己的订阅后再交回近期缓存。
+        cancel()
+        keepRecent(record)
+        return
+      }
       if (record.busy) return
       timer = setTimeout(() => { void closeIdle().catch(() => {}) }, 5000)
       timer.unref()
@@ -104,6 +109,14 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     async function closeIdle() {
       const { status, acpManagement, queue, log, revision } = record.snapshot
       if (record.busy || status !== 'idle' || queue.length || acpManagement.tasks.length) return
+      // Agent Host 已为原生空草稿分配身份。首条待发项也可能已撤销，不能只看草稿标记。
+      // 没有持久化输入时只撤掉明细流，保留 daemon 中的会话和权限。
+      if (capabilities.agentHost && !log.some(entry => entry.kind === 'prompt')) {
+        cancel()
+        record.detach(transport)
+        keepRecent(record)
+        return
+      }
       if (!await stored(record, transport, log)) return
       await checkWriter(transport, record)
       // 落盘核对期间重新进入的页面或写操作会撤销本次释放。已发出的 close 则必须等响应。
@@ -472,5 +485,5 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     })
   }
 
-  return { list, read, watch, notify, use, action, handles: action => actions.has(action) }
+  return { list, read, watch, notify, use, action, releaseWhenIdle, handles: action => actions.has(action) }
 }

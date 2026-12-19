@@ -1170,6 +1170,29 @@ function idleClock(t) {
   }
 }
 
+test('最后一个观察者离开后发生异常断流，历史仍受近期缓存上限约束', async t => {
+  const advance = idleClock(t)
+  const f = fixture(readable, assert.fail)
+  const visited = []
+  for (let i = 0; i < 24; i++) {
+    const row = { sessionId: 'disconnect-' + i, cwd }
+    const record = new AcpSession(row, () => {})
+    f.records.set(row.sessionId, record)
+    record.useNewSession(f.transport, {}, readable)
+    const view = new AbortController()
+    await f.history.watch(record, view.signal)
+    record.update(chunk('agent', 'response'))
+    view.abort()
+    record.disconnect(new Error('stream closed'))
+    visited.push(record)
+  }
+  await advance()
+  assert.equal(visited.filter(record => record.snapshot.log.length).length, 16)
+  assert.equal(visited[0].snapshot.log.length, 0)
+  assert.equal(visited.at(-1).snapshot.log.length, 1)
+  assert.deepEqual(f.calls, [])
+})
+
 test('最后一个观察者离开才关闭，短暂重连撤销关闭，再次查看从头读取并保留提交回执', async t => {
   const advance = idleClock(t)
   const f = fixture(readable, (method, params, emit) => {
