@@ -75,7 +75,9 @@ async function readPage(peer, sessionId, ids, cache, submitted, signal) {
     if (shell) {
       const args = decode('Command', cache.get(shell.command))
       const success = shell.output && decode('ShellOutput', cache.get(shell.output))
-      log.push(stepEntry({ toolCallCompleted: { callId: ids[index], toolCall: { shellToolCall: { args, result: { success } } } } }, 0))
+      // 原生 Shell 自成一轮。保留边界，让重放、分支校验和用量索引能区别于模型发起的工具。
+      const toolCall = { shellToolCall: { args, result: { success } } }
+      log.push({ ...stepEntry({ toolCallCompleted: { callId: ids[index], toolCall } }, 0), kind: 'shell' })
       continue
     }
     const user = users[index]

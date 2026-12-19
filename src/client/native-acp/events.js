@@ -36,8 +36,10 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
   const backgroundTools = new Map()
   const turns = []
   let turn
-  function open(time, requestId) {
-    turn = { time, requestId, items: [], tools: new Map() }
+  function open(time, requestId, historyTurn) {
+    // 展示窗口也能包含没有输入的通知。统计只关联共享索引确认的原生轮次。
+    const id = historyTurn ? String(historyTurn.index + 1) : 'unindexed:' + turns.length
+    turn = { time, requestId, id, items: [], tools: new Map() }
     turns.push(turn)
     return turn
   }
@@ -63,14 +65,15 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
       const { time, update } = entry
       const blocks = () => contentBlocks(entry, 'acp:' + position, attachments)
       if (history[nextInput]?.start === position) {
-        nextInput++
+        const indexed = history[nextInput++]
         // 没有显式结束事件的历史沿用该轮最后一条记录的时间，不能把等待用户输入的时间算进去。
         const previous = log[position - 1]
         finish(previous?.replay ? previous.time : time, { kind: 'completed' })
         messages.clear()
+        open(time, entry.kind === 'prompt' ? entry.requestId : undefined, indexed)
       }
       if (entry.kind === 'prompt' || entry.kind === 'steer') {
-        const current = turn ?? open(time, entry.kind === 'prompt' ? entry.requestId : undefined)
+        const current = turn ?? open(time)
         current.items.push({ kind: 'user', time, position, blocks: blocks(), rpcId: entry.requestId, steer: entry.kind === 'steer' })
         continue
       }
@@ -228,6 +231,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           if (item.call.status === 'in_progress' && item.call.rawInput?.run_in_background && item.call.rawOutput) {
             backgroundTools.set(id, item)
           } else backgroundTools.delete(id)
+          if (entry.kind === 'shell') finish(time, { kind: 'completed' })
           break
         }
       }
@@ -243,7 +247,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
       const turn = index + 1
       const row = createTurnEmitter(emit, turn)
       let usedStep = false
-      row.start(time, String(turn))
+      row.start(time, turns[index].id)
       row.nextStep(time)
       for (let index = 0; index < items.length; index++) {
         const item = items[index]

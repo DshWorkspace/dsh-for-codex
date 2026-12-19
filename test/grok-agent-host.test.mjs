@@ -11,11 +11,59 @@ import { createAcpRuntime } from '../src/host/acp/routes.mjs'
 import { acpHistoryTurns } from '../src/shared/acp-history.js'
 import { acpProjections } from '../src/client/native-acp/projections.js'
 import { toolUpdate } from '../src/host/acp/grok/projection.mjs'
+import { grokHistory } from '../src/host/acp/grok/history.mjs'
+import { mutateHistory } from '../src/host/acp/history-actions.mjs'
+import { projectAcpEvents } from '../src/client/native-acp/events.js'
 import { acpRequests, fixtureAgent, prompt } from './support/acp-agent.mjs'
 
 const cwd = process.cwd()
 const id = 'existing'
 const agentId = 'fixture'
+
+// 三个独立的原生 Turn。a、b 分别有 1 秒和 3 秒的运行记录，s 是没有用户消息的 Shell。
+function readTurns(...ids) {
+  const data = {
+    'Yw==': 'CgNwd2Q=', 'bw==': 'CgNkaXI=', 'cw==': 'EgYKAWMSAW8=',
+    'YTE=': 'CgpxdWVzdGlvbiBhEgFhIAFSCGJlZm9yZS1h', 'YTI=': 'CgoKCGFuc3dlciBh', 'YQ==': 'ChkKAmExEgJhMhoGdHVybi1higEGGOgHINAP',
+    'YjE=': 'CgpxdWVzdGlvbiBiEgFiIAJSCGJlZm9yZS1i', 'YjI=': 'CgoKCGFuc3dlciBi', 'Yg==': 'ChkKAmIxEgJiMhoGdHVybi1iigEGGLgXIPAu',
+  }
+  const peer = { caps: [], async call(method, { blobIds }) {
+    assert.equal(method, 'GetSessionBlobs')
+    return { blobs: blobIds.map(blobId => ({ blobId, data: data[blobId] })) }
+  } }
+  return grokHistory(peer, id, { turns: ids.map(key => Buffer.from(key).toString('base64')) })
+}
+
+test('Grok 独立命令前后的回答只取所属运行的计时、模式和分支位置', async () => {
+  const capabilities = { agentHost: true }
+  const log = await readTurns('s', 'a', 's', 'b')
+  const entries = projectAcpEvents(log, 'idle', agentId, new Map(), cwd, capabilities)
+  const { codexStats, codexTurnEnvironments } = acpProjections({ log, capabilities, status: 'idle' })
+  const answers = []
+  let key
+  for (const { event: { type, data } } of entries) {
+    if (type === 'turn/start') key = data.codexTurnId
+    if (type === 'tool/call') assert.equal(codexStats.byTurn.get(key)?.durationMs, undefined)
+    if (type === 'assistant/message') {
+      answers.push([data.message.content[0].text, codexStats.byTurn.get(key)?.durationMs, codexTurnEnvironments.get(key)?.workMode])
+    }
+  }
+  assert.deepEqual(answers, [['answer a', 1000, 'default'], ['answer b', 3000, 'ask']])
+  assert.equal(entries.filter(row => row.event.type === 'user/message').length, 2)
+  const a = acpHistoryTurns(log, capabilities).find(turn => turn.requestId === 'a')
+  assert.equal(a.fork?.baseHistoryBlobId, undefined)
+})
+
+test('Grok 末轮之后追加独立命令时，过期的回复分支不能变成整会话分支', async t => {
+  const capabilities = { agentHost: true, sessionCapabilities: { fork: {} } }
+  const log = await readTurns('a')
+  const record = { info: { sessionId: id, cwd }, snapshot: { log } }
+  const [turn] = acpHistoryTurns(log, capabilities)
+  const transport = { ready: capabilities, read: () => readTurns('a', 's'), agent: { request: assert.fail } }
+  await assert.rejects(mutateHistory(transport, record, {
+    action: 'fork', turn: 0, turnCount: 1, anchor: turn.fork,
+  }, t.signal), { status: 409 })
+})
 
 // 真实 HTTP/2 和 Connect 帧。刻意拆开长度字段，并在同一个数据块放入同 eventId 的快照与运行通知。
 function frame(value) {

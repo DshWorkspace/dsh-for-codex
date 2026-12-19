@@ -43,8 +43,14 @@ function projectCalls(agyCalls, entries) {
   const calls = new Map()
   if (!agyCalls) return calls
   const messages = new Map()
+  const replies = new Map()
+  let turnId
   for (const { event: { type, data } } of entries) {
-    if (type === 'assistant/message' && data.acpPosition != null) messages.set(data.acpPosition, data.message.id)
+    if (type === 'turn/start') turnId = data.codexTurnId
+    else if (type === 'assistant/message' && data.acpPosition != null) {
+      messages.set(data.acpPosition, data.message.id)
+      replies.set(turnId, data.acpPosition)
+    } else if (type === 'tool/call' || type === 'compaction/end') replies.delete(turnId)
   }
   for (const [id, rows] of Object.entries(agyCalls)) {
     let previous
@@ -54,6 +60,7 @@ function projectCalls(agyCalls, entries) {
       const inputDelta = input != null && previous != null ? input - previous : undefined
       previous = row.compaction ? undefined : input
       return { index, time: row.time, usage, inputDelta, messageId: messages.get(row.messagePosition),
+        ...(!row.tools?.length && row.messagePosition != null && replies.get(id) === row.messagePosition && { finalReply: true }),
         ...(row.model && { model: row.model }),
         tools: row.tools?.map(key => ({ id: 'acp:' + id + ':' + key })), ...(row.compaction && { compaction: {} }) }
     }))
@@ -103,8 +110,12 @@ export function createAcpUsage() {
       const update = entry.update
       if (update?.childSessionId) continue
       if (turns[next]?.start === i) {
-        current = { start: entry, index: next, base: through === next - 1 ? cumulative : undefined }
-        next++
+        const { index } = turns[next++]
+        if (entry.kind === 'shell') {
+          current = undefined
+          continue
+        }
+        current = { start: entry, index, base: through === index - 1 ? cumulative : undefined }
         readings.push(current)
         changed = true
       }
@@ -168,17 +179,17 @@ export function createAcpUsage() {
       const details = calls.get(id)
       const last = details?.at(-1)
       // 最后一次工具调用可能已经落盘但最终答复还没有。整轮回执优先于残缺的日志前缀。
-      const complete = details?.length && details.every(call => call.usage) && (!row.usage || last.messageId || last.compaction)
+      const complete = details?.length && details.every(call => call.usage) && (!row.usage || last.finalReply)
       const usage = complete ? details.reduce((sum, call) => combine(sum, call.usage), undefined) : row.usage ?? row.delta
       const key = capabilities?.grok ? turns[row.index].promptIndex : row.start.nativeTurn
       const native = grokMetrics?.[key]
       const agy = agyCalls?.[id]
-      const ended = row.index < readings.length - 1 || status === 'idle' || turns[row.index].ended
+      const ended = status === 'idle' || turns[row.index].ended
       // 终端回放的时间只精确到秒。用同一输入的首个请求与最终回答核对原生起止，
       // 不把仍在等待工具或子任务的中间回答算作整轮结束。
       const start = agy?.[0]?.startedAt
       const end = agy?.at(-1)?.completedAt
-      const measured = ended && last?.messageId && !last.tools?.length && end >= start
+      const measured = ended && last?.finalReply && end >= start
       const durationMs = row.durationMs ?? (measured ? end - start : undefined)
       const ttftMs = native?.ttftMs ?? agy?.[0]?.ttftMs
       updates[id] = { calls: details?.length ?? native?.calls ?? row.calls, durationMs, usage,

@@ -12,6 +12,31 @@ const done = (time, usage) => ({ kind: 'done', time, usage })
 const usage = (inputTokens, outputTokens, cachedReadTokens) => ({ inputTokens, outputTokens, cachedReadTokens,
   totalTokens: inputTokens + outputTokens })
 
+test('agy 的中间答复和压缩不能用部分明细覆盖已结算的整轮用量', () => {
+  const capabilities = { antigravity: true }
+  const log = [prompt(10, 'ask'), update('agent_message_chunk', { content: message('reading')[0] }, 11),
+    update('tool_call', { toolCallId: 'read', status: 'completed' }, 12),
+    update('compaction_update', { status: 'completed' }, 13),
+    update('agent_message_chunk', { content: message('answer')[0] }, 14), done(15, usage(300, 20))]
+  const turns = acpHistoryTurns(log)
+  const entries = createAcpEventProjector('agy', '/work', capabilities)(log, 0, 'idle', new Map(), turns)
+  const project = createAcpProjections()
+  const read = (calls, from = log.length) => project({ log, status: 'idle', capabilities,
+    agyCalls: { 1: calls } }, undefined, from, turns, entries)
+  const first = { messagePosition: 1, tools: ['read'], usage: usage(100, 5, 10) }
+  const compact = { compaction: true, usage: usage(100, 5, 20) }
+  const last = { messagePosition: 4, usage: usage(100, 10, 30) }
+  assert.equal(read([], 0).tokenUsage.totalTokens, 320)
+  for (const prefix of [[first], [first, compact]]) {
+    const partial = read(prefix)
+    assert.equal(partial.tokenUsage.totalTokens, 320)
+    assert.equal(partial.codexStats.byTurn.get('1').usage.outputTokens, 20)
+  }
+  const full = read([first, compact, last])
+  assert.equal(full.tokenUsage.totalTokens, 320)
+  assert.equal(full.tokenUsage.cacheReadTokens, 60)
+})
+
 test('ACP 根轮次的 v1 回执、Grok 结算和 v2 空闲记录各计一次，分片和子会话不影响整轮速度', () => {
   const first = usage(100, 20, 30)
   const second = { input_tokens: 200, output_tokens: 25, cached_input_tokens: 120, total_tokens: 225 }

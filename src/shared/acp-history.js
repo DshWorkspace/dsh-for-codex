@@ -69,6 +69,13 @@ export function createAcpTurnIndex() {
       const { update } = entry
       if (update?.childSessionId) continue
       const kind = update?.sessionUpdate
+      // 独立命令占用原生历史位置，但没有用户输入、模型调用或可编辑消息。
+      if (entry.kind === 'shell') {
+        if (current) current.ended = true
+        current = undefined
+        turns.push({ start: index, index: turns.length, content: [], ended: true })
+        continue
+      }
       if (kind === 'cursor_update') {
         if (update.cursorId && update.anchor) applyCursor(update, current)
         continue
