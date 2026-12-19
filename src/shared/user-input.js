@@ -14,21 +14,21 @@ export function userInputText(content) {
   return textOfParts(content.flatMap(splitFileAttachmentInput))
 }
 
-function commandArguments(content, command) {
+/** 只解释首个完整命令词。传给 Host 的后续正文不再参与命令匹配。 */
+export function inputCommand(content) {
   const text = userInputText(content).trim()
   const separator = text.search(/\s/u)
   const token = separator < 0 ? text : text.slice(0, separator)
-  if (token === command) return separator < 0 ? '' : text.slice(separator).trimStart()
+  const body = separator < 0 ? '' : text.slice(separator).trimStart()
+  if (token === '/plan') return { plan: body }
+  if (token === '/compact') return { compact: body }
+  if (token === '/goal' && body) return { objective: body }
+  return {}
 }
 
 /** 识别桌面端随目标保存的用户消息。 */
 export function goalCommandObjective(content) {
-  return commandArguments(content, '/goal') || undefined
-}
-
-/** 裸命令返回空文本，附任务时返回待提交的正文。 */
-export function planCommandText(content) {
-  return commandArguments(content, '/plan')
+  return inputCommand(content).objective
 }
 
 /** 替换原生输入中的文本，保留独立记录的附件与引用。 */

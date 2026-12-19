@@ -2,6 +2,50 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createSessionInput } from '../src/client/native-dsh/session-input.js'
 
+test('/compact 多行正文沿用输入附件和引用，等待 Host 登记，不生成提前回显或插话', async t => {
+  const previousDocument = globalThis.document
+  globalThis.document = { baseURI: 'http://localhost/' }
+  t.after(() => { globalThis.document = previousDocument })
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const body = JSON.parse(options.body)
+    requests.push([url.pathname, body])
+    return Response.json({ followup: { clientUserMessageId: body.clientUserMessageId, phase: 'waiting' } })
+  })
+  const state = { pendingSubmissions: [], running: true, live: { activeTurnId: 'original' } }
+  const subscribe = () => () => {}
+  const history = {
+    session: { getSnapshot: () => state, latestTurnId: () => state.live.activeTurnId },
+    events: { getSnapshot: () => ({ entries: [] }), subscribe },
+    queueStore: { getSnapshot: () => [], subscribe }, updateState: edit => edit(state),
+    activeTurnId: () => state.live.activeTurnId,
+  }
+  const input = createSessionInput({ effect: effect => t.after(effect()) }, 'native', history,
+    { getSnapshot: () => undefined, clear() {} })
+  const body = '/plan 请参考 [@任务](thread://other)\n补充验证'
+  const text = ' /compact\n' + body
+  let accepted = 0
+  const { requestId } = input.beginSubmission({ mode: 'steer', text, attachments: [], onAccept: () => accepted++ })
+  assert.deepEqual(state.pendingSubmissions, [])
+  assert.equal(accepted, 0)
+  state.live.activeTurnId = 'newer'
+  const file = { type: 'file', receiptId: 'upload' }
+  const result = await input.prompt([{ type: 'text', text }, file, { type: 'image', mediaType: 'image/png', data: 'AQID' }],
+    'steer', undefined, requestId)
+  assert.equal(result.ok, true)
+  assert.equal(accepted, 1)
+  assert.deepEqual(requests, [['/api/codex/command-action', { action: 'compact', threadId: 'native',
+    clientUserMessageId: requestId, expectedTurnId: 'original', input: [
+      { type: 'text', text: body, text_elements: [] }, file, { type: 'image', url: 'data:image/png;base64,AQID' },
+    ] }]])
+  await input.prompt([{ type: 'text', text: '/compactly 不是命令' }], 'steer')
+  assert.equal(requests[1][1].mode, 'steer')
+  assert.equal(requests[1][1].input[0].text, '/compactly 不是命令')
+  state.blank = true
+  assert.equal((await input.prompt([{ type: 'text', text }], 'queue')).ok, false)
+  assert.equal(requests.length, 2)
+})
+
 test('直接发送 /plan 正文只投递任务，裸命令只切换模式', async t => {
   const requests = []
   const previousDocument = globalThis.document

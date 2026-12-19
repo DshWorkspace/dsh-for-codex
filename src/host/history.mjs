@@ -8,7 +8,7 @@ import { readLatestTurn, readThreadTurns } from './live-history.mjs'
 import { createThreadActionRoute } from './thread-actions.mjs'
 import { createProjectActionRoute, createProjectOpener } from './project-actions.mjs'
 import { createPermissionActions } from './permissions.mjs'
-import { createConversationActionRoute } from './conversation-actions.mjs'
+import { createConversationActionRoute, createPromptActions } from './conversation-actions.mjs'
 import { createQuestionBridge } from './question-bridge.mjs'
 import { createAsyncQuestionActionRoute } from './async-question-actions.mjs'
 import { createModelDefaultRoute, readModelCatalog } from './models.mjs'
@@ -69,7 +69,7 @@ async function readThreadTerminals(request, threadId, status) {
 
 /** 将 Codex 浏览与会话管理入口注册在 DSH 的受保护 API 下。 */
 export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, ownerSignal, cacheDirectory, attachmentStore,
-  submit = createThreadSubmissionQueue(), onDraftAccepted, dshTitles, models = createModelPreferences(cacheDirectory)) {
+  submit = createThreadSubmissionQueue(), onDraftAccepted, dshTitles, models = createModelPreferences(cacheDirectory), available) {
   const readCatalog = createCatalogReader(socketPath, ownerSignal, cacheDirectory)
   const questions = createQuestionBridge(socketPath, ownerSignal)
   const steers = createQueuedSteers()
@@ -84,6 +84,9 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
   const submitFirst = createFirstSubmission(socketPath, submit, permissions, openProject, models, onDraftAccepted)
   const readDraftPlanMode = threadId => planModeOf(permissions.readDraftSettings(threadId))
   const enablePlan = (threadId, signal) => selectPlanMode(socketPath, signal, threadId, 'plan', false, permissions.observeDraftSettings)
+  const prompts = createPromptActions(socketPath, permissions, enablePlan, steers, titles.schedule, models)
+  const { watchCompact, ...commands } = createCommandActionRoute(socketPath, ownerSignal, submit, permissions, submitFirst,
+    models, steers, files?.resolve, prompts, available)
   const route = (path, read) => ({
     path: `/api/codex/${path}`,
     methods: ['GET'],
@@ -116,16 +119,16 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
     createAuxiliaryStructuredRoute(socketPath, ownerSignal),
     historyPreferences.route,
     createThreadActionRoute(socketPath, ownerSignal, submit, backgroundTerminals, permissions, titles, models),
-    createCommandActionRoute(socketPath, ownerSignal, submit, permissions, submitFirst, models),
+    commands,
     createConversationActionRoute(socketPath, ownerSignal, submit, permissions, openProject, enablePlan, steers,
-      files?.resolve, submitFirst, titles.schedule, models),
+      files?.resolve, submitFirst, titles.schedule, models, prompts),
     questions.route,
     questions.approvalRoute,
     questions.mcpRoute,
     createAsyncQuestionActionRoute(socketPath, ownerSignal, submit, steers, models),
     createImageViewRoute(imageViews),
     createWatchRoute(socketPath, ownerSignal, questions, backgroundTerminals, readDraftPlanMode, steers, historyPreferences.get,
-      titles.watchHistory, models, imageViews),
+      titles.watchHistory, models, imageViews, watchCompact),
     createOlderHistoryRoute(socketPath, ownerSignal, historyPreferences.get),
     route('history-items', (query, signal) => {
       const itemIds = query.getAll('itemId')

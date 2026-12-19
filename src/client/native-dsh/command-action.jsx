@@ -39,7 +39,7 @@ export function useCommandInfo(threadId, view, refresh, captureRevision) {
 }
 
 /** 写请求使用打开面板时的会话。切换会话后，原生操作仍可完成。 */
-export function useCommandAction(session, archived, threadId) {
+export function useCommandAction(session, archived, threadId, useDraft = true) {
   const inFlight = useRef(false)
   const mounted = useRef(false)
   const [pending, setPending] = useState(false)
@@ -56,7 +56,7 @@ export function useCommandAction(session, archived, threadId) {
     setError('')
     const before = session.getSnapshot()
     try {
-      const modelDraft = session.modelDraft?.getSnapshot()
+      const modelDraft = useDraft ? session.modelDraft?.getSnapshot() : undefined
       const result = await (session.runCommand?.(parameters)
         ?? writeCommandAction({ threadId, ...parameters, modelDraft, ...(archived && { unarchive: true }) }))
       if (modelDraft && !session.runCommand) session.modelDraft.clear(modelDraft)

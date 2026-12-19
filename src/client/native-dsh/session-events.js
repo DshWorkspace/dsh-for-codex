@@ -614,8 +614,11 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   function receive(frame, lifetime) {
     return enqueue(async () => {
       // SSE 快照合并后才表示会话恢复，HTTP 补读只提供可查看的历史。
-      if (frame.type === 'snapshot') return receiveSnapshot({ ...frame, canAcceptDirectInput: frame.canAcceptDirectInput ?? null,
-        reconnecting: false }, lifetime)
+      if (frame.type === 'snapshot') {
+        if (!frame.replace && state.getSnapshot().compactFollowup) state.update(current => { current.compactFollowup = null })
+        return receiveSnapshot({ ...frame, canAcceptDirectInput: frame.canAcceptDirectInput ?? null, reconnecting: false }, lifetime)
+      }
+      if (frame.type === 'compact-followup') return state.update(current => { current.compactFollowup = frame.followup })
       if (frame.type === 'model-selection') return publishModel(frame.selection, frame.modelDefault)
       if (frame.type === 'model-default') return publishModel(nativeSelection, frame.selection)
       if (frame.type === 'assistant-text' && watchingInteractions) return receiveText(frame)

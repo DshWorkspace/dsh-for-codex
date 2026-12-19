@@ -2,7 +2,7 @@ import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { readPage, writeCommandAction, writeConversationAction } from '../api.js'
 import { submissionAttachments } from '../native-chat/attachments.js'
 import { remoteFailure } from './catalog.js'
-import { goalCommandObjective, planCommandText, replaceUserInputText, userInputText } from '../../shared/user-input.js'
+import { inputCommand, replaceUserInputText, userInputText } from '../../shared/user-input.js'
 import { threadReferencesIn } from '../../shared/thread-references.js'
 import { worktreeSelection } from '../../shared/local-session.js'
 
@@ -14,6 +14,13 @@ function failure(error) {
   const detail = remoteFailure(error.message)
   if (error.reason) detail.code = `session/${error.reason}`
   return { ok: false, error: detail }
+}
+
+/** 附件上传可能跨越轮次结束，登记时仍以用户按下发送时的轮次为准。 */
+function compactTarget(session) {
+  const { running, live } = session.getSnapshot()
+  return running ? { expectedTurnId: live?.activeTurnId ?? session.latestTurnId?.() }
+    : { expectedIdleTurnId: session.latestTurnId?.() }
 }
 
 /** 使用 DSH 输入栏的提交生命周期，原生历史或队列确认送达后移除本地回显。 */
@@ -284,6 +291,7 @@ export function createSessionInput(ctx, threadId, history, modelDraft, permissio
   return {
     acceptSubmittedSettings,
     changePlanMode,
+    compactTarget: () => compactTarget(session),
     /** 在切换会话时接续原气泡和附件所有权，并核对目标可能已加载的原生历史。 */
     adoptSubmission(echo, onRetire, result) {
       const { requestId } = echo
@@ -343,30 +351,32 @@ export function createSessionInput(ctx, threadId, history, modelDraft, permissio
       const worktree = blank && !archived ? worktreeDraft?.getSnapshot() : undefined
       const goal = goalDraft?.getSnapshot()
       const parts = [{ type: 'text', text }]
-      const plan = planCommandText(parts)
-      const isCommandOnly = plan === '' || (plan === undefined && Boolean(goal || goalCommandObjective(parts)))
+      const { plan, compact, objective } = inputCommand(parts)
+      const isCommandOnly = compact !== undefined || plan === '' || (plan === undefined && Boolean(goal || objective))
       // 收不到首发回执时，重试仍用原来的身份核对投递结果。
       const requestId = (plan !== '' && newSessionRequestId) || (!isCommandOnly && worktree?.id) || randomUUID()
-      const expectedTurnId = mode === 'steer' && plan === undefined ? activeTurnId() : undefined
+      const expectedTurnId = mode === 'steer' && plan === undefined && compact === undefined ? activeTurnId() : undefined
       const placement = expectedTurnId ? 'steering'
         : running || queueStore.getSnapshot().length ? 'queued' : 'transcript'
       const echo = isCommandOnly ? undefined : { requestId, placement, time: Date.now(), text: plan ?? text, attachments }
       // DSH 发送前会等编辑器完成回显。插话仍需指向用户按键时看到的原生轮次。
       return trackSubmission(requestId, { echo, onAccept, onRetire, expectedTurnId, worktree, goal,
+        compact: compact !== undefined ? compactTarget(session) : undefined,
         model: modelDraft.getSnapshot(), permission: permissionDraft?.getSnapshot(), unarchive: archived })
     },
     async prompt(content, mode, signal, requestId = newSessionRequestId ?? randomUUID()) {
       const submission = submissions.get(requestId)
       const worktree = submission?.worktree
-      const plan = planCommandText(content)
-      const expectedTurnId = plan !== undefined ? undefined : submission ? submission.expectedTurnId : mode === 'steer' ? activeTurnId() : undefined
+      const { plan, compact, objective: goalText } = inputCommand(content)
+      const expectedTurnId = plan !== undefined || compact !== undefined ? undefined
+        : submission ? submission.expectedTurnId : mode === 'steer' ? activeTurnId() : undefined
       const selection = submission ? submission.model : modelDraft.getSnapshot()
       const profileId = submission ? submission.permission : permissionDraft?.getSnapshot()
       const before = permissionSnapshot(profileId)
       const unarchive = submission ? submission.unarchive : session.getSnapshot().archived
       const draft = submission ? submission.goal : goalDraft?.getSnapshot()
-      const goal = plan === undefined ? draft : undefined
-      const objective = plan !== undefined ? undefined : goal ? userInputText(content).trim() : goalCommandObjective(content)
+      const goal = plan === undefined && compact === undefined ? draft : undefined
+      const objective = goal ? userInputText(content).trim() : goalText
       updateState(state => {
         state.promptError = null
         state.goalError = null
@@ -378,12 +388,24 @@ export function createSessionInput(ctx, threadId, history, modelDraft, permissio
         if (goal || objective) {
           return await submitGoal(content, objective, goal, worktree, selection, profileId, before, unarchive, signal, requestId)
         }
-        const input = (plan === undefined ? content : replaceUserInputText(content, plan)).map(part => {
+        const body = plan ?? compact
+        const input = (body === undefined ? content : replaceUserInputText(content, body)).map(part => {
           if (part.type === 'text') return { type: 'text', text: part.text, text_elements: [] }
           if (part.type === 'image') return { type: 'image', url: `data:${part.mediaType};base64,${part.data}` }
           if (part.type === 'file') return { type: 'file', receiptId: part.receiptId }
           throw new Error('消息包含不支持的附件。')
         })
+        if (compact !== undefined) {
+          if (newSession || worktree || session.getSnapshot().blank) throw new Error('此会话还没有可压缩的历史。')
+          if (!compact) throw new Error('请通过命令菜单确认压缩，或在 /compact 后填写待发送的消息。')
+          await writeCommandAction({ threadId, action: 'compact', clientUserMessageId: requestId, input,
+            ...(submission?.compact ?? compactTarget(session)), modelDraft: selection, permissionDraft: profileId,
+            ...(unarchive && { unarchive: true }) }, signal)
+          // Host 已持久保存输入，原生队列和聊天都不应提前出现待发气泡。
+          if (!submission) clearDrafts(selection, profileId)
+          retire(requestId, observedSubmission)
+          return accepted
+        }
         const { planRevision } = session.getSnapshot()
         // 编辑器在提交前可能还要上传附件，以实际发送时的历史末轮为界。
         if (submission?.echo && !newSession && !worktree && submission.echo.placement !== 'queued') {
@@ -411,6 +433,10 @@ export function createSessionInput(ctx, threadId, history, modelDraft, permissio
         }
         return accepted
       } catch (error) {
+        if (compact !== undefined && session.getSnapshot().compactFollowup?.clientUserMessageId === requestId) {
+          retire(requestId, observedSubmission)
+          return accepted
+        }
         // 如果回显已被原生历史或队列确认，网络错误也不应恢复草稿造成重复发送。
         const entries = events.getSnapshot().entries
         const current = submissions.get(requestId)

@@ -1,7 +1,8 @@
 import { clearTimeout, setTimeout } from 'node:timers'
 import { isJsonRequest, json, readJsonBody, requestSignal } from './json-route.mjs'
 import { CodexRpcError, openCodexReader, withCodexReader } from './app-server.mjs'
-import { submissionRuntime, validateSubmissionSettings } from './conversation-actions.mjs'
+import { promptInput, submissionRuntime, validateSubmissionSettings } from './conversation-actions.mjs'
+import { createCompactFollowups } from './compact-followups.mjs'
 import { isLocalSessionId } from '../shared/local-session.js'
 import { readLatestTurn } from './live-history.mjs'
 import { addressableThread, isArchived, readConversationQueue, resumeThread, unarchiveForSubmission, waitForThreadActivity } from './thread-runtime.mjs'
@@ -56,12 +57,15 @@ async function resumeForCommand(request, thread, onResume) {
 
 async function startCommandTurn(request, thread, action, target, signal, prepare, write = request) {
   const threadId = thread.id
-  if (!['idle', 'notLoaded'].includes(thread.status?.type)) conflict('请在当前轮次结束后执行此命令。')
-  if (action === 'compact' && !(await readLatestTurn(request, threadId, 'notLoaded'))) conflict('此会话还没有可压缩的历史。')
+  const last = action === 'compact' && await readLatestTurn(request, threadId, 'notLoaded')
+  // App Server 在压缩失败后保持 systemError，仍允许用户在已结束的失败轮次后重试。
+  const ready = status => status === 'idle' || (status === 'systemError' && last?.status === 'failed')
+  if (!ready(thread.status?.type) && thread.status?.type !== 'notLoaded') conflict('请在当前轮次结束后执行此命令。')
+  if (action === 'compact' && !last) conflict('此会话还没有可压缩的历史。')
   await prepare()
   // 恢复响应可能先于原生队列或目标调度，开始命令前重新读取运行状态。
-  if ((await addressableThread(request, threadId)).status?.type !== 'idle') conflict('请在当前轮次结束后执行此命令。')
-  const result = action === 'compact' ? await request('thread/compact/start', { threadId })
+  if (!ready((await addressableThread(request, threadId)).status?.type)) conflict('请在当前轮次结束后执行此命令。')
+  const result = action === 'compact' ? await write('thread/compact/start', { threadId })
     : await write('review/start', { threadId, target })
   await waitForThreadActivity(request, threadId, signal)
   return result
@@ -172,7 +176,11 @@ export async function selectPlanMode(socketPath, signal, threadId, mode, unarchi
 }
 
 /** 各命令通过同一个会话提交顺序转成明确的原生操作。 */
-export function createCommandActionRoute(socketPath, ownerSignal, submit, permissions, submitFirst, models) {
+export function createCommandActionRoute(socketPath, ownerSignal, submit, permissions, submitFirst, models,
+  steers, resolveFile, prompts, available) {
+  const followups = createCompactFollowups(socketPath, ownerSignal, submit, models?.directory, steers,
+    (rpc, record, signal, write) => runCommand(rpc, record.threadId, { ...record.settings, action: 'compact' },
+      record.input, signal, write), prompts.send, available)
   // 普通命令和新草稿首发在同一位置校验并应用模型，重试沿用首发的写入回执。
   async function runCommand(rpc, id, fields, input, signal, write, selectMode, creationPermission) {
     if (goalActions.has(fields.action)) {
@@ -183,7 +191,7 @@ export function createCommandActionRoute(socketPath, ownerSignal, submit, permis
     let permission
     const result = await startCommandTurn(rpc, thread, fields.action, input, signal, async () => {
       await checkColdQueue(rpc, thread)
-      const ready = await submissionRuntime(rpc, thread, fields, signal, permissions, models, undefined, creationPermission)
+      const ready = await prompts.prepare(rpc, thread, fields, fields.action === 'compact' ? input : undefined, signal, creationPermission)
       permission = ready.permission
       await selectMode?.()
     }, write)
@@ -211,6 +219,7 @@ export function createCommandActionRoute(socketPath, ownerSignal, submit, permis
   }
 
   return {
+    watchCompact: followups.watch,
     path: '/api/codex/command-action', methods: ['POST'], requestBody: 'buffered',
     async fetch(request) {
       const signal = requestSignal(request, ownerSignal)
@@ -224,6 +233,14 @@ export function createCommandActionRoute(socketPath, ownerSignal, submit, permis
         const local = isLocalSessionId(threadId)
         if (local ? action !== 'goal-create' && action !== 'review' : fields.newSession !== undefined) {
           return json({ error: '无效的新会话命令。' }, 400)
+        }
+        if (action === 'compact-cancel' || action === 'compact-retry' || action === 'compact-status'
+          || (action === 'compact' && fields.input !== undefined)) {
+          const input = action === 'compact' ? promptInput(fields.input, threadId, resolveFile) : undefined
+          if (action !== 'compact-status') requiredText(fields.clientUserMessageId, '缺少消息 ID。')
+          return json(await submit(threadId, () => followups.handle(threadId, fields, input, signal, rpc =>
+            readCommandThread(rpc, threadId, unarchive === true,
+              current => validateSubmissionSettings(rpc, current, fields, permissions)))))
         }
         if (action === 'plan') {
           if (!isPlanMode(mode)) return json({ error: '无效的协作模式。' }, 400)
@@ -239,8 +256,10 @@ export function createCommandActionRoute(socketPath, ownerSignal, submit, permis
         if (!isGoal && action !== 'compact' && action !== 'review') return json({ error: '无效的命令。' }, 400)
         const input = isGoal ? goalUpdate(fields) : action === 'review' ? reviewTarget(fields.target) : undefined
         if (local) return json(await runFirstCommand({ ...fields, threadId }, input, signal))
-        return json(await submit(threadId, () => withCodexReader(socketPath, signal, rpc =>
-          runCommand(rpc, threadId, fields, input, signal))))
+        return json(await submit(threadId, async () => {
+          if (action === 'compact') await followups.requireEmpty(threadId)
+          return withCodexReader(socketPath, signal, rpc => runCommand(rpc, threadId, fields, input, signal))
+        }))
       } catch (error) {
         if (error instanceof CodexRpcError) {
           const { reason, newSessionRecovery } = error.data ?? {}

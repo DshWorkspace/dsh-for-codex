@@ -57,7 +57,7 @@ export async function installCodexHost(ctx, signal, profile, standalone, registe
     resolveDraftWorktree: (draftId, cwd, selection, signal) => submit(draftId, () => resolveWorktreeCwd(cwd, selection, signal)),
   }))
   for (const route of createHistoryRoutes(undefined, signal, cacheDirectory, ctx.attachments, submit,
-    (draftId, threadId) => terminalOwners.associate(draftId, threadId), createDshTitleProvider(ctx), models)) {
+    (draftId, threadId) => terminalOwners.associate(draftId, threadId), createDshTitleProvider(ctx), models, codexAvailable)) {
     register(route)
   }
   const [{ formatCodexMarkdown }, { formatSessionMarkdown }, sessionMedia] = await Promise.all([

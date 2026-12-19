@@ -4,7 +4,7 @@ import {
   IconInfoOutlineRegular, IconPlanOutlineRegular, IconSearchOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect, useSyncExternalStore } from 'react'
-import { CommandDetails } from './command-details.jsx'
+import { CommandDetails, CompactChip } from './command-details.jsx'
 import { createPlanAction, PlanChip } from './plan-command.jsx'
 import { GoalChip, GoalReplacement, installGoalBar } from './goal-command.jsx'
 import { commandUnavailable } from './command-action.jsx'
@@ -20,7 +20,7 @@ export const commandLabels = {
   zh: {
     status: '会话状态', 'status.description': '查看会话配置和上下文占用',
     goal: '目标', 'goal.description': '将下一条输入提交为 Codex 目标',
-    compact: '压缩上下文', 'compact.description': '压缩当前会话的上下文',
+    compact: '压缩上下文', 'compact.description': '压缩当前会话，可在 /compact 后附上待发送的消息',
     review: '审查改动', 'review.description': '在当前会话中发起代码审查',
     plan: '计划模式', 'plan.description': '切换计划模式',
     ps: '后台终端', 'ps.description': '列出当前会话的后台终端',
@@ -37,6 +37,13 @@ export const commandLabels = {
     busy: '此会话正在运行，请在轮次结束后重试。', blank: '此会话还没有可压缩的历史。',
     'compact.detail': 'Codex 将压缩当前会话的上下文。进度和结果会显示在聊天中。',
     'compact.run': '压缩', 'compact.run.unarchive': '取消归档并压缩',
+    'compact.input': '压缩后发送（选填）', 'compact.send': '压缩后发送', 'compact.send.unarchive': '取消归档并压缩后发送',
+    'compact.busy': '填写后续消息，可在当前轮次正常结束后压缩并发送。',
+    'compact.waiting': '等待压缩', 'compact.starting': '正在启动压缩', 'compact.compacting': '压缩后待发送',
+    'compact.sending': '正在发送后续消息', 'compact.failed': '压缩后发送已暂停', 'compact.uncertain': '待核对发送结果',
+    'compact.cancel': '取消后续发送', 'compact.retry': '重试', 'compact.check': '核对回执',
+    'compact.retry.unarchive': '取消归档并重试',
+    'compact.dismiss': '移除记录', 'compact.images': '图片 × {count}',
     'review.detail': '选择审查范围。结果会显示在当前聊天中。',
     'review.target': '审查范围', 'review.uncommittedChanges': '未提交的改动', 'review.baseBranch': '相对指定分支的改动',
     'review.commit': '指定提交', 'review.custom': '自定义审查', 'review.branch': '分支名', 'review.sha': '提交 ID',
@@ -53,7 +60,7 @@ export const commandLabels = {
   en: {
     status: 'Session status', 'status.description': 'View session configuration and context usage',
     goal: 'Goal', 'goal.description': 'Submit the next input as a Codex goal',
-    compact: 'Compact context', 'compact.description': 'Compact the current session context',
+    compact: 'Compact context', 'compact.description': 'Compact context or use /compact message to send a follow-up',
     review: 'Review changes', 'review.description': 'Start a code review in the current session',
     plan: 'Plan mode', 'plan.description': 'Toggle Plan mode',
     ps: 'Background terminals', 'ps.description': 'List background terminals for the current session',
@@ -70,6 +77,13 @@ export const commandLabels = {
     busy: 'This session is running. Try again after the turn ends.', blank: 'This session has no history to compact.',
     'compact.detail': 'Codex will compact the context for this session. Progress and results appear in the chat.',
     'compact.run': 'Compact', 'compact.run.unarchive': 'Unarchive and compact',
+    'compact.input': 'Send after compaction (optional)', 'compact.send': 'Compact and send', 'compact.send.unarchive': 'Unarchive, compact and send',
+    'compact.busy': 'Enter a follow-up to compact and send after this turn completes successfully.',
+    'compact.waiting': 'Waiting to compact', 'compact.starting': 'Starting compaction', 'compact.compacting': 'Follow-up pending',
+    'compact.sending': 'Sending follow-up', 'compact.failed': 'Follow-up paused', 'compact.uncertain': 'Check follow-up delivery',
+    'compact.cancel': 'Cancel follow-up', 'compact.retry': 'Retry', 'compact.check': 'Check receipt',
+    'compact.retry.unarchive': 'Unarchive and retry',
+    'compact.dismiss': 'Dismiss record', 'compact.images': 'Images × {count}',
     'review.detail': 'Choose what to review. The results appear in this chat.',
     'review.target': 'Review target', 'review.uncommittedChanges': 'Uncommitted changes', 'review.baseBranch': 'Changes against a base branch',
     'review.commit': 'Specific commit', 'review.custom': 'Custom review', 'review.branch': 'Branch name', 'review.sha': 'Commit ID',
@@ -93,7 +107,7 @@ function CommandOverlay({ controls, ...props }) {
 }
 
 function ComposerModes(props) {
-  return props.controls && <><GoalChip {...props} /><PlanChip {...props} /></>
+  return props.controls && <><GoalChip {...props} /><PlanChip {...props} /><CompactChip {...props} /></>
 }
 
 function CommandDialog({ commandRequest, session, threadId, ...props }) {

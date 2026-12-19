@@ -31,7 +31,7 @@ function required(value, message) {
   return value
 }
 
-function promptInput(input, threadId, resolveFile) {
+export function promptInput(input, threadId, resolveFile) {
   if (!Array.isArray(input)) throw badRequest('请输入消息内容。')
   const parts = input.map(part => {
     if (part?.type === 'text' && typeof part.text === 'string') {
@@ -303,50 +303,43 @@ async function queueAction(request, threadId, { operation, queuedSubmissionId, e
   return result
 }
 
-/** 只接受网页原生输入控件需要的字段，线程配置和审批策略始终由 Codex 决定。 */
-export function createConversationActionRoute(socketPath, ownerSignal, submit = createThreadSubmissionQueue(), permissions,
-  openProject = createProjectOpener(), enablePlan, steers = createQueuedSteers(), resolveFile,
-  submitFirst = createFirstSubmission(socketPath, submit, permissions, openProject),
-  scheduleTitle = createThreadTitles(socketPath, ownerSignal, submit).schedule, models) {
-  async function recoverPrompt(rpc, thread, clientUserMessageId, reportQueuedForLater) {
-    const result = await findThreadSubmission(rpc, thread.id, clientUserMessageId)
-    const { queuedSubmission, turn } = result ?? {}
-    if (queuedSubmission) {
-      const { started, ...receipt } = await startOnlyQueuedMessage(rpc, thread.id, queuedSubmission.id, reportQueuedForLater)
-      scheduleTitle(thread, clientUserMessageId, started?.turn?.id)
-      return { queuedSubmission, ...receipt }
-    }
-    if (turn) scheduleTitle(thread, clientUserMessageId, turn.id)
-    return result
+// 冷恢复可能领取旧队列，应用默认设置也会写入线程。准备前和入队前都核对用户是否已接管。
+export async function checkIdleTarget(rpc, threadId, expectedIdleTurnId, steers, initial, retryFailed = false) {
+  const [thread, last, queue] = await Promise.all([
+    initial ?? addressableThread(rpc, threadId), readLatestTurn(rpc, threadId, 'summary'), steers.read(rpc, threadId),
+  ])
+  // 仅首次核对允许冷线程。thread/read 此时可能省略归档位。
+  const available = thread.status?.type === 'idle' || (initial?.status?.type === 'notLoaded' && !await isArchived(rpc, threadId))
+    || (retryFailed && thread.status?.type === 'systemError' && last?.status === 'failed')
+  if (!available || (last?.id ?? null) !== expectedIdleTurnId || last?.status === 'inProgress'
+    || queue.data.length || queue.steers.length) {
+    throw conflict('turn-unavailable', '会话或待发队列已变化，已停止自动操作。')
+  }
+}
+
+/** 普通发送与压缩后发送共用运行时、引用解析和入队回执。调用方持有线程提交顺序。 */
+export function createPromptActions(socketPath, permissions, enablePlan, steers, scheduleTitle, models) {
+  // 带会话引用的续作需要在压缩恢复冷线程时就装载工具。热线程无法靠再次恢复补装。
+  async function prepare(rpc, thread, fields, parts, signal, creationPermission, steering = false) {
+    const references = hasThreadReferences(parts, thread.id)
+    const taskConfig = references && thread.status?.type === 'notLoaded'
+      ? await threadTaskToolsConfig(socketPath, signal, models?.directory) : undefined
+    const ready = await submissionRuntime(rpc, thread, fields, signal, permissions,
+      steering ? undefined : models, taskConfig, creationPermission)
+    if (references) await requireThreadReadTool(rpc, thread.id)
+    return ready
   }
 
-  // 冷恢复可能领取旧队列，应用默认设置也会写入线程。准备前和入队前都核对用户是否已接管。
-  async function checkFeedbackTarget(rpc, threadId, expectedIdleTurnId, initial) {
-    const [thread, last, queue] = await Promise.all([
-      initial ?? addressableThread(rpc, threadId), readLatestTurn(rpc, threadId, 'summary'), steers.read(rpc, threadId),
-    ])
-    // 仅首次核对允许冷线程。thread/read 此时可能省略归档位。
-    const available = thread.status?.type === 'idle' || (initial?.status?.type === 'notLoaded' && !await isArchived(rpc, threadId))
-    if (!available || (last?.id ?? null) !== expectedIdleTurnId || last?.status === 'inProgress'
-      || queue.data.length || queue.steers.length) {
-      throw conflict('turn-unavailable', '执行会话已变化，未发送自动反馈。')
-    }
-  }
-
-  async function sendPrompt(threadId, fields, parts, signal, write, creationPermission) {
+  async function send(threadId, fields, parts, signal, write, creationPermission) {
     const { clientUserMessageId, mode, expectedTurnId, planMode, expectedIdleTurnId } = fields
     const reportQueuedForLater = fields.reportQueuedForLater === true
     const end = permissions?.holdCreation?.(threadId)
     try {
       return await withCodexReader(socketPath, signal, async rpc => {
         const thread = await submissionThread(rpc, threadId, fields, permissions)
-        if (expectedIdleTurnId !== undefined) await checkFeedbackTarget(rpc, threadId, expectedIdleTurnId, thread)
-        const references = hasThreadReferences(parts, threadId)
-        const taskConfig = references && thread.status?.type === 'notLoaded' ? await threadTaskToolsConfig(socketPath, signal, models?.directory) : undefined
+        if (expectedIdleTurnId !== undefined) await checkIdleTarget(rpc, threadId, expectedIdleTurnId, steers, thread)
         const steering = thread.status?.type === 'active' && mode === 'steer' && expectedTurnId && !fields.modelDraft
-        const { runtime, permission } = await submissionRuntime(rpc, thread, fields, signal, permissions,
-          steering ? undefined : models, taskConfig, creationPermission)
-        if (references) await requireThreadReadTool(rpc, threadId)
+        const { runtime, permission } = await prepare(rpc, thread, fields, parts, signal, creationPermission, steering)
         if (planMode && !(await enablePlan(threadId, signal)).confirmed) {
           throw conflict('plan-mode-unconfirmed', 'Codex 尚未确认计划模式，请重试。')
         }
@@ -363,7 +356,7 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
             if (steering) await submissionRuntime(rpc, await addressableThread(rpc, threadId), {}, signal, permissions, models)
           }
         }
-        if (expectedIdleTurnId !== undefined) await checkFeedbackTarget(rpc, threadId, expectedIdleTurnId)
+        if (expectedIdleTurnId !== undefined) await checkIdleTarget(rpc, threadId, expectedIdleTurnId, steers)
         const result = await (write ? write(rpc, 'thread/queue/add', params) : rpc('thread/queue/add', params)).catch(error => {
           if (!explicitlyRejected(error)) scheduleTitle(thread, clientUserMessageId)
           throw error
@@ -377,6 +370,26 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
     } finally {
       end?.()
     }
+  }
+  return { prepare, send }
+}
+
+/** 只接受网页原生输入控件需要的字段，线程配置和审批策略始终由 Codex 决定。 */
+export function createConversationActionRoute(socketPath, ownerSignal, submit = createThreadSubmissionQueue(), permissions,
+  openProject = createProjectOpener(), enablePlan, steers = createQueuedSteers(), resolveFile,
+  submitFirst = createFirstSubmission(socketPath, submit, permissions, openProject),
+  scheduleTitle = createThreadTitles(socketPath, ownerSignal, submit).schedule, models,
+  { send: sendPrompt } = createPromptActions(socketPath, permissions, enablePlan, steers, scheduleTitle, models)) {
+  async function recoverPrompt(rpc, thread, clientUserMessageId, reportQueuedForLater) {
+    const result = await findThreadSubmission(rpc, thread.id, clientUserMessageId)
+    const { queuedSubmission, turn } = result ?? {}
+    if (queuedSubmission) {
+      const { started, ...receipt } = await startOnlyQueuedMessage(rpc, thread.id, queuedSubmission.id, reportQueuedForLater)
+      scheduleTitle(thread, clientUserMessageId, started?.turn?.id)
+      return { queuedSubmission, ...receipt }
+    }
+    if (turn) scheduleTitle(thread, clientUserMessageId, turn.id)
+    return result
   }
 
   return {

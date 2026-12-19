@@ -75,7 +75,7 @@ function* historyChangeFrames({ turn, items, onlyIfLoaded }, lastPage, watchingS
 
 /** 每个会话独立跟随原生历史，当前查看者还共享运行中的交互与助手文字。 */
 export function createWatchRoute(socketPath, ownerSignal, questions, backgroundTerminals, readDraftPlanMode, steers, readPreferences,
-  watchTitleHistory, models, imageViews) {
+  watchTitleHistory, models, imageViews, watchCompact) {
   const watchNativeUnread = createNativeUnreadMonitor()
   const watchCatalogActivity = createCatalogActivityMonitor()
   const weeklyCalibration = createWeeklyCalibration(ownerSignal)
@@ -471,6 +471,7 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
               await sendSnapshot(initial, false, goalResult?.goal)
               reading = false
               watchTitleHistory?.(initial.thread.id, send, signal)
+              watchCompact?.(initial.thread.id, send, signal)
               if (observeQueue) wakeQueue = watchConversationQueue(connection.request, initial.thread.id, sqliteHome, send, signal, steers)
               wakeFacts()
               await connection.closed

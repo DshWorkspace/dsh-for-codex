@@ -444,6 +444,10 @@ MCP 服务查询、OAuth 登录和插件 App 状态查询共用设置面板的�
 
 含 `contextCompaction` 的成功轮次在原生折叠标题中标明上下文已压缩，耗时沿用整轮口径。只有压缩一项的过程用 DSH 的平铺模式显示 `compact` 行，混合过程保留原生分组。失败和中断保留原生状态。
 
+[`/compact 正文`](superpowers/specs/2026-09-15-codex-commands-design.md#compact-后发送) 与弹窗共用 `POST /api/codex/command-action`。在 `action: "compact"` 和 `threadId` 之外提供普通消息的 `input` 和 `clientUserMessageId` 即登记压缩后发送。可用 `expectedTurnId` 绑定待结束的轮次，或用 `expectedIdleTurnId` 绑定空闲会话末轮。返回的 `followup` 代表登记状态，原生入队或历史回执才代表投递。`compact-status` 按线程读取待处理记录，`compact-retry` 和 `compact-cancel` 另需匹配消息 ID。会话订阅通过 `compact-followup` 同步状态。
+
+Host 在 Profile 的 `compact-followups.json` 原子保存待发输入（含内嵌图片和已校验的文件引用）、设置及轮次检查点。原生压缩启动不返回轮次 ID。Host 检查紧邻登记末轮的独立压缩记录和结束状态，发送前复用自动反馈的空闲与队列核对。启动结果不明时暂停，入队回执不明时用消息 ID 查原生队列与历史。收妥或取消后移除本地记录。
+
 `/goal` 是当前会话的输入草稿模式。发送时使用原生 Goal 操作并交由 DSH 确认或恢复草稿。替换已有目标先让用户确认实际目标身份，Host 再核对后写入。会话实时快照携带 `thread/goal/get` 的目标，后续跟随原生目标通知。DSH 原生 `ui-goal` 用同一会话投影渲染 GoalBar。写操作回执按线程修订号校验，避免覆盖期间送达的更新。已落盘目标和原生目标轮次关联后，在历史中补齐 `/goal` 用户气泡及命令高亮。目标达成提示使用原生通知或与目标匹配的工具回执中的累计用时。
 
 带正文的 `/plan` 复用模式切换的原生确认，确认和入队在同一线程提交顺序内完成。Codex 保存的 `plan` 条目沿用会话的消息锚点，以文档卡展示。右侧栏根据会话、轮次和条目 ID 读取同一份历史，下载使用原始 Markdown。
