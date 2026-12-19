@@ -10,7 +10,7 @@ const source = new URL('../src/client/web-mode.jsx', import.meta.url)
 
 async function loadControls() {
   const stubs = {
-    react: `export const useSyncExternalStore = (_subscribe, read) => read(), useRef = value => ({ current: value }), useLayoutEffect = () => {}`,
+    react: `export const useCallback = fn => fn, useSyncExternalStore = (_subscribe, read) => read(), useRef = value => ({ current: value }), useLayoutEffect = () => {}`,
     'react/jsx-runtime': `export const Fragment = Symbol(), jsx = (type, props) => ({ type, props }), jsxs = jsx`,
     '@deepseek-ai/dsh-client-store': `export function createSnapshotStore(value) {
       return { getSnapshot: () => value, subscribe: () => () => {}, set(next) { value = next } }
@@ -85,6 +85,23 @@ const coexist = { mode: 'dsh', available: true, coexist: true, exclusive: false,
 const acpAgents = [{ id: 'work-grok', name: 'Agent', brand: 'grok' }, { id: 'personal', name: 'Agent' }]
 const modeMenu = panel => panel().find(node => node?.type === 'menu')
 const modeTrigger = panel => panel().find(node => node?.props?.['aria-haspopup'] === 'menu')
+
+test('侧栏等待状态只保留原生橙点和读屏说明，行尾沿用时间', async t => {
+  const { installWebMode } = await loadControls()
+  const { ctx, workspace, undo } = fixture(t)
+  installWebMode(ctx, { ...coexist, mode: 'aggregate' })
+  const translate = (key, values) => key === 'time.minutes' ? values.n + '分钟' : key
+  const panel = elements(workspace.component({ wide: true, t: translate }))
+  const { t: text } = panel.find(node => node?.type === 'workspace').props
+  for (const kind of ['answer', 'approval', 'planReview']) {
+    assert.equal(text('status.compact.' + kind), undefined)
+  }
+  for (const key of ['status.waitingAnswer', 'status.waitingApproval', 'status.planReview', 'status.running']) {
+    assert.equal(text(key), translate(key))
+  }
+  assert.equal(text('time.minutes', { n: 3 }), '3分钟')
+  undo()
+})
 
 test('共存时菜单按来源排序，保存默认入口后直接切换到选中的 ACP', async t => {
   const { installWebMode } = await loadControls()

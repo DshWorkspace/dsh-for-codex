@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react'
+import { useCallback, useSyncExternalStore } from 'react'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { Button, IconChevronDownOutlineRegular, Menu, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import pkg from '../../package.json' with { type: 'json' }
@@ -160,9 +160,12 @@ function installSidebarMode(ctx, state, menu, change, t) {
       if (!Workspace) return
       function WorkspaceWithMode(props) {
         useSyncExternalStore(listener => ctx.locale.subscribe(listener), () => ctx.locale.getSnapshot())
+        // 橙点和读屏说明由 DSH 独立绘制。行尾短标签为 undefined 时，原生行自动显示相对时间。
+        const workspaceText = useCallback((key, ...args) => key.startsWith('status.compact.')
+          ? undefined : props.t(key, ...args), [props.t])
         return <>
           <SidebarMode wide={props.wide} {...{ state, menu, change, t }} />
-          <Workspace {...props} />
+          <Workspace {...props} t={workspaceText} />
         </>
       }
       entry.component = WorkspaceWithMode
