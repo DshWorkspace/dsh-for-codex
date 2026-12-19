@@ -37,6 +37,10 @@ const statsSource = await patchedDshSource('@deepseek-ai/dsh-experimental-client
 statsSource.setup({ onLoad: (_, load) => { loadPatched = load } })
 const hook = registerHooks({
   resolve(specifier, context, next) {
+    if (specifier === '@deepseek-ai/dsh-client-store') {
+      return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(
+        'export const createSnapshotStore = value => ({ getSnapshot: () => value, set: next => { value = next } })') }
+    }
     if (specifier === '@deepseek-ai/dsh-client-ui-trajectory/src/client/TrajectoryView.tsx') {
       return { shortCircuit: true, url: 'data:text/javascript,export function TrajectoryView() {}' }
     }
@@ -56,6 +60,7 @@ const hook = registerHooks({
   },
 })
 const { installPerformanceUsage } = await import('../src/client/native-dsh/performance-usage.jsx')
+const { installReplyActions } = await import('../src/client/native-dsh/reply-actions.jsx')
 const { installToolRows } = await import('../src/client/native-dsh/tool-rows.jsx')
 const { installModelCalls } = await import('../src/client/native-dsh/model-calls.jsx')
 const { toolDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/tool.ts')
@@ -386,6 +391,53 @@ test('Codex 和 ACP 共用失败与操作对象摘要，展开仍保留完整参
   assert.match(render(false, 'acp', acp('failed')), /search_files · 本机查询正忙，请稍后重试。/)
   assert.match(render(true, 'acp', acp('failed')), /structuredContent/)
   assert.match(render(false, 'acp', acp('completed')), /search_files · 燕云十六声/)
+})
+
+test('常驻只改变 Codex 回复操作栏的显隐，关闭后随最新轮次恢复原生规则', () => {
+  const tail = { options: { key: 'turn-tail' }, inject: () => ({}), component: TurnTailNodeView }
+  let setting
+  const ctx = {
+    effect: install => install(), on: () => () => {},
+    locale: { register() {}, bind: () => key => key },
+    slots: {
+      entries: name => name === 'conversation.chat.node' ? [tail] : [],
+      inject: (_, install) => install(), register: options => { setting = options },
+    },
+  }
+  installReplyActions(ctx, id => id === 'codex')
+  installPerformanceUsage(ctx, id => id !== 'native')
+  assert.equal(setting.name, 'settings.codex.item')
+  const { setAlwaysShow } = setting.inject()
+  const blocks = [{ kind: 'text', text: '回答' }]
+  const snapshot = {
+    locations: { getTurn: () => ['reply'] }, timeline: { turnOrder: [1] },
+    nodes: new Map([['reply', { kind: 'assistant-step', anchorSeq: 9, data: { blocks } }]]),
+  }
+  const node = { location: { kind: 'turn', turn: {} },
+    data: { turn: 1, seq: 10, closing: { finalNode: { messageId: 'reply', seq: 9 }, blocks } } }
+  const render = (sessionId = 'codex', mode = 'compact') => renderToStaticMarkup(createElement(tail.component, {
+    ...tail.inject(sessionId), node, sessionId, t: key => key, useAccess: () => false,
+    useChat: select => select(snapshot), usePerformanceUsage: select => select(mode), useProjection: () => undefined,
+    renderSlot: name => name === 'conversation.chat.assistant-actions' ? '原有操作' : null,
+  }))
+  const latest = render()
+  assert.match(latest, /data-actions-reveal="always".*原有操作/)
+  snapshot.timeline.turnOrder.push(2)
+  const previous = render()
+  assert.match(previous, /data-actions-reveal="hover"/)
+  setAlwaysShow(true)
+  for (const mode of ['compact', 'detailed']) {
+    assert.equal(render('codex', mode), latest)
+    assert.equal(render('native', mode), previous)
+    assert.equal(render('acp', mode), previous)
+  }
+  setAlwaysShow(false)
+  assert.equal(render(), previous)
+  snapshot.timeline.turnOrder.pop()
+  assert.equal(render(), latest)
+  node.data.closing = null
+  setAlwaysShow(true)
+  assert.equal(render(), '')
 })
 
 test('DSH 简洁与详细模式显示各自的读数，其他来源保留原生速度和轮尾', () => {

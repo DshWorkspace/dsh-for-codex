@@ -35,6 +35,7 @@ import { installFileReferences } from './native-dsh/file-references.js'
 import { installWorkspaceLinks } from './native-dsh/workspace-links.jsx'
 import { installHistoryDetails } from './native-dsh/history-details.jsx'
 import { installPerformanceUsage } from './native-dsh/performance-usage.jsx'
+import { installReplyActions } from './native-dsh/reply-actions.jsx'
 import { installThreadReferences } from './native-dsh/thread-references.jsx'
 import { installPermissions } from './native-dsh/permissions.js'
 import { installBackgroundTerminals } from './native-dsh/background-terminals.jsx'
@@ -87,6 +88,7 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
       installFileReferences(ctx, catalog.store, aggregate)
       installWorkspaceLinks(ctx, ownsWorkspace)
       installHistoryDetails(ctx)
+      installReplyActions(ctx, ownsSession)
       installPerformanceUsage(ctx, ownsWorkspace)
       installThreadTitleHistory(ctx)
       installThreadReferences(ctx, catalog, signal, displaySessionId)
