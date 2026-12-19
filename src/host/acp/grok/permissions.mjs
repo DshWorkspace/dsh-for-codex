@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { parse } from 'smol-toml'
-import { AcpHostError } from '../transport.mjs'
+import { AcpHostError } from '../errors.mjs'
 import { acpInteraction } from '../interactions.mjs'
 import { grokApprovalFlags } from '../grok-approval.mjs'
 

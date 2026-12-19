@@ -1,6 +1,6 @@
 import { acpHistoryTurns } from '../../shared/acp-history.js'
 import { grokRequest } from './extensions.mjs'
-import { AcpHostError } from './transport.mjs'
+import { AcpHostError } from './errors.mjs'
 
 const categories = new Set(['task-result', 'instruction-following', 'product-interaction', 'service-stability',
   'resource-cost', 'security-privacy-permission', 'other'])

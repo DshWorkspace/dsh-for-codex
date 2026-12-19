@@ -5,7 +5,7 @@ import { grokRequest } from './extensions.mjs'
 import { submitGrokFeedback } from './feedback.mjs'
 import { manageGrokHost } from './grok/management.mjs'
 import { liveTasks, manageTasks } from './managed-tasks.mjs'
-import { AcpHostError } from './transport.mjs'
+import { AcpHostError } from './errors.mjs'
 
 /** 只发布可用于当前会话的入口和任务状态，真实查询仍由当前连接执行。 */
 export function acpManagement(capabilities = {}, log = [], attached = true, observedTasks = []) {

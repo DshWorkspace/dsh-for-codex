@@ -1,5 +1,5 @@
 import protobuf from 'protobufjs'
-import { AcpHostError } from '../transport.mjs'
+import { AcpHostError } from '../errors.mjs'
 import { stepEntry, stopReason, userEntry } from './projection.mjs'
 
 // agent.v1 revision 1 的历史由内容寻址的 protobuf 构成。仅声明投影使用的字段，

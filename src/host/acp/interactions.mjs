@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { antigravityInteraction } from './antigravity-questions.mjs'
 import { mcpElicitationResponse, projectMcpElicitation } from '../mcp-elicitation.mjs'
-import { AcpHostError } from './transport.mjs'
+import { AcpHostError } from './errors.mjs'
 
 const denied = { outcome: 'cancelled' }
 

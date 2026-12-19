@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { openAcpSettings } from '../acp-settings.mjs'
 import { createAcpRuntime } from './routes.mjs'
 import { identity, markdownModule, protocol, serviceBuild, serviceLocation, transportOptions } from './service-protocol.mjs'
-import { AcpHostError, publicAcpError } from './transport.mjs'
+import { AcpHostError, publicAcpError } from './errors.mjs'
 
 // 独立进程没有插件加载器。通过 DSH 提供的安装位置复用宿主及 Web 组合自带的同版模块。
 const host = createRequire(process.argv[3])

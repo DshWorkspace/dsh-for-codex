@@ -1,7 +1,7 @@
 import { acpHistoryTurns } from '../../shared/acp-history.js'
 import { acpMessageText } from '../../shared/acp-messages.js'
 import { turnMessages } from './history-read.mjs'
-import { AcpHostError } from './transport.mjs'
+import { AcpHostError } from './errors.mjs'
 import { grokRequest } from './extensions.mjs'
 import { acpSessionInfo } from './session.mjs'
 

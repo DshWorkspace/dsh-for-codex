@@ -1,6 +1,6 @@
 import { methods } from '@agentclientprotocol/sdk'
 import { extensionRequest, grokRequest } from './extensions.mjs'
-import { AcpHostError } from './transport.mjs'
+import { AcpHostError } from './errors.mjs'
 
 function unavailable() {
   throw new AcpHostError('任务已结束或不属于当前会话。请刷新后重试。', 409)

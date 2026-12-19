@@ -4,7 +4,7 @@ import { isAcpSessionContext } from '../../shared/acp-files.js'
 import { acpContentParts } from '../../shared/acp-messages.js'
 import { createFileTransfer } from '../file-uploads.mjs'
 import { acpFileUploadPath } from '../../shared/upload-path.js'
-import { AcpHostError } from './transport.mjs'
+import { AcpHostError } from './errors.mjs'
 
 const headers = { 'Cache-Control': 'no-store' }
 

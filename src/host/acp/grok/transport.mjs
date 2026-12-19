@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { grokHome } from './acp-timing.mjs'
-import { AcpHostError } from '../transport.mjs'
+import { AcpHostError } from '../errors.mjs'
 import { isGrokModel } from '../extensions.mjs'
 import { grokApproval } from '../grok-approval.mjs'
 import { grokDaemons } from './daemon.mjs'

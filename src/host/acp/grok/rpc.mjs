@@ -1,6 +1,6 @@
 import { connect } from 'node:http2'
 import { createConnection } from 'node:net'
-import { AcpHostError } from '../transport.mjs'
+import { AcpHostError } from '../errors.mjs'
 
 const service = 'agent.v1.AgentHostService'
 const grok = 'grok.agenthost.v1.GrokAgentHostService'

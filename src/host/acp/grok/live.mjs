@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { AcpHostError } from '../transport.mjs'
+import { AcpHostError } from '../errors.mjs'
 import { grokHistory } from './history.mjs'
 import { userEntry, stepEntry, stopReason } from './projection.mjs'
 import { pendingInteractions } from './permissions.mjs'

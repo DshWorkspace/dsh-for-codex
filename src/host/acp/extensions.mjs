@@ -1,4 +1,4 @@
-import { AcpHostError } from './transport.mjs'
+import { AcpHostError } from './errors.mjs'
 import { optionChoices } from '../../shared/acp-presets.js'
 
 const airCapabilities = ['sessionIndex', 'sessionTranscriptText', 'sessionWriterGuard', 'sessionRewind',

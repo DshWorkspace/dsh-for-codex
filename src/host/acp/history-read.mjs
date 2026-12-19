@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import { acpContentParts, acpMessageText, acpStandaloneItem, mergeAcpMessage, mergeAcpTool } from '../../shared/acp-messages.js'
-import { AcpHostError } from './transport.mjs'
+import { AcpHostError } from './errors.mjs'
 import { grokRequest } from './extensions.mjs'
 
 export function replayEntry(update, timestamp) {

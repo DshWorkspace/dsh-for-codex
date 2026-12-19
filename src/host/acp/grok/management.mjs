@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { grokHistory } from './history.mjs'
-import { AcpHostError } from '../transport.mjs'
+import { AcpHostError } from '../errors.mjs'
 
 /** 管理操作的服务、工具和子会话必须来自该会话刚取得的清单。 */
 export async function manageGrokHost(record, input, signal) {

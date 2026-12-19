@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { AcpHostError, publicAcpError } from './transport.mjs'
+import { AcpHostError, publicAcpError } from './errors.mjs'
 import { grokRequest } from './extensions.mjs'
 
 /** 只对当前握手支持的内容编码。去掉网页提供的 _meta，防止普通文字触发私有命令。 */

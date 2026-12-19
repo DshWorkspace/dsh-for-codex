@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import { AcpHostError } from './transport.mjs'
+import { AcpHostError } from './errors.mjs'
 
 /** 两种终端日志和 ACP 共用同一题号。题面可以重复，选项值由实时表单指定。 */
 export function antigravityQuestions(input) {

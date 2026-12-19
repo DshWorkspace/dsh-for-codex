@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { methods } from '@agentclientprotocol/sdk'
-import { AcpHostError, publicAcpError } from './transport.mjs'
+import { AcpHostError, publicAcpError } from './errors.mjs'
 import { acpCommands, sessionOptions } from './extensions.mjs'
 import { grokApproval, requestGrokApproval } from './grok-approval.mjs'
 import { cancelledInteraction, PendingInteractions } from './interactions.mjs'

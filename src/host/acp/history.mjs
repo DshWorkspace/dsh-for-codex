@@ -1,4 +1,4 @@
-import { AcpHostError } from './transport.mjs'
+import { AcpHostError } from './errors.mjs'
 import { catalogInfo, listHistory, searchHistory } from './history-catalog.mjs'
 import { readGrokHistory, readTranscript, readHistoryOptions } from './history-read.mjs'
 import { readAntigravityHistory, terminalOwnsSession, watchAntigravity } from './antigravity-history.mjs'

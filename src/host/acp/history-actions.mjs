@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { isAcpSessionContext } from '../../shared/acp-files.js'
 import { acpHistorySupport, acpHistoryTurns } from '../../shared/acp-history.js'
-import { AcpHostError } from './transport.mjs'
+import { AcpHostError } from './errors.mjs'
 import { grokRequest } from './extensions.mjs'
 
 function changed() {

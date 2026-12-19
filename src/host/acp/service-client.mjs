@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline'
 import { Readable } from 'node:stream'
 import { json, readJsonBody } from '../json-route.mjs'
 import { connectAcpService, serviceCall, serviceStream } from './service-launch.mjs'
-import { AcpHostError, publicAcpError } from './transport.mjs'
+import { AcpHostError, publicAcpError } from './errors.mjs'
 import { createAcpFiles } from './files.mjs'
 
 // 逐个注册现有网页入口。请求 URL、请求头和请求体都不能选择内部 IPC 操作。

@@ -9,7 +9,7 @@ import { connect as secureConnect } from 'node:tls'
 import { fileURLToPath } from 'node:url'
 import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
 import { identity, protocol, serviceBuild, serviceLocation, transportOptions } from './service-protocol.mjs'
-import { AcpHostError } from './transport.mjs'
+import { AcpHostError } from './errors.mjs'
 
 const unavailable = () => new AcpHostError('无法连接或验证此 Profile 的 ACP 服务。', 503)
 

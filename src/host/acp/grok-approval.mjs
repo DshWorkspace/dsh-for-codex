@@ -1,4 +1,4 @@
-import { AcpHostError } from './transport.mjs'
+import { AcpHostError } from './errors.mjs'
 
 // 审批策略和 Grok 的 Agent / Plan / Ask 是两个独立选择。此项只在 Host 与网页间使用。
 export const grokApproval = {
