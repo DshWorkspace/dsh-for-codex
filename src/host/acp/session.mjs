@@ -148,11 +148,13 @@ export class AcpSession {
     for (const listener of this.#listeners) listener()
   }
 
-  #setInfo({ title = this.info.title, updatedAt, archived, running, model, worktree, unread, pinned }) {
+  #setInfo({ title = this.info.title, updatedAt, archived, running, model, worktree, unread, pinned, blank }) {
     const incomingTime = Date.parse(updatedAt)
     // 原生目录可能晚于会话流写入，仅采纳至少同样新的时间。
     if (Number.isNaN(incomingTime) || incomingTime < Date.parse(this.info.updatedAt)) updatedAt = this.info.updatedAt
     const info = acpSessionInfo({ ...this.info, title, updatedAt, archived: archived ?? this.info.archived,
+      // 首发回显或接收回执可能早于目录更新，迟到的空快照不能把会话改回草稿。
+      blank: this.info.blank === false ? false : blank ?? this.info.blank,
       unread: unread ?? this.info.unread, pinned: pinned ?? this.info.pinned,
       running: running ?? this.info.running, model: model ?? this.info.model, worktree: worktree ?? this.info.worktree })
     if (Object.keys({ ...info, ...this.info }).every(key => info[key] === this.info[key])) return false
@@ -502,10 +504,12 @@ export class AcpSession {
       if (this.nativeInputs.has(requestId) || this.#log.some(item => item.requestId === requestId)) {
         throw new AcpHostError('Grok 已收到或可能已收到此消息，请核对会话。', 409)
       }
+      const { blank } = this.info
       const promise = this.#native.send(entry, mode === 'steer')
       this.#steering.set(requestId, { digest, promise })
       try { await promise } finally { this.#steering.delete(requestId) }
-      this.#confirmPrompt({ entry })
+      this.info = { ...this.info, blank: false }
+      this.#confirmPrompt({ entry, blank })
     } else if (mode === 'steer') {
       const pending = this.#steering.get(requestId)
       if (pending) {
@@ -526,7 +530,7 @@ export class AcpSession {
   // 服务接收队列的回执早于 Agent 接收。首条真实投递随会话摘要返回，跨页面也能核对。
   #confirmPrompt(running) {
     const entry = running?.entry
-    if (!this.created || this.info.firstPromptId || !entry || entry.scheduled || entry.goal) return false
+    if (!entry || entry.scheduled || entry.goal || this.info.firstPromptId || (!this.created && !running.blank)) return false
     if (this.#native && !this.nativeInputs.has(entry.requestId)) return false
     this.info = { ...this.info, firstPromptId: entry.requestId }
     return true

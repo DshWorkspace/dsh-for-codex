@@ -28,10 +28,8 @@ export function createAcpSchedule({ agent, ownerSignal, files }) {
     signal.throwIfAborted()
     const info = source.info(sessionId)
     if (!info || info.archived) throw new AcpHostError('定时任务目标不可用或已归档。', 409)
+    if (info.blank) throw new AcpHostError('空白会话无法接收定时任务。', 400)
     const record = source.session(sessionId, info.cwd)
-    if (record.created && record.info.blank) {
-      throw new AcpHostError('空白会话无法接收定时任务。', 400)
-    }
     return { source, record, agentId, sessionId }
   }
 

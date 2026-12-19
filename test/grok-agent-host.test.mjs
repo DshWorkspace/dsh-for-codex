@@ -25,7 +25,7 @@ function frame(value) {
   return Buffer.concat([header, data])
 }
 
-async function setup(t, { managed = false, signedIn = !managed } = {}) {
+async function setup(t, { managed = false, signedIn = !managed, catalog, checkpoints, queued } = {}) {
   await mkdir('.runtime', { recursive: true })
   const dir = await mkdtemp(join(cwd, '.runtime', 'native-'))
   const socket = join(dir, 'grok.sock')
@@ -69,7 +69,7 @@ async function setup(t, { managed = false, signedIn = !managed } = {}) {
     switch (method) {
       case 'GetDaemonInfo': return reply({ processPid: process.pid, apiSchemaRevision: '1', capabilities: ['agent_host_read_session.v1'] })
       case 'RegisterAgentHostClient': return reply({})
-      case 'ListSessions': return reply({ sessions: [row] })
+      case 'ListSessions': return reply({ sessions: catalog ?? [row] })
       case 'ListModels':
         // 订阅登录由 CLI 在第一次带工作目录的请求中交给 daemon，握手成功并不代表已登录。
         if (!signedIn && !(await cli.messages()).some(entry => entry.method === 'list' && entry.cwd === cwd)) {
@@ -88,7 +88,7 @@ async function setup(t, { managed = false, signedIn = !managed } = {}) {
         return reply({})
       case 'PushAgentHostSessionPermissions': return reply({ accepted: true })
       case 'SetSessionPermissionMode': return reply({})
-      case 'ListQueuedTurns': return reply({ turns: queue, queueRevision: 2 })
+      case 'ListQueuedTurns': return reply({ turns: queued?.[params.sessionId] ?? queue, queueRevision: 2 })
       case 'RespondToInteraction':
         push('WatchSessionInteractions', { state: {} })
         return reply({ status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED' })
@@ -98,7 +98,7 @@ async function setup(t, { managed = false, signedIn = !managed } = {}) {
         push('WatchSessions', { updated: { session: row } })
         return reply({ turnId: 'queued', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE' })
       case 'InterruptTurn': return reply({ interrupted: true })
-      case 'ReadSession': return reply({ checkpoint: { conversationState: {} } })
+      case 'ReadSession': return reply(checkpoints?.[params.sessionId] ?? { checkpoint: { conversationState: {} } })
       default: return reply({ code: 'unimplemented', message: 'internal-error-not-for-web' })
     }
   })
@@ -130,8 +130,47 @@ async function setup(t, { managed = false, signedIn = !managed } = {}) {
     assert.equal(list.capabilities.agentHost, true)
     assert.deepEqual(list.capabilities.models[0].options.map(item => item.value), ['grok-4.7', 'grok-4.5'])
   }
-  return { ...api, push, requests, cli }
+  return { ...api, push, requests, cli, schedule: runtime.schedule }
 }
+
+test('Grok 冷启动只把确认没有轮次的空闲会话当草稿，外部首发后恢复历史', async t => {
+  const idle = { workspace: { workspacePaths: [cwd] }, status: 'AGENT_HOST_SESSION_STATUS_IDLE',
+    updatedAt: '2026-12-19T20:00:00Z' }
+  const catalog = [
+    { ...idle, sessionId: 'empty' },
+    { ...idle, sessionId: 'done', lastTurnOutcome: 'AGENT_HOST_TURN_OUTCOME_COMPLETED' },
+    { ...idle, sessionId: 'running', runningTurnId: 'active' },
+    { ...idle, sessionId: 'pending', queueRevision: 2 },
+    { ...idle, sessionId: 'fork' },
+    { ...idle, sessionId: 'unknown' },
+  ]
+  const checkpoints = { fork: { checkpoint: { conversationState: { turns: ['ref'] } } },
+    unknown: { code: 'unavailable', message: 'unavailable' } }
+  const queued = { pending: [{ turnId: 'held' }] }
+  const { json, requests, schedule } = await setup(t, { catalog, checkpoints, queued })
+  const list = async () => (await json('sessions', { agentId })).sessions
+  const rows = await list()
+  assert.equal(rows.length, catalog.length)
+  assert.deepEqual(rows.filter(row => row.blank).map(row => row.sessionId), ['empty'])
+  assert.equal(requests.filter(req => req.method === 'ReadSession' && req.params.sessionId === 'empty').length, 1)
+  assert.ok(!requests.some(req => req.method === 'ReadSession' && ['done', 'running'].includes(req.params.sessionId)))
+  assert.ok(!requests.some(req => ['GetSessionBlobs', 'AttachSession', 'DeleteSession'].includes(req.method)))
+  await assert.rejects(schedule.validate('acp:fixture:empty', t.signal), /空白会话/)
+  catalog[0] = { ...catalog[0], lastEventId: '2', runningTurnId: 'external' }
+  assert.equal((await list()).find(row => row.sessionId === 'empty').blank, false)
+})
+
+test('Grok 恢复的草稿在首条消息被接收后立即退出草稿并记录投递身份', async t => {
+  const catalog = [{ sessionId: id, workspace: { workspacePaths: [cwd] }, status: 'AGENT_HOST_SESSION_STATUS_IDLE' }]
+  const { json, watch, action } = await setup(t, { catalog, managed: true })
+  await json('sessions', { agentId })
+  const next = await watch(id)
+  assert.equal((await next(state => state.status === 'idle')).info.blank, true)
+  await action(prompt(id, 'first', 'hello'))
+  const [saved] = (await json('sessions', { agentId })).sessions
+  assert.equal(saved.blank, false)
+  assert.equal(saved.firstPromptId, 'first')
+})
 
 test('受管 Grok 等待 CLI 交付订阅登录后只用原生接口创建会话', { timeout: 8000 }, async t => {
   const { action, requests, cli } = await setup(t, { managed: true })

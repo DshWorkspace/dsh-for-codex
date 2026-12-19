@@ -19,6 +19,34 @@ function summary(row) {
     ...(additionalDirectories.length && { additionalDirectories }) }
 }
 
+// ListSessions 也列出从未发送的会话。分支可能没有最近轮次的结果，只核对快照中的轮次引用，不取正文。
+async function isDraft(peer, row, running, signal) {
+  const { sessionId, updatedAt, lastEventId, queueRevision } = row
+  if (running || row.lastTurnOutcome) {
+    peer.drafts.delete(sessionId)
+    return false
+  }
+  if (row.status !== 'AGENT_HOST_SESSION_STATUS_IDLE') return
+  const previous = peer.drafts.get(sessionId)
+  if (updatedAt && previous?.updatedAt === updatedAt && previous.lastEventId === lastEventId
+    && previous.queueRevision === queueRevision) return previous.blank
+  try {
+    const { checkpoint } = await peer.call('ReadSession', { sessionId }, signal)
+    const state = checkpoint?.conversationState
+    if (!state) return
+    let blank = !state.turns?.length && !state.lastRun
+    if (blank && queueRevision) {
+      const queue = await peer.call('ListQueuedTurns', { sessionId }, signal)
+      blank = !queue.turns?.length
+    }
+    if (updatedAt) peer.drafts.set(sessionId, { updatedAt, lastEventId, queueRevision, blank })
+    return blank
+  } catch {
+    // 单条快照不可用时仍展示该行，不能将未核实的历史用作新会话。
+    signal.throwIfAborted()
+  }
+}
+
 async function endpointFile(path) {
   const file = await lstat(path).catch(error => {
     if (error.code !== 'ENOENT') throw error
@@ -77,8 +105,10 @@ export async function grokDaemons(subprocess, { command, env, profileId, sourceI
         peer.rows.clear()
         for (const row of event.snapshot.sessions ?? []) peer.rows.set(row.sessionId, row)
       } else if (row) peer.rows.set(row.sessionId, row)
-      else if (event.deleted) peer.rows.delete(event.deleted.sessionId)
-      else continue
+      else if (event.deleted) {
+        peer.rows.delete(event.deleted.sessionId)
+        peer.drafts.delete(event.deleted.sessionId)
+      } else continue
       changed(peer, row)
     }
     throw new Error('WatchSessions ended')
@@ -101,7 +131,7 @@ export async function grokDaemons(subprocess, { command, env, profileId, sourceI
         throw new AcpHostError('Grok Agent Host 协议不兼容，请检查 Grok Build 版本。', 409)
       }
       const peer = { ...rpc, path, pid: info.processPid, localLoop: info.localLoopEnabled,
-        caps: info.capabilities, rows: new Map(), get closed() { return rpc.closed } }
+        caps: info.capabilities, rows: new Map(), drafts: new Map(), get closed() { return rpc.closed } }
       peers.set(path, peer)
       void subscribe(peer).catch(() => remove(peer))
       return peer
@@ -165,6 +195,7 @@ export async function grokDaemons(subprocess, { command, env, profileId, sourceI
         for (const row of sessions) {
           const info = summary(row)
           if (!info || (cwd !== undefined && info.cwd !== cwd)) continue
+          info.blank = await isDraft(peer, row, info.running, stop)
           const before = result.get(info.sessionId)
           if (!before || info.running || (!before.running && before.updatedAt < info.updatedAt)) result.set(info.sessionId, info)
         }

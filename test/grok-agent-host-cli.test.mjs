@@ -109,8 +109,11 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     await second.action({ action: 'permission', sessionId, requestId, optionId: 'allow' })
     await next(state => state.status === 'idle' && state.log.filter(item => item.before).length === 2)
     assert.equal(await readFile(file, 'utf8'), 'accepted')
+    const draft = (await second.action({ action: 'new', cwd })).session
     await stop()
     const third = await open()
+    const directory = await third.json('sessions', { agentId })
+    assert.deepEqual(directory.sessions.filter(row => row.blank).map(row => row.sessionId), [draft.sessionId])
     const reloaded = await third.watch(sessionId, agentId, third.owner.signal, false, cwd)
     const snapshot = await reloaded(state => state.status === 'idle')
     const turns = acpHistoryTurns(snapshot.log, third.capabilities)
@@ -129,6 +132,14 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     await third.schedule.send(target, 'resume', pending, true, assert.fail, t.signal)
     const final = await reloaded(state => state.status === 'idle' && state.log.filter(item => item.before).length === 2)
     assert.deepEqual(acpHistoryTurns(final.log).map(turn => turn.content[0].text), ['create the file', 'resume'])
+
+    const restored = await third.watch(draft.sessionId, agentId, third.owner.signal, false, cwd)
+    const firstId = randomUUID()
+    await third.action(prompt(draft.sessionId, firstId, 'first message'))
+    await restored(state => state.status === 'idle' && state.log.some(item => item.before))
+    const submittedDraft = (await third.json('sessions', { agentId })).sessions.find(row => row.sessionId === draft.sessionId)
+    assert.equal(submittedDraft.blank, false)
+    assert.equal(submittedDraft.firstPromptId, firstId)
 
     // 每次写一个新文件，避免复用旧工具调用或同一文件已授予的权限。
     const { session } = await third.action({ action: 'new', cwd })

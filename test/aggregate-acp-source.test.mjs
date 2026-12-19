@@ -226,6 +226,24 @@ test('Grok 输入索引未返回时目录仍可用，迟到的空记录不覆盖
   assert.deepEqual(sessions.unreadIds(), [rawId])
 })
 
+test('原生 Grok 目录草稿复用原 ID，另一端已投递时即使正文未到也不能再复用', async t => {
+  const { source: { sessions }, emit, calls } = await fixture(t, true, { ...capabilities, agentHost: true })
+  const draft = { ...info, blank: true }
+  const request = globalThis.fetch
+  t.mock.method(globalThis, 'fetch', (url, options) => url.pathname.endsWith('/sessions')
+    ? Response.json({ sessions: [draft], capabilities: { ...capabilities, agentHost: true } })
+    : request(url, options))
+  await sessions.refresh()
+  const opened = await sessions.create({ cwd })
+  assert.equal(opened, rawId)
+  assert.ok(!calls.some(([, body]) => body.action === 'new'))
+  const reference = sessions.retain(opened, { source: 'mainView' })
+  t.after(() => reference.release())
+  await emit([], 'idle', { info: { ...draft, blank: false, firstPromptId: 'other' } })
+  assert.equal((await reference.ready).session.getSnapshot().blank, false)
+  assert.notEqual(await sessions.create({ cwd }), rawId)
+})
+
 test('ACP 空草稿刷新时间不产生自动未读或旧回执', async t => {
   const { source: { sessions } } = await fixture(t)
   const id = await sessions.create({ cwd })

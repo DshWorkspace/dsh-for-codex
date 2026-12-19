@@ -163,7 +163,8 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     stream = signal
     revision = snapshot.revision
     publishInput(next => {
-      next.blank &&= !entries.length
+      // Grok 的原生接收回执可以早于首条消息回显。
+      next.blank &&= snapshot.info.blank !== false && !entries.length
       next.acpManagement = snapshot.acpManagement
       next.agyProgress = snapshot.agyProgress
       next.agyToolLabels = snapshot.agyToolLabels
