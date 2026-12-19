@@ -510,7 +510,9 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
       if (size > offset) {
         for await (const chunk of file.createReadStream({ start: offset, end: size - 1, autoClose: false, signal })) {
           offset += chunk.length
-          const lines = (line + decoder.write(chunk)).split('\n')
+          // 只在新块里找换行。图片可能跨数百个块，反复切分已读前缀会产生平方级拷贝。
+          const lines = decoder.write(chunk).split('\n')
+          lines[0] = line + lines[0]
           line = lines.pop()
           // UTF-8 中文路径的字符数与字节数不同。半行保留到下一批才推进起点。
           for (const text of lines) {

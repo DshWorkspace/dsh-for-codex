@@ -16,22 +16,25 @@ function readLog(path) {
   })
   const file = openSync(path, 'r')
   try {
-    let tail = Buffer.alloc(0)
+    const tail = []
     for (;;) {
       const size = readSync(file, chunk)
       if (!size) break
-      const block = chunk.subarray(0, size)
-      const data = tail.length ? Buffer.concat([tail, block]) : block
+      const data = chunk.subarray(0, size)
       let start = 0
       for (let end; (end = data.indexOf(10, start)) !== -1; start = end + 1) {
-        if (!relevant.test(data.toString('latin1', start, Math.min(end, start + 220)))) continue
+        const part = data.subarray(start, end)
+        const line = tail.length ? Buffer.concat([...tail, part]) : part
+        tail.length = 0
+        if (!relevant.test(line.toString('latin1', 0, 220))) continue
         try {
-          consume(JSON.parse(data.toString('utf8', start, end)))
+          consume(JSON.parse(line.toString('utf8')))
         } catch {
           return false
         }
       }
-      tail = Buffer.from(data.subarray(start))
+      // 读缓冲区会复用。跨块行只在遇到换行时合并一次。
+      if (start < size) tail.push(Buffer.from(data.subarray(start)))
     }
     return true
   } finally {

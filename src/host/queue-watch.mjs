@@ -44,6 +44,8 @@ export async function readVisibleConversationQueue(request, threadId, getSqliteH
 
 /** 被动观察本地原生队列。App Server 明确拒绝读取归档线程时，使用只读的落盘快照。 */
 export function watchConversationQueue(request, threadId, sqliteHome, publish, signal, steers) {
+  // 首帧交付和注册队列之间，读端可能已经取消。此时 abort 事件不会再次触发。
+  if (signal.aborted) return
   const path = queueDatabase(sqliteHome)
   let last
   let nativeQueue

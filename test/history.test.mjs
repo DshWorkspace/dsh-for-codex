@@ -4106,6 +4106,35 @@ test('首个快照尚未读完时原生连接断开会立即释放观察', { tim
   assert.equal((await reader.read()).done, true)
 })
 
+test('读完首帧立即取消不会遗留队列订阅', async t => {
+  const { socketPath } = await fakeCodex(t, {
+    'thread/read': () => ({ result: { thread: { id: 'opening', historyMode: 'paginated' } } }),
+    'thread/turns/list': () => ({ result: { data: [{ id: 'turn', status: 'completed',
+      items: [{ id: 'reply', type: 'agentMessage', text: 'a'.repeat(128 * 1024) }] }] } }),
+    'thread/items/list': () => ({ result: { data: [] } }),
+  })
+  const listeners = new Set()
+  const steers = { subscribe(id, listen) { listeners.add(listen); return () => listeners.delete(listen) } }
+  const route = createWatchRoute(socketPath, t.signal, undefined, undefined, undefined, steers)
+  for (const immediate of [false, true]) {
+    const request = new Request('http://localhost/api/codex/watch?threadId=opening&queue=1')
+    const reader = (await route.fetch(request)).body.getReader()
+    let bytes = 0
+    for (;;) {
+      const { value } = await reader.read()
+      bytes += value.length
+      if (value.at(-1) === 10) break
+    }
+    if (!immediate) {
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(listeners.size, 1)
+    }
+    await reader.cancel()
+    assert.ok(bytes > 128 * 1024)
+    assert.equal(listeners.size, 0)
+  }
+})
+
 test('SSE 大快照分块发送，续读检查点在完整快照之后到达', { timeout: 5000 }, async t => {
   const text = '大型历史正文。'.repeat(110_000)
   const { get } = await fakeCodex(t, {

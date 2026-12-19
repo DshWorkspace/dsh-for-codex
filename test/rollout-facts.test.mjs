@@ -6,6 +6,34 @@ import { setImmediate } from 'node:timers/promises'
 import { estimateMessage, estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import { createRolloutFacts } from '../src/host/rollout-facts.mjs'
 
+test('超长图片行跨块和跨次读取时只提交完整行，字节位置包含多字节字符', async t => {
+  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'long-image-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'native.jsonl')
+  const images = new Map()
+  const facts = createRolloutFacts(path, t.signal, 'thread', images)
+  const start = JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: '图' } }) + '\n'
+  const image = (id, result) => Buffer.from(JSON.stringify({ type: 'event_msg', payload: {
+    type: 'item_completed', turn_id: '图', item: { type: 'Extension', kind: 'image_gen.generation',
+      status: 'completed', id, result },
+  } }) + '\n')
+  const a = image('a', 'A'.repeat(4 * 1024 * 1024))
+  const b = image('b', 'B')
+  const split = a.indexOf('图') + 1
+  await writeFile(path, Buffer.concat([Buffer.from(start), a.subarray(0, split)]))
+  await facts.read()
+  await appendFile(path, a.subarray(split, -1))
+  await facts.read()
+  assert.equal(images.size, 0)
+  await appendFile(path, Buffer.concat([a.subarray(-1), b]))
+  const refs = (await facts.read()).turnImageViews['图']
+  let offset = Buffer.byteLength(start)
+  for (const [id, row] of [['a', a], ['b', b]]) {
+    assert.deepEqual(images.get(refs[id]), { path, start: offset, end: offset + row.length - 2, itemId: id, turnId: '图' })
+    offset += row.length
+  }
+})
+
 test('Agent 通信按原生 ID 和轮次补录，重复、迟到和回退不暴露密文或其他工具的参数', async t => {
   const dir = await mkdtemp(join(process.cwd(), '.runtime', 'agent-messages-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
