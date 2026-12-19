@@ -4,6 +4,7 @@ import { Button, Modal, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { useRef, useState, useSyncExternalStore } from 'react'
 import { writeApprovalDecision } from '../api.js'
+import { adaptFactory } from './slot-adapter.js'
 
 const composer = 'conversation.composer'
 const utilities = 'conversation.session.header.utilities'
@@ -34,36 +35,13 @@ const labels = {
     'decline.continue': 'No, continue without running it', cancel: 'Cancel turn and give new instructions',
   },
 }
+
+// DSH 的审批卡固定使用 Reject 和 Always allow 文案。按本次 Codex 请求标注真实决定范围。
 function adaptNativeChoiceLabels(ctx) {
   const available = createSnapshotStore(false)
-  ctx.effect(() => {
-    // DSH 的审批卡固定使用 Reject 和 Always allow 文案。按本次 Codex 请求标注真实决定范围。
-    const host = ctx.slots.hostFace?.()
-    if (!host) return
-    let current
-    let restore
-    function sync() {
-      const entry = host.factoryOf(factoryName)
-      if (entry === current) return
-      restore?.()
-      current = entry
-      restore = undefined
-      if (!entry?.component || !Object.getOwnPropertyDescriptor(entry, 'component')?.writable) {
-        available.set(false)
-        return
-      }
-      const Native = entry.component
-      function ApprovalChoices({ codexChoiceLabels, t, ...props }) {
-        return <Native {...props} t={(key, ...args) => codexChoiceLabels?.[key] ?? t(key, ...args)} />
-      }
-      entry.component = ApprovalChoices
-      restore = () => { if (entry.component === ApprovalChoices) entry.component = Native }
-      available.set(true)
-    }
-    const stop = host.subscribeFactory(factoryName, sync)
-    sync()
-    return () => { stop(); restore?.(); available.set(false) }
-  })
+  adaptFactory(ctx, factoryName, Native => function ApprovalChoices({ codexChoiceLabels, t, ...props }) {
+    return <Native {...props} t={(key, ...args) => codexChoiceLabels?.[key] ?? t(key, ...args)} />
+  }, available)
   return available
 }
 

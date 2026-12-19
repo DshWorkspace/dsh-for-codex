@@ -30,7 +30,11 @@ const hook = registerHooks({
       'react/jsx-runtime': 'export const Fragment = Symbol(), jsx = (type, props) => ({ type, props }), jsxs = jsx',
       'react-dom': 'export const createPortal = null',
       '@deepseek-ai/dsh-client-ui-workspace/src/client/rows/Rows.module.css': 'export default { hoverTime: "hover-time" }',
-      '@deepseek-ai/dsh-client-ui-primitives': 'export const Toast = null, Button = null, IconChevronDownOutlineRegular = null, Menu = null',
+      '@deepseek-ai/dsh-client-ui-approval/src/client/ApprovalPanel.module.css': 'export default {}',
+      '@deepseek-ai/dsh-client-ui-chat/src/client/chat/ContextBody.module.css': 'export default {}',
+      '@deepseek-ai/dsh-client-ui-chat/src/client/chat/MessageItem.module.css': 'export default {}',
+      '@deepseek-ai/dsh-client-ui-primitives': `export const Toast = null, Button = null, IconChevronDownOutlineRegular = null,
+        Menu = null, Modal = null, StateDot = null, IconPinFillRegular = null, IconTrashOutlineRegular = null, MenuItemButton = null`,
       './source-brand.jsx': 'export const SourceMark = null, sourceArtwork = () => undefined',
       './stats-view.jsx': 'export const statsLabels = {}; export function CodexStats() {}',
       './model-default-settings.jsx': 'export function installModelDefaultSettings() {}',
@@ -53,6 +57,10 @@ const { installAcpPermissionPicker } = await import('../src/client/native-acp/pe
 const { installTurnViews } = await import('../src/client/native-dsh/turn-views.jsx')
 const { installHarnessPicker, syncSessionSourceMarks, withWorkspaceSourceMenu } = await import('../src/client/native-dsh/harness-picker.jsx')
 const { provideSessionSource } = await import('../src/client/native-dsh/session-source.jsx')
+const { installFileDownloads } = await import('../src/client/native-dsh/file-downloads.jsx')
+const { installCodexApprovals } = await import('../src/client/native-dsh/approval-ui.jsx')
+const { installArchiveView } = await import('../src/client/native-dsh/archive-view.jsx')
+const { SlotCore } = await import('@deepseek-ai/dsh-client-ui-slots/src/client/index.ts')
 const { MenuRegistry } = await import('@deepseek-ai/dsh-client-ui-context-menu/src/client/registry.ts')
 const { registerSessionMenus } = await import('@deepseek-ai/dsh-client-ui-workspace/src/client/session-actions/context-menus.tsx')
 hook.deregister()
@@ -70,6 +78,85 @@ function sessionSources(ids) {
     namespaceBase: ids.length === 1, workspaceOrder: createSnapshotStore([]),
   })
 }
+
+test('审批与附件跟随 DSH Factory 的注册和卸载，保留其他插件的后续包装', async () => {
+  const ctx = new Context()
+  const core = new SlotCore()
+  const approval = 'conversation.approval.card'
+  const user = 'conversation.chat.user.content'
+  const Native = () => null
+  let labels
+  ctx.provide('locale', { register: () => () => {}, bind: () => key => key })
+  ctx.provide('slots', {
+    hostFace: () => ({ factoryOf: name => core.factory(name), subscribeFactory: (name, cb) => core.subscribeFactory(name, cb) }),
+    inject: (_, install) => install(),
+    register(options) { if (options.id === 'codex-approval') labels = options.inject().nativeLabels },
+  })
+  core.registerFactory({ name: user, scope: 'root' }, Native)
+  installFileDownloads(ctx)
+  installCodexApprovals(ctx)
+  assert.equal(labels.getSnapshot(), false)
+  const unregister = core.registerFactory({ name: approval, scope: 'root' }, Native)
+  await Promise.resolve()
+  const card = core.factory(approval)
+  assert.equal(labels.getSnapshot(), true)
+  const rendered = card.component({ codexChoiceLabels: { allow: '本轮' }, t: key => key })
+  assert.equal(rendered.type, Native)
+  assert.equal(rendered.props.t('allow'), '本轮')
+  assert.equal(rendered.props.t('other'), 'other')
+  unregister()
+  await Promise.resolve()
+  assert.equal(card.component, Native)
+  assert.equal(labels.getSnapshot(), false)
+  const unregisterReadOnly = core.registerFactory({ name: approval, scope: 'root' }, Native)
+  Object.freeze(core.factory(approval))
+  await Promise.resolve()
+  assert.equal(labels.getSnapshot(), false)
+  unregisterReadOnly()
+  core.registerFactory({ name: approval, scope: 'root' }, Native)
+  await Promise.resolve()
+  assert.equal(labels.getSnapshot(), true)
+  const file = { name: 'report', downloadUrl: 'download' }
+  const content = core.factory(user)
+  const { children } = content.component({ content: { attachments: [{ type: 'file', file }] } }).props
+  assert.equal(children[0].type, Native)
+  assert.deepEqual(children[1].props.files, [file])
+  const other = () => 'other'
+  content.component = other
+  await ctx.fiber.dispose()
+  assert.equal(content.component, other)
+  assert.equal(core.factory(approval).component, Native)
+  assert.equal(labels.getSnapshot(), false)
+})
+
+test('归档改名只接管当前来源的已归档会话，原生弹窗卸载时复原', async () => {
+  const ctx = new Context()
+  const native = () => null
+  const dialog = { options: { id: 'workspace.session-rename' }, component: native }
+  const calls = []
+  const overlays = []
+  ctx.provide('slots', { entries: name => name === 'shell.overlay' ? overlays : [], inject() {} })
+  ctx.provide('locale', { register: () => () => {}, bind: () => key => key })
+  ctx.provide('workspaces', { list: createSnapshotStore({ archivedSessionIds: ['ours', 'foreign'] }) })
+  ctx.provide('sessions', { using(id, options, run) {
+    const session = { rename(title, unarchive) { calls.push([id, title, unarchive]); return { ok: true } } }
+    return run({ binding: { session } })
+  } })
+  installArchiveView(ctx, assert.fail, id => id === 'foreign' ? undefined : id)
+  await new Promise(setImmediate)
+  overlays.push(dialog)
+  ctx.emit('slots/changed', 'shell.overlay')
+  const renameSession = () => {}
+  const show = sessionId => dialog.component({ useRenameRequest: select => select({ sessionId }), renameSession }).props
+  assert.equal(show('foreign').renameSession, renameSession)
+  assert.equal(show('active').renameSession, renameSession)
+  await show('ours').renameSession('ours', '新标题')
+  assert.deepEqual(calls, [['ours', '新标题', true]])
+  overlays.pop()
+  ctx.emit('slots/changed', 'shell.overlay')
+  assert.equal(dialog.component, native)
+  await ctx.fiber.dispose()
+})
 
 test('聚合页只为 DSH 回复装配原生评价，未启用 ACP 时也跳过 Codex', t => {
   for (const ids of [['dsh', 'codex'], ['dsh', 'codex', 'grok']]) {

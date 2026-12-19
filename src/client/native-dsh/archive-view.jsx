@@ -1,4 +1,5 @@
 import { replaceMethod } from './replace-method.js'
+import { adaptSlot } from './slot-adapter.js'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { Button, IconPinFillRegular, IconTrashOutlineRegular, MenuItemButton, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { acpHistorySupport } from '../../shared/acp-history.js'
@@ -119,29 +120,16 @@ function adaptRenameDialog(ctx, ownsSession) {
       reference => reference.binding.session.rename(title, true))
     if (!result.ok) throw new Error(result.error.message)
   }
-  let entry
-  let restore
-  function sync() {
-    const next = ctx.slots.entries(overlay).find(item => item.options.id === 'workspace.session-rename')
-    if (next === entry) return
-    restore?.()
-    entry = next
-    restore = undefined
-    const Native = entry?.component
-    if (!Native) return
-    function RenameDialog(props) {
+  adaptSlot(ctx, overlay, item => item.options.id === 'workspace.session-rename', (inject, Native) => ({
+    inject,
+    component: function RenameDialog(props) {
       const request = props.useRenameRequest(value => value)
       const { archivedSessionIds } = useSyncExternalStore(workspaces.subscribe, workspaces.getSnapshot)
       if (!request || !ownsSession(request.sessionId) || !archivedSessionIds.includes(request.sessionId)) return <Native {...props} />
       return <Native {...props} renameSession={renameArchived}
         t={(key, ...args) => key === 'rename' || key === 'rename.session.title' ? t('unarchiveAndRename') : props.t(key, ...args)} />
-    }
-    entry.component = RenameDialog
-    restore = () => { if (next.component === RenameDialog) next.component = Native }
-  }
-  const stop = ctx.slots.subscribe(overlay, sync)
-  sync()
-  return () => { stop(); restore?.() }
+    },
+  }), { optionalInject: true })
 }
 
 function DeleteMenuAction({ useMenuOpenState, sessionId, displayTitle, requestDelete, t }) {
@@ -218,7 +206,7 @@ export function installArchiveView(ctx, deleteSession, nativeThreadId = id => id
     }, props => ownsSession(props.sessionId) ? <ArchivedRowNavigation {...props} /> : null))
   })
   ctx.inject(['uiWorkspace', 'workspaces', 'contextMenus', 'remoteAccess'], scope => registerArchivedPinMenu(scope, ownsSession))
-  ctx.inject(['sessions', 'workspaces'], scope => scope.effect(() => adaptRenameDialog(scope, id => nativeThreadId(id) !== undefined)))
+  ctx.inject(['sessions', 'workspaces'], scope => adaptRenameDialog(scope, id => nativeThreadId(id) !== undefined))
   ctx.slots.inject(menu, () => ctx.slots.register({
     name: menu, id: 'codex-delete-session', order: 500, locale,
     inject: () => ({ requestDelete: request => deleteRequest.set(request) }),

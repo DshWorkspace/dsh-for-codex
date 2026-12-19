@@ -3,6 +3,7 @@ import { isAbsoluteWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
 import { acpDefaults } from './defaults.js'
 import { acpFailure, createAcpSession } from './session.js'
 import { watchSubscription } from '../web-subscriptions.js'
+import { directoryTitle } from '../api.js'
 import { acpRequest } from './transport.js'
 import { createAcpAccountQuota } from './account-quota.js'
 import { attachAcpHistory } from './history.js'
@@ -11,10 +12,6 @@ import { acpHistorySupport } from '../../shared/acp-history.js'
 import { waitForRead } from '../../shared/wait-for-read.js'
 import { usingSession } from '../native-dsh/harness-controllers.js'
 import { retentionFor, retainSession } from '../native-dsh/session-retention.js'
-
-function directoryTitle(cwd) {
-  return cwd.split(/[\\/]/u).filter(Boolean).at(-1) ?? cwd
-}
 
 /** ACP 来源使用 Agent 原生 ID，聚合控制器负责添加浏览器展示前缀。 */
 export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {

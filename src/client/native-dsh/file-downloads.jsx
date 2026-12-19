@@ -1,4 +1,5 @@
 import message from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/MessageItem.module.css'
+import { adaptFactory } from './slot-adapter.js'
 
 const locale = 'codex.file.download'
 const labels = { zh: { download: '下载 {name}' }, en: { download: 'Download {name}' } }
@@ -18,28 +19,8 @@ export function FileDownloads({ files, label }) {
 export function installFileDownloads(ctx) {
   ctx.effect(() => ctx.locale.register(locale, labels))
   const t = ctx.locale.bind(locale)
-  ctx.effect(() => {
-    const host = ctx.slots.hostFace?.()
-    if (!host) return
-    let current
-    let restore
-    function sync() {
-      const entry = host.factoryOf(userContent)
-      if (entry === current) return
-      restore?.()
-      current = entry
-      restore = undefined
-      if (!entry?.component || !Object.getOwnPropertyDescriptor(entry, 'component')?.writable) return
-      const Native = entry.component
-      function DownloadableContent(props) {
-        const files = props.content.attachments.filter(part => part.type === 'file').map(part => part.file)
-        return <><Native {...props} /><FileDownloads files={files} label={name => t('download', { name })} /></>
-      }
-      entry.component = DownloadableContent
-      restore = () => { if (entry.component === DownloadableContent) entry.component = Native }
-    }
-    const stop = host.subscribeFactory(userContent, sync)
-    sync()
-    return () => { stop(); restore?.() }
+  adaptFactory(ctx, userContent, Native => function DownloadableContent(props) {
+    const files = props.content.attachments.filter(part => part.type === 'file').map(part => part.file)
+    return <><Native {...props} /><FileDownloads files={files} label={name => t('download', { name })} /></>
   })
 }
