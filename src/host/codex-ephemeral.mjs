@@ -1,7 +1,8 @@
 import { EventEmitter, once } from 'node:events'
 import { isAbsolute } from 'node:path'
-import { CodexRpcError, openCodexReader, withCodexReader } from './app-server.mjs'
-import { invalidCapabilityRequest, requiredValue } from './codex-capability-route.mjs'
+import { json } from './json-route.mjs'
+import { openCodexReader, withCodexReader } from './app-server.mjs'
+import { createCodexCapabilityRoute, invalidCapabilityRequest, requiredValue } from './codex-capability-route.mjs'
 import { codexModelOption, readVisibleProviderModels } from './models.mjs'
 
 const readOnly = ':read-only'
@@ -82,53 +83,40 @@ export async function runEphemeralStructured(socketPath, options, ownerSignal) {
 
 /** 供同 Profile Host 插件复用的 Codex 临时只读无工具结构化推理接口。 */
 export function createAuxiliaryStructuredRoute(socketPath, ownerSignal) {
-  const json = (data, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } })
-  return {
-    path: '/api/codex/auxiliary-structured',
-    methods: ['POST'],
-    requestBody: 'buffered',
-    async fetch(request) {
-      const contentType = request.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
-      if (contentType !== 'application/json') return json({ error: '只接受 JSON 请求。' }, 415)
-      const signal = ownerSignal ? AbortSignal.any([request.signal, ownerSignal]) : request.signal
-      try {
-        const body = await request.json().catch(() => null)
-        if (!body || typeof body !== 'object' || Array.isArray(body)) throw invalidCapabilityRequest('请求格式无效。')
-        const { cwd, provider, model, reasoningEffort, prompt, outputSchema } = body
-        if (!requiredValue(cwd) || !isAbsolute(cwd)) throw invalidCapabilityRequest('缺少有效的工作目录。')
-        if (!requiredValue(provider) || !requiredValue(model)) throw invalidCapabilityRequest('请选择有效的提供商和模型。')
-        if (!requiredValue(prompt) || Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
-          throw invalidCapabilityRequest('提示内容为空或超出长度限制。')
-        }
-        if (!outputSchema || typeof outputSchema !== 'object' || Array.isArray(outputSchema)) {
-          throw invalidCapabilityRequest('缺少有效的结构化输出约束。')
-        }
-        if (reasoningEffort !== undefined && !requiredValue(reasoningEffort)) {
-          throw invalidCapabilityRequest('思考强度参数无效。')
-        }
-        const timeoutMs = Number.isInteger(body.timeoutMs) ? Math.min(Math.max(body.timeoutMs, 5_000), 60_000) : 30_000
-        const option = await withCodexReader(socketPath, signal, async rpc => {
-          const entry = (await readVisibleProviderModels(rpc, provider)).find(item => item.model === model)
-          return entry && codexModelOption(entry)
-        })
-        if (!option) throw invalidCapabilityRequest('所选模型不在 Codex 目录中。')
-        if (reasoningEffort !== undefined && !option.reasoning?.efforts.some(level => level.id === reasoningEffort)) {
-          throw invalidCapabilityRequest('所选思考强度不受当前模型支持。')
-        }
-        const data = await runEphemeralStructured(socketPath, {
-          cwd, provider, model, reasoningEffort, prompt, outputSchema,
-          threadSource: 'thread_title', timeoutMs,
-        }, signal)
-        if (data === undefined) return json({ error: 'Codex 临时结构化推理未返回有效结果。' }, 502)
-        return json({ data, provider, model, ...(reasoningEffort !== undefined && { reasoningEffort }) })
-      } catch (error) {
-        if (error instanceof CodexRpcError) {
-          return json({ error: error.message }, error.code === -32602 ? 400 : 502)
-        }
-        if (error instanceof SyntaxError) return json({ error: '模型未返回有效的 JSON 响应。' }, 502)
-        if (signal.aborted) return json({ error: '临时结构化推理已取消或超时。' }, 504)
-        return json({ error: error?.message || '无法调用 Codex 临时推理服务。' }, 503)
-      }
-    },
-  }
+  return createCodexCapabilityRoute('auxiliary-structured', ownerSignal, undefined, async (body, signal) => {
+    const { cwd, provider, model, reasoningEffort, prompt, outputSchema } = body
+    if (!requiredValue(cwd) || !isAbsolute(cwd)) throw invalidCapabilityRequest('缺少有效的工作目录。')
+    if (!requiredValue(provider) || !requiredValue(model)) throw invalidCapabilityRequest('请选择有效的提供商和模型。')
+    if (!requiredValue(prompt) || Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
+      throw invalidCapabilityRequest('提示内容为空或超出长度限制。')
+    }
+    if (!outputSchema || typeof outputSchema !== 'object' || Array.isArray(outputSchema)) {
+      throw invalidCapabilityRequest('缺少有效的结构化输出约束。')
+    }
+    if (reasoningEffort !== undefined && !requiredValue(reasoningEffort)) {
+      throw invalidCapabilityRequest('思考强度参数无效。')
+    }
+    const timeoutMs = Number.isInteger(body.timeoutMs) ? Math.min(Math.max(body.timeoutMs, 5_000), 60_000) : 30_000
+    const option = await withCodexReader(socketPath, signal, async rpc => {
+      const entry = (await readVisibleProviderModels(rpc, provider)).find(item => item.model === model)
+      return entry && codexModelOption(entry)
+    })
+    if (!option) throw invalidCapabilityRequest('所选模型不在 Codex 目录中。')
+    if (reasoningEffort !== undefined && !option.reasoning?.efforts.some(level => level.id === reasoningEffort)) {
+      throw invalidCapabilityRequest('所选思考强度不受当前模型支持。')
+    }
+    const data = await runEphemeralStructured(socketPath, {
+      cwd, provider, model, reasoningEffort, prompt, outputSchema,
+      threadSource: 'thread_title', timeoutMs,
+    }, signal)
+    if (data === undefined) return json({ error: 'Codex 临时结构化推理未返回有效结果。' }, 502)
+    return { data, provider, model, ...(reasoningEffort !== undefined && { reasoningEffort }) }
+  }, (error, signal) => {
+    if (error instanceof SyntaxError) return json({ error: '模型未返回有效的 JSON 响应。' }, 502)
+    // events.once 把内部计时器的 TimeoutError 包在 AbortError.cause 中。
+    if (signal.aborted || error.name === 'TimeoutError' || error.cause?.name === 'TimeoutError') {
+      return json({ error: '临时结构化推理已取消或超时。' }, 504)
+    }
+    return json({ error: error?.message || '无法调用 Codex 临时推理服务。' }, 503)
+  })
 }

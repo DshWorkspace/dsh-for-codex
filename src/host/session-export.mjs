@@ -1,3 +1,4 @@
+import { requestSignal } from './json-route.mjs'
 import { CodexRpcError, readCodexPages, withCodexReader } from './app-server.mjs'
 import { readThreadTurns } from './live-history.mjs'
 import { createRolloutFacts } from './rollout-facts.mjs'
@@ -24,7 +25,7 @@ export function createSessionExportRoute(socketPath, ownerSignal, renderMarkdown
     async fetch(request) {
       const threadId = new URL(request.url).searchParams.get('threadId')?.trim()
       if (!threadId) return new Response('缺少 Codex 线程 ID。', { status: 400 })
-      const signal = ownerSignal ? AbortSignal.any([request.signal, ownerSignal]) : request.signal
+      const signal = requestSignal(request, ownerSignal)
       try {
         const markdown = await withCodexReader(socketPath, signal, async rpc => {
           const { thread } = await rpc('thread/read', { threadId })

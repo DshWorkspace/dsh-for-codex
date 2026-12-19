@@ -2,6 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import { sep } from 'node:path'
 import { Readable } from 'node:stream'
+import { json, requestSignal } from './json-route.mjs'
 import { codexSqliteHome, CodexRpcError, openCodexReader, readCodexPages, withCodexReader } from './app-server.mjs'
 import { addressableThread } from './thread-runtime.mjs'
 import { readThreadTurns } from './live-history.mjs'
@@ -16,7 +17,6 @@ const noCache = { 'Cache-Control': 'no-store' }
 export function createFileTransfer(attachments, path, ownerSignal, sessionFor) {
   const key = randomBytes(32)
   const sign = (threadId, payload) => createHmac('sha256', key).update(JSON.stringify([threadId, payload])).digest('base64url')
-  const lifetime = request => ownerSignal ? AbortSignal.any([request.signal, ownerSignal]) : request.signal
   function verifiedFile(threadId, receiptId) {
     if (typeof receiptId !== 'string') return
     const [payload, signature, extra] = receiptId.split('.')
@@ -34,22 +34,22 @@ export function createFileTransfer(attachments, path, ownerSignal, sessionFor) {
       if (mediaType !== 'application/octet-stream') return new Response(null, { status: 415 })
       const query = new URL(request.url).searchParams
       if (!query.get('sessionId') || query.has('mediaType')) return new Response(null, { status: 400 })
-      const signal = lifetime(request)
+      const signal = requestSignal(request, ownerSignal)
       try {
         const threadId = await sessionFor(query, signal)
         if (!threadId) return new Response(null, { status: 404, headers: noCache })
         const file = await attachments.saveFileStream({ data: request.body ?? [], name: query.get('name') ?? undefined, signal })
         const payload = Buffer.from(JSON.stringify(file)).toString('base64url')
-        return Response.json({ ok: true, value: { file, receiptId: [payload, sign(threadId, payload)].join('.') } }, { headers: noCache })
+        return json({ ok: true, value: { file, receiptId: [payload, sign(threadId, payload)].join('.') } })
       } catch (error) {
         const message = error instanceof CodexRpcError ? error.message : '无法保存上传的文件。'
-        return Response.json({ ok: false, error: { code: 'gateway/internal', message, details: {} } }, { headers: noCache })
+        return json({ ok: false, error: { code: 'gateway/internal', message, details: {} } })
       }
     },
   }
 
   async function download(request, lookup) {
-    const signal = lifetime(request)
+    const signal = requestSignal(request, ownerSignal)
     try {
       const file = await lookup(signal)
       if (!file || !(await stat(attachments.fileHostPath(file))).isFile()) {

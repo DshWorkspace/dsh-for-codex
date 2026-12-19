@@ -1,14 +1,11 @@
 import { isAbsolute } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { isJsonRequest, json, readJsonBody, requestSignal } from './json-route.mjs'
 import { CodexRpcError, withCodexReader } from './app-server.mjs'
 import { readBackgroundTerminals } from './background-terminals.mjs'
 import { readWorktreeOptions, requireWorktreeDestination, worktreeConflict } from './git-worktrees.mjs'
 import { addressableThread, createThreadSubmissionQueue, readConversationQueue, resumeThread } from './thread-runtime.mjs'
 import { resolveWorkspacePaths } from './workspace-paths.mjs'
-
-function json(value, status = 200) {
-  return Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } })
-}
 
 function requireIdle(thread, expectedCwd, allowCold = false) {
   if (thread.cwd !== expectedCwd) throw worktreeConflict('worktree-cwd-changed', '会话目录已变化，请重新选择。')
@@ -46,7 +43,6 @@ async function changeDirectory(rpc, threadId, cwd, expectedCwd, signal) {
 
 /** 读取工作树选项，或在与会话提交共用的串行入口内修改原生工作目录。 */
 export function createWorktreeRoutes(socketPath, ownerSignal, submit = createThreadSubmissionQueue()) {
-  const signalFor = request => ownerSignal ? AbortSignal.any([request.signal, ownerSignal]) : request.signal
   function failure(error) {
     if (error instanceof CodexRpcError) {
       const reason = error.data?.reason
@@ -60,7 +56,7 @@ export function createWorktreeRoutes(socketPath, ownerSignal, submit = createThr
     async fetch(request) {
       try {
         const cwd = new URL(request.url).searchParams.get('cwd')
-        return json(await readWorktreeOptions(cwd, signalFor(request)))
+        return json(await readWorktreeOptions(cwd, requestSignal(request, ownerSignal)))
       } catch (error) {
         return failure(error)
       }
@@ -68,12 +64,11 @@ export function createWorktreeRoutes(socketPath, ownerSignal, submit = createThr
   }, {
     path: '/api/codex/worktree-action', methods: ['POST'], requestBody: 'buffered',
     async fetch(request) {
-      const type = request.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
-      if (type !== 'application/json') return json({ error: '只接受 JSON 请求。' }, 415)
-      const { threadId, cwd, expectedCwd } = (await request.json().catch(() => null)) ?? {}
+      if (!isJsonRequest(request)) return json({ error: '只接受 JSON 请求。' }, 415)
+      const { threadId, cwd, expectedCwd } = await readJsonBody(request) ?? {}
       if (typeof threadId !== 'string' || !threadId.trim() || typeof cwd !== 'string' || !isAbsolute(cwd)
         || typeof expectedCwd !== 'string' || !isAbsolute(expectedCwd)) return json({ error: '缺少有效的工作目录或会话 ID。' }, 400)
-      const signal = signalFor(request)
+      const signal = requestSignal(request, ownerSignal)
       try {
         const thread = await submit(threadId, () => withCodexReader(socketPath, signal, rpc => changeDirectory(rpc, threadId, cwd, expectedCwd, signal)))
         return json({ thread, workspacePaths: await resolveWorkspacePaths([thread.cwd]) })

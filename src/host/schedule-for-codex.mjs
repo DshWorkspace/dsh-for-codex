@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
+import { isJsonRequest, json, readJsonBody, requestSignal } from './json-route.mjs'
 import { acpScopePrefix } from '../shared/acp-files.js'
 import { codexSchedulePath } from '../shared/schedule-for-codex.js'
 import { createScheduleDelivery } from './schedule-delivery.mjs'
@@ -74,14 +75,13 @@ export function createCodexScheduleRoute(schedule, changes, ownerSignal, availab
     methods: ['GET', 'POST'],
     requestBody: 'buffered',
     async fetch(request) {
-      const signal = AbortSignal.any([request.signal, ownerSignal])
+      const signal = requestSignal(request, ownerSignal)
       if (request.method === 'GET') return scheduleEvents(changes, signal)
-      const json = (value, status = 200) => Response.json(value, { status, headers: { 'cache-control': 'no-store' } })
       const failed = (code, status, details = {}) => json({ ok: false, error: { code, details } }, status)
-      if (request.headers.get('content-type')?.split(';')[0].trim() !== 'application/json') {
+      if (!isJsonRequest(request)) {
         return failed('schedule/input-invalid', 415, { code: 'invalid_rule' })
       }
-      const { method, params } = await request.json().catch(() => null) ?? {}
+      const { method, params } = await readJsonBody(request) ?? {}
       if (typeof method !== 'string' || !Object.hasOwn(actions, method)) return failed('schedule/method-not-found', 404)
       const [schema, run] = actions[method]
       const input = schema.safeParse(params)

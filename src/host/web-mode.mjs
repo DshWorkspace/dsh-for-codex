@@ -1,11 +1,8 @@
 import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { json, readJsonBody } from './json-route.mjs'
 import { acpModeAgentId, canKeepWebPage, defaultWebPreferences, webModeFor, webModePath } from '../shared/web-mode.js'
-
-function json(body, status = 200) {
-  return Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } })
-}
 
 function preferencePatch(input) {
   if (!input || typeof input !== 'object') return
@@ -60,7 +57,7 @@ export function createWebModeRoute(state, getSources = () => ({})) {
         return json(status())
       }
 
-      const input = await request.json().catch(() => null)
+      const input = await readJsonBody(request)
       const patch = preferencePatch(input)
       if (!patch) return json({ error: '未知的 Web 模式设置。' }, 400)
       const targetAgent = acpModeAgentId(patch.defaultMode)

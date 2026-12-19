@@ -1,11 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { isJsonRequest, json, readJsonBody } from './json-route.mjs'
 import { readAcpAgents } from './acp-configuration.mjs'
-
-function json(data, status = 200) {
-  return Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } })
-}
 
 function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -121,9 +118,8 @@ export async function openAcpSettings(profile, legacyAgents = [], warn = () => {
         await writes
         return json(publicSnapshot())
       }
-      const contentType = request.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
-      if (contentType !== 'application/json') return json({ error: '只接受 JSON 请求。' }, 415)
-      const input = await request.json().catch(() => null)
+      if (!isJsonRequest(request)) return json({ error: '只接受 JSON 请求。' }, 415)
+      const input = await readJsonBody(request)
       if (!isObject(input) || !isRevision(input.revision) || !['add', 'update', 'remove'].includes(input.action)
         || (input.action !== 'add' && (typeof input.id !== 'string' || !input.id))) {
         return json({ error: 'ACP Agent 设置请求无效。' }, 400)

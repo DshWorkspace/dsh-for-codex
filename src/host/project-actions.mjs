@@ -1,14 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { basename, isAbsolute, normalize } from 'node:path'
-import { CodexRpcError, withCodexReader } from './app-server.mjs'
+import { json } from './json-route.mjs'
+import { createCodexCapabilityRoute, invalidCapabilityRequest } from './codex-capability-route.mjs'
+import { withCodexReader } from './app-server.mjs'
 import { readProjects, readProjectSnapshot, readThreads } from './catalog.mjs'
 import { resolveWorkspacePaths } from './workspace-paths.mjs'
 
 const methods = { rename: 'project/update', move: 'project/move', delete: 'project/delete' }
-
-function json(value, status = 200) {
-  return Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } })
-}
 
 async function findOrCreateProject(request, path) {
   const projects = await readProjects(request)
@@ -73,43 +71,31 @@ async function promoteDirectory(request, cwd, submit, openProject) {
 /** 用原生项目列表确认写入，并保留 Codex 返回的排序。 */
 export function createProjectActionRoute(socketPath, ownerSignal, submit, openProject) {
   const promotions = new Map()
-  return {
-    path: '/api/codex/project-action',
-    methods: ['POST'], requestBody: 'buffered',
-    async fetch(request) {
-      const mediaType = request.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
-      if (mediaType !== 'application/json') return json({ error: '只接受 JSON 请求。' }, 415)
-      const { action, projectId, name, beforeProjectId, cwd } = (await request.json().catch(() => null)) ?? {}
-      const signal = ownerSignal ? AbortSignal.any([ownerSignal, request.signal]) : request.signal
-      try {
-        if (action === 'promote') {
-          if (typeof cwd !== 'string' || !isAbsolute(cwd)) return json({ error: '请选择有效的目录分组。' }, 400)
-          const paths = await resolveWorkspacePaths([cwd])
-          const directory = paths[cwd] ?? cwd
-          signal.throwIfAborted()
-          if (!promotions.has(directory)) {
-            const pending = withCodexReader(socketPath, ownerSignal, rpc => promoteDirectory(rpc, directory, submit, openProject), 90_000)
-              .finally(() => promotions.delete(directory))
-            promotions.set(directory, pending)
-          }
-          return json(await promotions.get(directory))
-        }
-        if (!Object.hasOwn(methods, action) || typeof projectId !== 'string' || !projectId.trim()
-          || (action === 'rename' && (typeof name !== 'string' || !name.trim()))
-          || (action === 'move' && beforeProjectId != null && (typeof beforeProjectId !== 'string' || !beforeProjectId.trim()))) {
-          return json({ error: '无效的项目操作。' }, 400)
-        }
-        const params = { projectId }
-        if (action === 'rename') params.name = name.trim()
-        if (action === 'move' && beforeProjectId != null) params.beforeProjectId = beforeProjectId
-        return json(await withCodexReader(socketPath, signal, async rpc => {
-          await rpc(methods[action], params)
-          return readProjectSnapshot(rpc)
-        }))
-      } catch (error) {
-        if (error instanceof CodexRpcError) return json({ error: error.message }, error.code === -32602 ? 400 : 502)
-        return json({ error: '无法确认 Codex 项目操作。' }, 503)
+  return createCodexCapabilityRoute('project-action', ownerSignal, undefined, async (body, signal) => {
+    const { action, projectId, name, beforeProjectId, cwd } = body
+    if (action === 'promote') {
+      if (typeof cwd !== 'string' || !isAbsolute(cwd)) throw invalidCapabilityRequest('请选择有效的目录分组。')
+      const paths = await resolveWorkspacePaths([cwd])
+      const directory = paths[cwd] ?? cwd
+      signal.throwIfAborted()
+      if (!promotions.has(directory)) {
+        const pending = withCodexReader(socketPath, ownerSignal, rpc => promoteDirectory(rpc, directory, submit, openProject), 90_000)
+          .finally(() => promotions.delete(directory))
+        promotions.set(directory, pending)
       }
-    },
-  }
+      return promotions.get(directory)
+    }
+    if (!Object.hasOwn(methods, action) || typeof projectId !== 'string' || !projectId.trim()
+      || (action === 'rename' && (typeof name !== 'string' || !name.trim()))
+      || (action === 'move' && beforeProjectId != null && (typeof beforeProjectId !== 'string' || !beforeProjectId.trim()))) {
+      throw invalidCapabilityRequest('无效的项目操作。')
+    }
+    const params = { projectId }
+    if (action === 'rename') params.name = name.trim()
+    if (action === 'move' && beforeProjectId != null) params.beforeProjectId = beforeProjectId
+    return withCodexReader(socketPath, signal, async rpc => {
+      await rpc(methods[action], params)
+      return readProjectSnapshot(rpc)
+    })
+  }, () => json({ error: '无法确认 Codex 项目操作。' }, 503))
 }

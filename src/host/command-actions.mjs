@@ -1,4 +1,5 @@
 import { clearTimeout, setTimeout } from 'node:timers'
+import { isJsonRequest, json, readJsonBody, requestSignal } from './json-route.mjs'
 import { CodexRpcError, openCodexReader, withCodexReader } from './app-server.mjs'
 import { submissionRuntime, validateSubmissionSettings } from './conversation-actions.mjs'
 import { isLocalSessionId } from '../shared/local-session.js'
@@ -7,10 +8,6 @@ import { addressableThread, isArchived, readConversationQueue, resumeThread, una
 import { isPlanMode, planModeOf } from '../shared/plan-mode.js'
 
 const goalActions = new Set(['goal-create', 'goal-edit', 'goal-pause', 'goal-resume', 'goal-clear'])
-
-function json(data, status = 200) {
-  return Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } })
-}
 
 function requiredText(value, message) {
   if (typeof value !== 'string' || !value.trim()) throw new CodexRpcError({ code: -32602, message })
@@ -216,12 +213,12 @@ export function createCommandActionRoute(socketPath, ownerSignal, submit, permis
   return {
     path: '/api/codex/command-action', methods: ['POST'], requestBody: 'buffered',
     async fetch(request) {
-      const signal = ownerSignal ? AbortSignal.any([request.signal, ownerSignal]) : request.signal
+      const signal = requestSignal(request, ownerSignal)
       try {
-        if (request.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+        if (!isJsonRequest(request)) {
           return json({ error: '只接受 JSON 请求。' }, 415)
         }
-        const fields = await request.json().catch(() => null)
+        const fields = await readJsonBody(request)
         const { action, mode, unarchive } = fields ?? {}
         const threadId = requiredText(fields?.threadId, '缺少 Codex 线程 ID。')
         const local = isLocalSessionId(threadId)

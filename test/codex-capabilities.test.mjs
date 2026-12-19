@@ -1,46 +1,29 @@
 import assert from 'node:assert/strict'
-import { once } from 'node:events'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
-import { createServer } from 'node:http'
-import { join } from 'node:path'
 import { test } from 'node:test'
-import { WebSocketServer } from 'ws'
+import { nativeRpc } from './support/codex-rpc.mjs'
+import { createCodexCapabilityRoute } from '../src/host/codex-capability-route.mjs'
 
-async function nativeRpc(t, respond) {
-  await mkdir('.runtime', { recursive: true })
-  const directory = await mkdtemp(join(process.cwd(), '.runtime', 'cap-'))
-  const socketPath = join(directory, 'app.sock')
-  const http = createServer()
-  const sockets = new WebSocketServer({ server: http })
-  const calls = []
+test('仅写入的 Codex 能力不开放读取，统一验证请求并传递取消信号', async () => {
   const owner = new AbortController()
-  function notify(method, params) {
-    for (const client of sockets.clients) client.send(JSON.stringify({ method, params }))
-  }
-  sockets.on('connection', client => client.on('message', async raw => {
-    const { id, method, params } = JSON.parse(raw.toString())
-    if (method === 'initialized') return
-    if (method !== 'initialize') calls.push({ method, params })
-    try {
-      const result = method === 'initialize' ? { codexHome: directory } : await respond(method, params)
-      client.send(JSON.stringify({ id, result }))
-    } catch (error) {
-      client.send(JSON.stringify({ id, error: { code: -32602, message: error.message } }))
-    }
-  }))
-  http.listen(socketPath)
-  await once(http, 'listening')
-  t.after(async () => {
-    owner.abort()
-    for (const client of sockets.clients) client.terminate()
-    sockets.close()
-    const closed = once(http, 'close')
-    http.close()
-    await closed
-    await rm(directory, { recursive: true, force: true })
+  let received
+  const route = createCodexCapabilityRoute('post-only', owner.signal, undefined, (body, signal) => {
+    received = signal
+    return body
   })
-  return { socketPath, signal: owner.signal, calls, notify }
-}
+  assert.deepEqual(route.methods, ['POST'])
+  const post = (body, type = 'application/json') => route.fetch(new Request('http://local' + route.path, {
+    method: 'POST', headers: { 'Content-Type': type }, body,
+  }))
+  assert.equal((await post('{}', 'text/plain')).status, 415)
+  assert.equal((await post('{')).status, 400)
+  assert.equal((await post('[]')).status, 400)
+  assert.equal(received, undefined)
+  const response = await post('{"test":1}', 'application/json; charset=utf-8')
+  assert.deepEqual(await response.json(), { test: 1 })
+  assert.equal(response.headers.get('Cache-Control'), 'no-store')
+  owner.abort()
+  assert.equal(received.aborted, true)
+})
 
 function access(routes, path, parameters) {
   const url = new URL(`/api/codex/${path}`, 'http://local')

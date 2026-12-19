@@ -1,4 +1,5 @@
 import { isAbsolute } from 'node:path'
+import { json, requestSignal } from './json-route.mjs'
 import { isWorkspaceDirectory } from './workspace-paths.mjs'
 
 const maximumWorkspaces = 8
@@ -33,25 +34,24 @@ export function createFileReferenceRoute(readScope, createSearch, ownerSignal, s
   return {
     path: '/api/' + source + '/file-references', methods: ['GET'], requestBody: 'buffered',
     async fetch(request) {
-      const headers = { 'Cache-Control': 'no-store' }
       const params = new URL(request.url).searchParams
       const threadId = params.get('threadId')
       const cwd = params.get('cwd')
       if (!threadId && (source === 'acp' || !isAbsolute(cwd ?? ''))) {
-        return Response.json({ error: '请选择有效的工作目录。' }, { status: 400, headers })
+        return json({ error: '请选择有效的工作目录。' }, 400)
       }
-      const signal = AbortSignal.any([request.signal, ownerSignal])
+      const signal = requestSignal(request, ownerSignal)
       try {
         // 原生会话继续按已有作用域查找。空草稿使用目录选择器提供的 Host 路径。
         const root = threadId ? (await readScope(threadId))?.workspaceRoot
           : await isWorkspaceDirectory(cwd) ? cwd : undefined
         signal.throwIfAborted()
         if (!isAbsolute(root ?? '')) {
-          return Response.json({ error: '找不到会话工作目录。' }, { status: 404, headers })
+          return json({ error: '找不到会话工作目录。' }, 404)
         }
-        return Response.json(await searchFor(root).list(params.get('query') ?? '', signal), { headers })
+        return json(await searchFor(root).list(params.get('query') ?? '', signal))
       } catch {
-        return Response.json({ error: '无法读取工作区的路径候选。' }, { status: 503, headers })
+        return json({ error: '无法读取工作区的路径候选。' }, 503)
       }
     },
   }

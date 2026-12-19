@@ -148,6 +148,8 @@ DSH 新建、提交、选项与审批仍由 ACP 处理。外部终端持有会�
 
 ## 部署与访问
 
+Host 共用 JSON 请求解析、取消信号和禁止缓存的响应。Codex 能力按实际支持的方法注册，统一转换参数和 RPC 错误。审批、队列与计划仍保留各自的回执格式。临时结构化推理等待超时返回 HTTP 504，并尝试中断未完成轮次及退订。
+
 两个 `.tgz` 的 npm 名称都是 `dsh-for-codex`，输出文件使用同名前缀。两包的唯一区别是 `package.json` 中的 `dsh.bundle.patch` 字段。CLI 安装时由 `dsh plugin --profile <名称> add <包路径>` 选定目标 Profile，网页安装时使用当前实例的 Profile。
 
 `dsh-for-codex-min-<版本>.tgz` 指向 `./profile/cordis.patch.yml`。这份补丁沿用 DSH Base 的共享服务，加载 DSH 自带的 Web 服务器、网页运行时、侧栏和聊天等组件，并停用 DSH 原生会话、持久化和执行权限服务。会话持久化和执行策略由各自的来源负责。用户设置写入当前 Profile 的补丁层。浏览器使用 DSH 的访问令牌和 Cookie 访问同源 API。DSH 的 Web 服务器默认监听 `127.0.0.1:3190`，显式传入 `--port` 时使用指定端口。

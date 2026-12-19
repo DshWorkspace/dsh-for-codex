@@ -1,3 +1,4 @@
+import { isJsonRequest, json, readJsonBody, requestSignal } from './json-route.mjs'
 import { pinnedSectionId } from '../shared/thread-sections.js'
 import { CodexRpcError, withCodexReader } from './app-server.mjs'
 import { updateModelSelection } from './models.mjs'
@@ -12,10 +13,6 @@ import { replaceUserInputText, userInputText } from '../shared/user-input.js'
 import { resolveInputSkills } from './skills.mjs'
 import { threadTaskToolsConfig, requireThreadReadTool } from './codex-task-tools-config.mjs'
 import { hasThreadReferences, prepareThreadReferences } from '../shared/thread-references.js'
-
-function json(value, status = 200) {
-  return Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } })
-}
 
 function historyUnavailable(thread, allowArchived = false) {
   if (thread.status?.type === 'active') return '会话仍在运行。请停止当前轮次，或等待它结束。'
@@ -33,14 +30,13 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {
-      const contentType = request.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
-      if (contentType !== 'application/json') return json({ error: '只接受 JSON 请求。' }, 415)
-      const input = await request.json().catch(() => null)
+      if (!isJsonRequest(request)) return json({ error: '只接受 JSON 请求。' }, 415)
+      const input = await readJsonBody(request)
       const { threadId, action, expectedRevision, name, pinned, provider, model, reasoningEffort,
         stopActivity, lastTurnId, beforeTurnId, itemId, text, headTurnId, clientUserMessageId,
         modelDraft, permissionDraft, processId } = input ?? {}
       if (typeof threadId !== 'string' || !threadId.trim()) return json({ error: '缺少 Codex 线程 ID。' }, 400)
-      const signal = ownerSignal ? AbortSignal.any([request.signal, ownerSignal]) : request.signal
+      const signal = requestSignal(request, ownerSignal)
       let method
       let params
       if (action === 'read' || action === 'unread') {

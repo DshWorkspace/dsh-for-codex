@@ -1,4 +1,5 @@
 import { isAbsolute, join } from 'node:path'
+import { json } from './json-route.mjs'
 import { CodexRpcError, readCodex, withCodexReader } from './app-server.mjs'
 import { catalogSourceKinds, createCatalogReader, readArchivedCatalog, readChildThreads, readProjectPage, readThreadSummary } from './catalog.mjs'
 import { createWatchRoute } from './live-watch.mjs'
@@ -37,10 +38,6 @@ function optionalParams(query, keys) {
     if (query.has(key)) result[key] = query.get(key)
   }
   return result
-}
-
-function json(data, status = 200) {
-  return Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } })
 }
 
 function requiredParam(query, key, message) {

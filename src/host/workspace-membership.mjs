@@ -1,3 +1,4 @@
+import { isJsonRequest, json, readJsonBody } from './json-route.mjs'
 import { isWorkspaceDirectory } from './workspace-paths.mjs'
 
 /** 仅处理已接收首条消息或用户刚打开的单条 DSH 会话。目录由原生会话头决定。 */
@@ -18,15 +19,14 @@ export function createWorkspaceMembershipRoute(ctx) {
   return {
     path: '/api/aggregate/workspace-membership', methods: ['POST'], requestBody: 'buffered',
     async fetch(request) {
-      const type = request.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase()
-      if (type !== 'application/json') return Response.json({ error: '只接受 JSON 请求。' }, { status: 415 })
-      const { sessionId } = await request.json().catch(() => null) ?? {}
-      if (!sessionId || typeof sessionId !== 'string') return Response.json({ error: '缺少会话 ID。' }, { status: 400 })
+      if (!isJsonRequest(request)) return json({ error: '只接受 JSON 请求。' }, 415)
+      const { sessionId } = await readJsonBody(request) ?? {}
+      if (!sessionId || typeof sessionId !== 'string') return json({ error: '缺少会话 ID。' }, 400)
       if (!pending.has(sessionId)) pending.set(sessionId, attach(sessionId).finally(() => pending.delete(sessionId)))
       try {
-        return Response.json({ attached: await pending.get(sessionId) })
+        return json({ attached: await pending.get(sessionId) })
       } catch (error) {
-        return Response.json({ error: error.message || '工作区登记失败。' }, { status: 409 })
+        return json({ error: error.message || '工作区登记失败。' }, 409)
       }
     },
   }

@@ -1,14 +1,11 @@
 import { createHash } from 'node:crypto'
+import { isJsonRequest, json, readJsonBody, requestSignal } from './json-route.mjs'
 import { CodexRpcError, readCodexPages, withCodexReader } from './app-server.mjs'
 import { startOnlyQueuedMessage, steerTurn, submissionRuntime } from './conversation-actions.mjs'
 import { readLatestTurn } from './live-history.mjs'
 import { addressableThread, createThreadSubmissionQueue, readConversationQueue, unarchiveForSubmission,
   waitForThreadActivity } from './thread-runtime.mjs'
 import { answeredAsyncQuestions, asyncQuestionItemId, encodeQuestionReplies } from '../shared/question-replies.js'
-
-function json(value, status = 200) {
-  return Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } })
-}
 
 function validFields(threadId, turnId, itemId, answers) {
   return [threadId, turnId, itemId].every(value => typeof value === 'string' && value.trim())
@@ -122,9 +119,8 @@ export function createAsyncQuestionActionRoute(socketPath, ownerSignal, submitTh
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {
-      const type = request.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
-      if (type !== 'application/json') return json({ error: '只接受 JSON 请求。' }, 415)
-      const { threadId, turnId, itemId, answers, unarchive, clientUserMessageId } = (await request.json().catch(() => null)) ?? {}
+      if (!isJsonRequest(request)) return json({ error: '只接受 JSON 请求。' }, 415)
+      const { threadId, turnId, itemId, answers, unarchive, clientUserMessageId } = await readJsonBody(request) ?? {}
       if (!validFields(threadId, turnId, itemId, answers)
         || (clientUserMessageId !== undefined && (typeof clientUserMessageId !== 'string' || !clientUserMessageId.trim()))) {
         return json({ error: '异步问题或答案格式无效。' }, 400)
@@ -133,7 +129,7 @@ export function createAsyncQuestionActionRoute(socketPath, ownerSignal, submitTh
       if (submitting.has(key)) return json({ error: '这条提问已有答复正在提交。' }, 409)
       submitting.add(key)
       try {
-        const signal = ownerSignal ? AbortSignal.any([request.signal, ownerSignal]) : request.signal
+        const signal = requestSignal(request, ownerSignal)
         return await submitThread(threadId, () => withCodexReader(socketPath, signal, rpc =>
           submit(rpc, threadId, turnId, itemId, answers, unarchive === true, signal, steers, clientUserMessageId, models)))
       } catch (error) {

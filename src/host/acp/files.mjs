@@ -1,4 +1,5 @@
 import { pathToFileURL } from 'node:url'
+import { json, readJsonBody } from '../json-route.mjs'
 import { isAcpSessionContext } from '../../shared/acp-files.js'
 import { createFileTransfer } from '../file-uploads.mjs'
 import { acpFileUploadPath } from '../../shared/upload-path.js'
@@ -83,7 +84,7 @@ export function createAcpReferences(workspace, ownerSignal, snapshot, referenceT
   const candidates = {
     path: '/api/acp/session-references', methods: ['POST'], requestBody: 'buffered',
     async fetch(request) {
-      const { agentId, sessionId, ids } = await request.json().catch(() => null) ?? {}
+      const { agentId, sessionId, ids } = await readJsonBody(request) ?? {}
       if (!owner(agentId, sessionId) || !Array.isArray(ids)) return new Response(null, { status: 400, headers })
       const matches = []
       const caps = snapshot(agentId, sessionId)?.capabilities
@@ -99,7 +100,7 @@ export function createAcpReferences(workspace, ownerSignal, snapshot, referenceT
           matches.push({ sessionId: display, label, mention: referenceTools.formatSessionReferenceMention({ sessionId: display, label }) })
         }
       }
-      return Response.json(matches, { headers })
+      return json(matches)
     },
   }
 

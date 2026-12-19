@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { isJsonRequest, json, readJsonBody } from './json-route.mjs'
 import { openCodexReader } from './app-server.mjs'
 import { createAssistantText } from './assistant-text.mjs'
 import { approvalResponse, hydrateFileApproval, projectApprovalRequest } from './approval-requests.mjs'
@@ -6,10 +7,6 @@ import { mcpElicitationResponse, projectMcpElicitation } from './mcp-elicitation
 
 const isRequestId = value => (typeof value === 'string' && value.length > 0) || Number.isSafeInteger(value)
 const isObject = value => value && typeof value === 'object' && !Array.isArray(value)
-
-function json(data, status = 200) {
-  return Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } })
-}
 
 function requestAnswers(questions, answers) {
   if (!isObject(answers)) return
@@ -173,9 +170,8 @@ export function createQuestionBridge(socketPath, ownerSignal) {
       methods: ['POST'],
       requestBody: 'buffered',
       async fetch(request) {
-        const contentType = request.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
-        if (contentType !== 'application/json') return json({ error: '只接受 JSON 请求。' }, 415)
-        const body = await request.json().catch(() => null)
+        if (!isJsonRequest(request)) return json({ error: '只接受 JSON 请求。' }, 415)
+        const body = await readJsonBody(request)
         const { threadId, requestId } = body ?? {}
         if (typeof threadId !== 'string' || !threadId || !isRequestId(requestId)) return json({ error: invalid }, 400)
         const state = watched.get(threadId)

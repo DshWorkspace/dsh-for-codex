@@ -1,5 +1,6 @@
 import { isAbsolute } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { isJsonRequest, json, readJsonBody, requestSignal } from './json-route.mjs'
 import { CodexRpcError, openCodexReader, readCodexPages, withCodexReader } from './app-server.mjs'
 import { hasNoMaterializedHistory } from './live-history.mjs'
 import { addressableThread, createThreadSubmissionQueue, isArchived } from './thread-runtime.mjs'
@@ -7,10 +8,6 @@ import { permissionOf } from '../shared/permissions.js'
 import { createDefaultPreference } from './default-preference.mjs'
 
 const creationIdleMs = 60_000
-
-function json(data, status = 200) {
-  return Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } })
-}
 
 function invalid(message) {
   return new CodexRpcError({ code: -32602, message })
@@ -208,7 +205,7 @@ export function createPermissionActions(socketPath, ownerSignal, preferencePath,
     return {
       path: `/api/codex/${path}`, methods: [method], requestBody: 'buffered',
       async fetch(request) {
-        const signal = ownerSignal ? AbortSignal.any([request.signal, ownerSignal]) : request.signal
+        const signal = requestSignal(request, ownerSignal)
         try {
           return json(await run(request, signal))
         } catch (error) {
@@ -265,9 +262,8 @@ export function createPermissionActions(socketPath, ownerSignal, preferencePath,
       })
     }),
     actionRoute: route('permission-action', 'POST', async (request, signal) => {
-      const mediaType = request.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
-      if (mediaType !== 'application/json') throw invalid('只接受 JSON 请求。')
-      const { action, profileId, threadId } = (await request.json().catch(() => null)) ?? {}
+      if (!isJsonRequest(request)) throw invalid('只接受 JSON 请求。')
+      const { action, profileId, threadId } = await readJsonBody(request) ?? {}
       if (action === 'default') {
         if (profileId !== null) await withCodexReader(socketPath, signal,
           rpc => requireProfile(rpc, undefined, required(profileId, '缺少 Codex 权限预设。')))

@@ -1,47 +1,7 @@
 import assert from 'node:assert/strict'
-import { once } from 'node:events'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
-import { createServer } from 'node:http'
-import { join } from 'node:path'
 import { test } from 'node:test'
-import { WebSocketServer } from 'ws'
+import { nativeRpc } from './support/codex-rpc.mjs'
 import { createAuxiliaryStructuredRoute } from '../src/host/codex-ephemeral.mjs'
-
-async function fakeCodex(t, respond) {
-  await mkdir('.runtime', { recursive: true })
-  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'eph-'))
-  const socketPath = join(dir, 'app.sock')
-  const http = createServer()
-  const sockets = new WebSocketServer({ server: http })
-  const calls = []
-  const owner = new AbortController()
-  function notify(method, params) {
-    for (const client of sockets.clients) client.send(JSON.stringify({ method, params }))
-  }
-  sockets.on('connection', client => client.on('message', async raw => {
-    const { id, method, params } = JSON.parse(raw.toString())
-    if (method === 'initialized') return
-    if (method !== 'initialize') calls.push({ method, params })
-    try {
-      const result = method === 'initialize' ? { codexHome: dir } : await respond(method, params, notify)
-      client.send(JSON.stringify({ id, result }))
-    } catch (error) {
-      client.send(JSON.stringify({ id, error: { code: -32602, message: error.message } }))
-    }
-  }))
-  http.listen(socketPath)
-  await once(http, 'listening')
-  t.after(async () => {
-    owner.abort()
-    for (const client of sockets.clients) client.terminate()
-    sockets.close()
-    const closed = once(http, 'close')
-    http.close()
-    await closed
-    await rm(dir, { recursive: true, force: true })
-  })
-  return { socketPath, signal: owner.signal, calls }
-}
 
 function post(route, body) {
   return route.fetch(new Request('http://local/api/codex/auxiliary-structured', {
@@ -49,9 +9,30 @@ function post(route, body) {
   }))
 }
 
+test('临时结构化推理等待超时返回 504，中断轮次并退订', { timeout: 10000 }, async t => {
+  const native = await nativeRpc(t, method => {
+    if (method === 'model/list') return { data: [{ model: 'test', supportedReasoningEfforts: [] }] }
+    if (method === 'config/read') return { config: {} }
+    if (method === 'thread/start') return {
+      thread: { id: 'temp', ephemeral: true }, sandbox: { type: 'readOnly' }, approvalPolicy: 'never',
+    }
+    if (method === 'turn/start') return { turn: { id: 'unfinished' } }
+    return {}
+  })
+  const response = await post(createAuxiliaryStructuredRoute(native.socketPath, native.signal), {
+    cwd: process.cwd(), provider: 'openai', model: 'test', prompt: 'wait', outputSchema: { type: 'object' }, timeoutMs: 5000,
+  })
+  assert.equal(response.status, 504)
+  assert.match((await response.json()).error, /超时/)
+  assert.deepEqual(native.calls.slice(-2), [
+    { method: 'turn/interrupt', params: { threadId: 'temp', turnId: 'unfinished' } },
+    { method: 'thread/unsubscribe', params: { threadId: 'temp' } },
+  ])
+})
+
 test('auxiliary-structured 强制临时只读无工具会话、校验模型档位并解析 JSON', { timeout: 5_000 }, async t => {
   const schema = { type: 'object', properties: { phase: { type: 'string' } }, required: ['phase'], additionalProperties: false }
-  const native = await fakeCodex(t, (method, params, notify) => {
+  const native = await nativeRpc(t, (method, params, notify) => {
     if (method === 'model/list') {
       return { data: [{
         model: 'gpt-6-luna', displayName: 'GPT-6 Luna', defaultReasoningEffort: 'low',

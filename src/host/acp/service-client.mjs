@@ -1,6 +1,7 @@
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
 import { Readable } from 'node:stream'
+import { json, readJsonBody } from '../json-route.mjs'
 import { connectAcpService, serviceCall, serviceStream } from './service-launch.mjs'
 import { AcpHostError, publicAcpError } from './transport.mjs'
 import { createAcpFiles } from './files.mjs'
@@ -81,10 +82,10 @@ export async function openAcpClient(profile, settings, owner, attachments, warn)
 
   async function forward(path, request) {
     const session = await connected()
-    if (!session) return path === '/api/acp/agents' ? Response.json({ agents: [] }) : new Response(null, { status: 404 })
+    if (!session) return path === '/api/acp/agents' ? json({ agents: [] }) : new Response(null, { status: 404 })
     const input = { search: new URL(request.url).search }
     if (request.method === 'POST') {
-      const body = input.body = await request.json().catch(() => null)
+      const body = input.body = await readJsonBody(request)
       if (body?.action === 'prompt' && Array.isArray(body.content)) {
         input.files = []
         for (const part of body.content) {
@@ -115,7 +116,7 @@ export async function openAcpClient(profile, settings, owner, attachments, warn)
           return await forward(path, request)
         } catch (error) {
           const failure = error instanceof AcpHostError ? error : new AcpHostError('ACP 服务连接已断开，请核对原会话。', 503)
-          return Response.json({ error: failure.message }, { status: failure.status, headers: { 'Cache-Control': 'no-store' } })
+          return json({ error: failure.message }, failure.status)
         }
       },
     }

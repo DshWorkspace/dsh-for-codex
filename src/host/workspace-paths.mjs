@@ -1,5 +1,6 @@
 import { readdir, realpath, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, normalize } from 'node:path'
+import { isJsonRequest, json, readJsonBody } from './json-route.mjs'
 import { acpScopeIdentity } from '../shared/acp-files.js'
 import { isLocalSessionId } from '../shared/local-session.js'
 
@@ -88,11 +89,9 @@ export function createAggregateWorkspacePathsRoute() {
   return {
     path: '/api/aggregate/workspace-paths', methods: ['POST'], requestBody: 'buffered',
     async fetch(request) {
-      const headers = { 'Cache-Control': 'no-store' }
-      const contentType = request.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
-      if (contentType !== 'application/json') return Response.json({ error: '只接受 JSON 请求。' }, { status: 415, headers })
-      const { paths } = await request.json().catch(() => null) ?? {}
-      if (!Array.isArray(paths)) return Response.json({ error: '缺少工作目录列表。' }, { status: 400, headers })
+      if (!isJsonRequest(request)) return json({ error: '只接受 JSON 请求。' }, 415)
+      const { paths } = await readJsonBody(request) ?? {}
+      if (!Array.isArray(paths)) return json({ error: '缺少工作目录列表。' }, 400)
       const resolved = await inspectWorkspacePaths(paths, false)
       const aliases = await Promise.all(resolved.filter(Boolean).map(async ({ cwd, display, identity, resolvedPath, missing }) => {
         if (missing) return [cwd, null]
@@ -102,7 +101,7 @@ export function createAggregateWorkspacePathsRoute() {
         const sameDirectory = identity.ino !== 0n && candidate?.dev === identity.dev && candidate.ino === identity.ino
         return [cwd, sameDirectory ? display : resolvedPath]
       }))
-      return Response.json({ paths: Object.fromEntries(aliases) }, { headers })
+      return json({ paths: Object.fromEntries(aliases) })
     },
   }
 }

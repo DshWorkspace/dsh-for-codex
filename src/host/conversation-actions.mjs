@@ -1,5 +1,6 @@
 import { isAbsolute } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { isJsonRequest, json, readJsonBody, requestSignal } from './json-route.mjs'
 import { CodexRpcError, withCodexReader } from './app-server.mjs'
 import { replaceUserInputText, userInputText } from '../shared/user-input.js'
 import { isComposerImageUrl } from '../shared/composer-images.js'
@@ -17,10 +18,6 @@ import { isLocalSessionId } from '../shared/local-session.js'
 import { createFirstSubmission, explicitlyRejected } from './first-submission.mjs'
 import { threadTaskToolsConfig, requireThreadReadTool } from './codex-task-tools-config.mjs'
 import { hasThreadReferences, prepareThreadReferences } from '../shared/thread-references.js'
-
-function json(data, status = 200) {
-  return Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } })
-}
 
 function badRequest(message) {
   return new CodexRpcError({ code: -32602, message })
@@ -387,10 +384,9 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
     methods: ['POST'],
     requestBody: 'buffered',
     async fetch(request) {
-      const type = request.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
-      if (type !== 'application/json') return json({ error: '只接受 JSON 请求。' }, 415)
-      const fields = await request.json().catch(() => null)
-      const signal = ownerSignal ? AbortSignal.any([request.signal, ownerSignal]) : request.signal
+      if (!isJsonRequest(request)) return json({ error: '只接受 JSON 请求。' }, 415)
+      const fields = await readJsonBody(request)
+      const signal = requestSignal(request, ownerSignal)
       const { action, threadId, cwd, mode, input, clientUserMessageId, expectedTurnId, turnId } = fields ?? {}
       try {
         if (action === 'project') {

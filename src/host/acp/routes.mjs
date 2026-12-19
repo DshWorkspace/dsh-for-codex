@@ -3,6 +3,7 @@ import { isAbsolute } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { methods } from '@agentclientprotocol/sdk'
+import { json, readJsonBody, requestSignal } from '../json-route.mjs'
 import { acpAgentMetadata, acpAgentSource } from '../acp-configuration.mjs'
 import { createSubscriptionQuota } from '../subscription-quota.mjs'
 import { openGrokTransport } from './grok/transport.mjs'
@@ -22,10 +23,6 @@ import { grokRequest } from './extensions.mjs'
 import { grokApproval, grokApprovalFlags } from './grok-approval.mjs'
 
 const prefix = '/api/acp/'
-
-function json(value, status = 200) {
-  return Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } })
-}
 
 function required(value, message) {
   if (typeof value !== 'string' || !value.trim()) throw new AcpHostError(message, 400)
@@ -337,7 +334,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
     return {
       path: prefix + path, methods: [method], requestBody: 'buffered',
       async fetch(request, verifiedFiles) {
-        const signal = AbortSignal.any([ownerSignal, request.signal])
+        const signal = requestSignal(request, ownerSignal)
         try {
           signal.throwIfAborted()
           return await operation(request, signal, verifiedFiles)
@@ -374,7 +371,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
       return sessionStream(record, signal, () => watch.abort(), query.get('delta') === '1')
     }),
     route('action', 'POST', async (request, signal, verifiedFiles) => {
-      const body = await request.json().catch(() => null) ?? {}
+      const body = await readJsonBody(request) ?? {}
       const { agentId, action, sessionId, cwd, content, requestId, optionId, configId, value } = body
       const source = agent(agentId)
       if (action === 'new') return json({ session: await source.create(directory(cwd), signal, body.additionalDirectories, body.defaults) })
