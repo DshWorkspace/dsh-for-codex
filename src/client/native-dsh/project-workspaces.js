@@ -1,3 +1,4 @@
+import { adaptSlot } from './slot-adapter.js'
 import { useCallback } from 'react'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { ICON_SYMBOLS, IconWorkspaceTreeOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -134,17 +135,8 @@ export function installProjectWorkspaces(ctx, catalog, aggregate = false, combin
   const cacheKey = workspaceCacheKey(globalThis.__DSH_CODEX_WEB_MODE__, 'workspaces')
   const cache = cacheKey && openWorkspaceCache(cacheKey, sources.map(source => source.id))
   const withPreview = cache ? installWorkspacePreview(ctx, cache, sources, combined) : browser => browser
-  if (combined || codexArchive) ctx.effect(() => {
-    let current
-    let restore
-    function sync() {
-      const entry = ctx.slots.entries(sidebar).find(item => item.locale === 'workspace')
-      if (entry === current) return
-      restore?.()
-      current = entry
-      restore = undefined
-      const Native = entry?.component
-      if (!Native) return
+  if (combined || codexArchive) {
+    adaptSlot(ctx, sidebar, item => item.locale === 'workspace', (inject, Native) => {
       function CodexWorkspaceBrowser(props) {
         // DSH 将同一个翻译函数传给所有工作区行，切换会话时保持这个引用稳定。
         const t = useCallback((key, ...args) => key === 'delete.desc'
@@ -156,12 +148,8 @@ export function installProjectWorkspaces(ctx, catalog, aggregate = false, combin
       const WorkspaceBrowser = combined
         ? withWorkspaceSourceMenu(withAggregateWorkspaceView(filtered, combined), draftPicker)
         : filtered
-      entry.component = WorkspaceBrowser
-      restore = () => { if (entry.component === WorkspaceBrowser) entry.component = Native }
-    }
-    const stop = ctx.on('slots/changed', name => { if (name === sidebar) sync() })
-    sync()
-    return () => { stop(); restore?.() }
-  })
+      return { inject, component: WorkspaceBrowser }
+    }, { optionalInject: true })
+  }
   return cache?.hasRows
 }

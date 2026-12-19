@@ -12,10 +12,12 @@ export function adaptSlot(ctx, slot, find, adapt, { optionalInject = false } = {
       if (!entry?.component || (!optionalInject && !entry.inject)) return
       const { inject, component } = entry
       const replacement = adapt(inject, component)
-      entry.inject = replacement.inject
+      // 只包装组件的插槽可以没有 inject，或由宿主通过只读属性提供。
+      const replacesInject = replacement.inject !== inject
+      if (replacesInject) entry.inject = replacement.inject
       entry.component = replacement.component
       restore = () => {
-        if (next.inject === replacement.inject) next.inject = inject
+        if (replacesInject && next.inject === replacement.inject) next.inject = inject
         if (next.component === replacement.component) next.component = component
         replacement.dispose?.()
       }

@@ -1,3 +1,4 @@
+import { adaptSlot } from './slot-adapter.js'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { useLayoutEffect, useState, useSyncExternalStore } from 'react'
@@ -111,16 +112,7 @@ function ContinueQueue({ useSession, useProjection, startQueue, t }) {
 
 /** DSH 的地址模式用于路由。只读提示需要保留 Codex 明确拒绝与能力缺失的区别。 */
 function adaptSubagentNotice(scope, translate) {
-  let native
-  let restore
-  function sync() {
-    const entry = scope.slots.entries(composer).find(entry => entry.locale === 'subagent')
-    if (entry === native) return
-    restore?.()
-    native = entry
-    restore = undefined
-    const Native = entry?.component
-    if (!Native) return
+  adaptSlot(scope, composer, entry => entry.locale === 'subagent', (inject, Native) => {
     function CodexSubagentNotice({ session, matched, t, ...props }) {
       const denied = matched.reason === 'unknown' && session?.canAcceptDirectInput === false
       const capabilityMissing = matched.reason === 'unknown' && session?.openState === 'open' && session.canAcceptDirectInput == null
@@ -131,12 +123,8 @@ function adaptSubagentNotice(scope, translate) {
         return t(key, ...args)
       }} />
     }
-    entry.component = CodexSubagentNotice
-    restore = () => { if (entry.component === CodexSubagentNotice) entry.component = Native }
-  }
-  const unsubscribe = scope.on('slots/changed', name => { if (name === composer) sync() })
-  sync()
-  return () => { unsubscribe(); restore?.() }
+    return { inject, component: CodexSubagentNotice }
+  }, { optionalInject: true })
 }
 
 /** 原生编辑器负责发送手势和草稿。停止后，可在原生队列下方手动继续。 */
@@ -183,52 +171,27 @@ export function installComposer(ctx, catalog, ownsSession = () => true) {
   })
 
   ctx.inject(['sessions'], scope => {
-    scope.effect(() => adaptSubagentNotice(scope, t))
+    adaptSubagentNotice(scope, t)
     scope.slots.inject(dock, () => scope.slots.register({
       name: dock, id: 'codex-continue-queue', order: 50, locale,
       inject: sessionId => ({ startQueue: ownsSession(sessionId) ? scope.sessions.binding(sessionId)?.session.startQueue : undefined }),
     }, ContinueQueue))
   })
 
-  ctx.effect(() => {
-    const content = 'main.conversation'
-    let current
-    let restore
-    function sync() {
-      const entry = ctx.slots.entries(content)[0]
-      if (entry === current) return
-      restore?.()
-      current = entry
-      const Native = entry?.component
-      if (!Native) return
-      function Content(props) {
-        // 选择另一工作区时打开它自己的新会话，保留原输入栏的草稿。
-        const openWorkspace = isLocalSessionId(props.sessionId)
-          ? workspaceId => props.openWorkspace(workspaceId)
-          : props.openWorkspace
-        return <Native {...props} openWorkspace={openWorkspace} />
-      }
-      entry.component = Content
-      restore = () => { if (entry.component === Content) entry.component = Native }
+  adaptSlot(ctx, 'main.conversation', () => true, (inject, Native) => {
+    function Content(props) {
+      // 选择另一工作区时打开它自己的新会话，保留原输入栏的草稿。
+      const openWorkspace = isLocalSessionId(props.sessionId)
+        ? workspaceId => props.openWorkspace(workspaceId)
+        : props.openWorkspace
+      return <Native {...props} openWorkspace={openWorkspace} />
     }
-    const stop = ctx.on('slots/changed', name => { if (name === content) sync() })
-    sync()
-    return () => { stop(); restore?.() }
-  })
+    return { inject, component: Content }
+  }, { optionalInject: true })
 
-  ctx.inject(['conversation', 'sessions'], scope => scope.effect(() => {
+  ctx.inject(['conversation', 'sessions'], scope => {
     const { conversation, sessions } = scope
-    let native
-    let restore
-    function sync() {
-      const entry = ctx.slots.entries(bar).find(entry => entry.children?.[attachmentsSlot])
-      if (entry === native) return
-      restore?.()
-      native = entry
-      restore = undefined
-      const inject = entry?.inject
-      const Component = entry?.component
-      if (!inject || !Component) return
+    adaptSlot(scope, bar, entry => entry.children?.[attachmentsSlot], (inject, Component) => {
       const injectComposer = (sessionId, ...args) => {
         const props = inject(sessionId, ...args)
         if (sessionId === undefined || !ownsSession(sessionId)) return props
@@ -252,18 +215,7 @@ export function installComposer(ctx, catalog, ownsSession = () => true) {
         return <ComposerBar {...props} accessory={accessory} Native={Component} commandsLabel={t('commands')} unarchiveLabel={t('unarchiveAndSend')}
           skillHint={t('skillHint')} composerT={t} />
       }
-      entry.inject = injectComposer
-      entry.component = Composer
-      restore = () => {
-        if (entry.inject === injectComposer) entry.inject = inject
-        if (entry.component === Composer) entry.component = Component
-      }
-    }
-    const unsubscribe = ctx.on('slots/changed', name => { if (name === bar) sync() })
-    sync()
-    return () => {
-      unsubscribe()
-      restore?.()
-    }
-  }))
+      return { inject: injectComposer, component: Composer }
+    })
+  })
 }

@@ -1,3 +1,4 @@
+import { adaptSlot } from './slot-adapter.js'
 import { replaceMethod } from './replace-method.js'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { Button, IconQuestionOutlineRegular, Toast } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -115,63 +116,48 @@ export function installNativeQuestions(ctx, nativeThreadId = id => id) {
     })
 
     // 本机 Codex 的问题按请求寿命保留。DSH 的 continued 只表示经远程接口应答。
-    scope.effect(() => {
-      let registration
-      let restore
-      function sync() {
-        const entry = scope.slots.entries(composer).find(candidate => candidate.locale === 'question')
-        if (entry === registration) return
-        restore?.()
-        registration = entry
-        restore = undefined
-        if (!entry?.component) return
-        const Native = entry.component
-        function CodexQuestionComposer({ matched, t, ...props }) {
-          const session = scope.sessions.binding(matched.sessionId)?.session
-          const request = questionRequest(session, matched.callId)
-          const archived = useSyncExternalStore(session?.subscribe ?? subscribeMissing,
-            () => request?.kind === 'async' && session.getSnapshot().archived)
-          const progress = props.useStore(state => state.progressByRequest[matched.key])
-          const index = progress?.index ?? 0
-          const translateQuestion = (key, ...args) => {
-            if (request && key === 'nav.close') return translate('close')
-            if (archived && key === 'submit') return translate('unarchiveAndSubmit')
-            // 跳过最后一题仅在还有其它答复需要提交时才解除归档。
-            if (archived && key === 'action.skip' && index === matched.questions.length - 1 && progress) {
-              const answers = matched.questions.slice(0, index).flatMap(({ id }, draftIndex) => {
-                const draft = progress.drafts[draftIndex]
-                return draft && !draft.skipped ? [{ id, selected: draft.selected, custom: draft.custom }] : []
-              })
-              if (asyncQuestionSubmission(request.questions, { answers }).replies.length) return translate('skipAndSubmit')
-            }
-            if (key === 'submitting' && request?.kind === 'async'
-              && session.getSnapshot().live.status?.type === 'notLoaded') {
-              return translate('loadingAndSubmitting')
-            }
-            return t(request?.isBlocking && key === 'wait.continued' ? 'wait.held' : key, ...args)
+    adaptSlot(scope, composer, entry => entry.locale === 'question', (inject, Native) => {
+      function CodexQuestionComposer({ matched, t, ...props }) {
+        const session = scope.sessions.binding(matched.sessionId)?.session
+        const request = questionRequest(session, matched.callId)
+        const archived = useSyncExternalStore(session?.subscribe ?? subscribeMissing,
+          () => request?.kind === 'async' && session.getSnapshot().archived)
+        const progress = props.useStore(state => state.progressByRequest[matched.key])
+        const index = progress?.index ?? 0
+        const translateQuestion = (key, ...args) => {
+          if (request && key === 'nav.close') return translate('close')
+          if (archived && key === 'submit') return translate('unarchiveAndSubmit')
+          // 跳过最后一题仅在还有其它答复需要提交时才解除归档。
+          if (archived && key === 'action.skip' && index === matched.questions.length - 1 && progress) {
+            const answers = matched.questions.slice(0, index).flatMap(({ id }, draftIndex) => {
+              const draft = progress.drafts[draftIndex]
+              return draft && !draft.skipped ? [{ id, selected: draft.selected, custom: draft.custom }] : []
+            })
+            if (asyncQuestionSubmission(request.questions, { answers }).replies.length) return translate('skipAndSubmit')
           }
-          if (request?.questions.some(question => question.isSecret)) {
-            return <SecretQuestionComposer key={matched.key} Native={Native} questions={request.questions}
-              {...props} matched={matched} t={translateQuestion} />
+          if (key === 'submitting' && request?.kind === 'async'
+            && session.getSnapshot().live.status?.type === 'notLoaded') {
+            return translate('loadingAndSubmitting')
           }
-          return <div style={{ display: 'contents' }} onKeyDownCapture={archived ? editArchivedAnswer : undefined}>
-            <Native {...props} matched={matched} t={translateQuestion} />
-          </div>
+          return t(request?.isBlocking && key === 'wait.continued' ? 'wait.held' : key, ...args)
         }
-        function QuestionComposer(props) {
-          const { sessionId } = props.matched
-          if (nativeThreadId(sessionId) !== undefined) return <CodexQuestionComposer {...props} />
-          if (!scope.sessions.binding(sessionId)?.session.answerAcpQuestion) return <Native {...props} />
-          return <Native {...props} t={(key, ...args) => key === 'nav.close' ? translate('close')
-            : props.t(key === 'wait.continued' ? 'wait.held' : key, ...args)} />
+        if (request?.questions.some(question => question.isSecret)) {
+          return <SecretQuestionComposer key={matched.key} Native={Native} questions={request.questions}
+            {...props} matched={matched} t={translateQuestion} />
         }
-        entry.component = QuestionComposer
-        restore = () => { if (entry.component === QuestionComposer) entry.component = Native }
+        return <div style={{ display: 'contents' }} onKeyDownCapture={archived ? editArchivedAnswer : undefined}>
+          <Native {...props} matched={matched} t={translateQuestion} />
+        </div>
       }
-      const unsubscribe = scope.on('slots/changed', name => { if (name === composer) sync() })
-      sync()
-      return () => { unsubscribe(); restore?.() }
-    })
+      function QuestionComposer(props) {
+        const { sessionId } = props.matched
+        if (nativeThreadId(sessionId) !== undefined) return <CodexQuestionComposer {...props} />
+        if (!scope.sessions.binding(sessionId)?.session.answerAcpQuestion) return <Native {...props} />
+        return <Native {...props} t={(key, ...args) => key === 'nav.close' ? translate('close')
+          : props.t(key === 'wait.continued' ? 'wait.held' : key, ...args)} />
+      }
+      return { inject, component: QuestionComposer }
+    }, { optionalInject: true })
   })
   ctx.slots.inject(overlay, () => ctx.slots.register({ name: overlay, id: 'codex-question-receipt', locale,
     inject: () => ({ hooks: { questionReceipt: receipt }, dismiss: shown => {

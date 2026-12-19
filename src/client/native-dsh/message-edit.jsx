@@ -160,18 +160,8 @@ export function installMessageEdit(ctx, nativeThreadId = id => id) {
         return <Native {...props} pendingInputs={visible} />
       },
     }))
-    for (const kind of ['user', 'steering']) scope.effect(() => {
-      let native
-      let restore
-      function sync() {
-        const entry = scope.slots.entries(chatNode).find(entry => entry.options.key === kind)
-        if (entry === native) return
-        restore?.()
-        native = entry
-        restore = undefined
-        if (!entry?.component) return
-        const Component = entry.component
-        const inject = entry.inject
+    for (const kind of ['user', 'steering']) {
+      adaptSlot(scope, chatNode, entry => entry.options.key === kind, (inject, Component) => {
         const editBinding = (id, ...args) => {
           const native = inject?.(id, ...args) ?? {}
           const editThreadId = nativeThreadId(id)
@@ -184,17 +174,9 @@ export function installMessageEdit(ctx, nativeThreadId = id => id) {
           return <EditableUserMessage {...props} Native={Component} session={session} threadId={threadId} tEdit={t}
             reportFailure={draft => failure.set(draft)} />
         }
-        entry.component = UserMessage
-        entry.inject = editBinding
-        restore = () => {
-          if (entry.component === UserMessage) entry.component = Component
-          if (entry.inject === editBinding) entry.inject = inject
-        }
-      }
-      const unsubscribe = scope.on('slots/changed', name => { if (name === chatNode) sync() })
-      sync()
-      return () => { unsubscribe(); restore?.() }
-    })
+        return { inject: editBinding, component: UserMessage }
+      }, { optionalInject: true })
+    }
   })
   ctx.slots.inject(overlay, () => ctx.slots.register({
     name: overlay, id: 'codex-edit-failure', locale,
