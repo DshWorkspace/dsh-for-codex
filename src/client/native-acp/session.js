@@ -176,6 +176,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
       next.usage = projected.usage
       next.queuePaused = snapshot.queuePaused && snapshot.queue?.length > 0
       next.archived = snapshot.info.archived === true
+      next.historyWasPartial = snapshot.historyWasPartial === true
       next.openState = status === 'opening' ? 'loading'
         : status === 'unavailable' && !log.length ? 'error' : 'open'
       next.openError = next.openState === 'error' ? acpFailure(error ?? 'ACP 会话不可用。') : null

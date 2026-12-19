@@ -61,6 +61,7 @@ export function findAcpFile(state, agentId, sessionId, attachmentId, name) {
 /** 引用与导出留在运行时，避免把其他会话的原始快照带回插件。 */
 export function createAcpReferences(workspace, ownerSignal, snapshot, referenceTools, agent) {
   const owner = (agentId, sessionId) => agentId && sessionId && workspace(agentId, sessionId)
+  const complete = source => source.status !== 'opening' && !source.historyWasPartial
   const markdown = {
     path: '/api/acp/session-export', methods: ['GET'], requestBody: 'buffered',
     fetch(request) {
@@ -69,7 +70,7 @@ export function createAcpReferences(workspace, ownerSignal, snapshot, referenceT
       const sessionId = query.get('sessionId')
       const source = owner(agentId, sessionId) && snapshot(agentId, sessionId)
       if (!source) return new Response('找不到 ACP 会话。', { status: 404, headers })
-      if (source.status === 'opening' || source.historyWasPartial || source.status === 'unavailable' && !source.log.length) {
+      if (!complete(source) || source.status === 'unavailable' && !source.log.length) {
         return new Response('会话历史未完整载入。', { status: 409, headers })
       }
       return new Response(referenceTools.render(source, agentId), {
@@ -79,7 +80,7 @@ export function createAcpReferences(workspace, ownerSignal, snapshot, referenceT
   }
 
   const canRead = capabilities => capabilities.sessionRead || capabilities.grok || capabilities.agentHost
-  const loaded = source => source?.log.length && source.status !== 'opening' && !source.historyWasPartial
+  const loaded = source => source?.log.length && complete(source)
 
   const candidates = {
     path: '/api/acp/session-references', methods: ['POST'], requestBody: 'buffered',

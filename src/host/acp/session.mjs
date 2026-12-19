@@ -42,6 +42,7 @@ export class AcpSession {
   #status = 'opening'
   #revision = 0
   #log = []
+  #preview
   #transcript
   #agyCalls
   #grokMetrics
@@ -108,6 +109,7 @@ export class AcpSession {
   releaseHistory() {
     if (this.transport || this.busy || this.#opening || this.#listeners.size || this.#queue.items.length) return
     this.#log = []
+    this.#preview = undefined
     this.#transcript = this.#agyCalls = undefined
     this.#grokMetrics = undefined
     this.nativeInputs?.clear()
@@ -132,7 +134,8 @@ export class AcpSession {
     const agyProgress = this.#status === 'running' && (this.transport ? agy?.progress : this.#transcript?.progress)
     return {
       ...(agyProgress && { agyProgress }),
-      info: this.info, status: this.#status, revision: this.#revision, log: this.#log,
+      info: this.info, status: this.#status, revision: this.#revision, log: this.#preview ?? this.#log,
+      ...(this.#preview && { historyWasPartial: true }),
       ...(this.#agyCalls && { agyCalls: this.#agyCalls }),
       ...(grokMetrics && { grokMetrics }),
       ...(this.#transcript?.toolLabels && { agyToolLabels: this.#transcript.toolLabels }),
@@ -218,6 +221,7 @@ export class AcpSession {
   applyHistory(transport, log, info, status = 'idle', tasks, transcript) {
     if (this.running || transport.signal.aborted || (this.transport && this.transport !== transport)) return
     this.#log = log
+    this.#preview = undefined
     this.#grokMetrics = undefined
     this.#readGrokTimings(transport)
     this.#transcript = transcript
@@ -259,6 +263,7 @@ export class AcpSession {
   }
 
   #ready(response, capabilities, configRevision = this.#configRevision) {
+    this.#preview = undefined
     this.capabilities = capabilities
     this.#commands = response?.availableCommands ? acpCommands(response.availableCommands) : this.#commands ?? capabilities.commands
     this.#tier = response?._meta?.antigravity?.tier?.name
@@ -401,7 +406,8 @@ export class AcpSession {
   }
 
   nativePreview(log) {
-    this.#log = log
+    // 最近一页只供预览。后续分页失败时保留不完整标记，不能按已加载的全文导出。
+    this.#preview = log
     this.#publish()
   }
 

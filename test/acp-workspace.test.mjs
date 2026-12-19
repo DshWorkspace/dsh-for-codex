@@ -143,6 +143,31 @@ test('ACP @ 候选和导出经过原生来源路由，内嵌会话引用剔除�
   await assert.rejects(readSessionMarkdown('acp:' + source + ':other'), /未完整载入/u)
 })
 
+test('Grok 只拿到最近一页后断线，完整导出和引用须等待整份历史恢复', async t => {
+  const { snapshots, files, fetch } = fixture(t)
+  const record = new AcpSession({ sessionId: 'long', cwd: '/project' }, () => {})
+  const prompt = text => ({ kind: 'prompt', content: [{ type: 'text', text }], time: 1 })
+  const tail = [prompt('最新消息')]
+  const transport = { signal: t.signal, ready: Promise.resolve({ agentHost: true }),
+    async attach(session) {
+      session.nativePreview(tail)
+      throw new Error('历史前页加载失败')
+    } }
+  const sync = () => snapshots.set(source + ':long', record.snapshot)
+  t.after(record.subscribe(sync))
+  await assert.rejects(record.open(transport))
+  assert.equal(record.snapshot.status, 'unavailable')
+  assert.equal(record.snapshot.log[0].content[0].text, '最新消息')
+  const download = () => fetch('api/acp/session-export?agentId=' + source + '&sessionId=long')
+  const mention = reference.formatSessionReferenceMention({ sessionId: source + ':long', label: '长会话' })
+  const embed = () => promptBlocks([{ type: 'text', text: mention }], caps, files, source, id)
+  assert.equal((await download()).status, 409)
+  await assert.rejects(embed(), { status: 409 })
+  record.applyHistory(transport, [prompt('最早消息'), ...tail])
+  assert.match(await (await download()).text(), /最早消息[\s\S]*最新消息/u)
+  assert.match((await embed())[1].resource.text, /最早消息[\s\S]*最新消息/u)
+})
+
 test('ACP 只读会话在发送引用时才读入，重复引用只读一次，再发按游标刷新，裸 URI 不展开', async t => {
   const capabilities = { ...caps, sessionRead: true }
   const info = { sessionId: 'unread', cwd: '/other', title: '未打开的会话' }
