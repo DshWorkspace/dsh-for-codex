@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { projectCodexTurns } from '../src/client/native-chat/events.js'
-import { createAcpEventProjector } from '../src/client/native-acp/events.js'
+import { createAcpEventProjector, projectAcpEvents } from '../src/client/native-acp/events.js'
 import { acpHistoryTurns } from '../src/shared/acp-history.js'
 import { grokHistory } from '../src/host/acp/grok/history.mjs'
 import { stepEntry } from '../src/host/acp/grok/projection.mjs'
@@ -94,6 +94,32 @@ test('ACP 终端增量、迟到的退出状态和重放更新原工具，空输�
   assert.deepEqual(final, createAcpEventProjector('custom', cwd, capabilities)(log, 0, 'running', new Map(), acpHistoryTurns(log, capabilities)))
   assert.equal(card(acp([update({ ...execute, _meta: { terminal_output: { data: '' }, terminal_exit: { exit_code: 0 } },
     content: [{ type: 'content', content: { type: 'text', text: '说明' } }] })])).text, '')
+})
+
+test('ACP 终端分片与跨轮退出只重投影所属轮次及后缀', () => {
+  const capabilities = { claude: true, v2: true }
+  const project = createAcpEventProjector('claude', cwd, capabilities)
+  const terminal = { type: 'terminal', terminalId: 't' }
+  const log = [start, reply, done, { ...start, requestId: 'second' },
+    update({ ...execute, content: [terminal] })]
+  const run = from => project(log, from, 'running', new Map(), acpHistoryTurns(log, capabilities))
+  const first = run(0)
+  const prefix = first.findIndex(({ event }) => event.type === 'turn/end') + 1
+  assert.ok(prefix > 0)
+  log.push(update({ sessionUpdate: 'terminal_output_chunk', terminalId: 't', data: 'b2s=' }))
+  const second = run(5)
+  assert.equal(card(second).text, 'ok')
+  log.push(done, { ...start, requestId: 'third' })
+  run(6)
+  log.push(update({ sessionUpdate: 'terminal_update', terminalId: 't', exitStatus: { exitCode: 1 } }))
+  const last = run(8)
+  assert.equal(card(last).text, 'ok\n[exit code: 1]')
+  assert.equal(card(second).text, 'ok')
+  for (let i = 0; i < prefix; i++) {
+    assert.equal(second[i], first[i])
+    assert.equal(last[i], first[i])
+  }
+  assert.deepEqual(last, projectAcpEvents(log, 'running', 'claude', new Map(), cwd, capabilities))
 })
 
 test('原生文件操作与 ACP 差异使用同一份路径和变更，失败时不展示已应用的补丁', () => {

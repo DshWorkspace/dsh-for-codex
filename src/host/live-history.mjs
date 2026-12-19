@@ -75,15 +75,46 @@ export function createHistoryTail(request, thread, initialPage, itemCursor, item
   }
   let lastTurnId = initialPage.data[0]?.id
   let tailCursor = initialPage.backwardsCursor
+  let canReadById = true
 
-  function readItems(turnId, known) {
-    let anchor
-    for (const item of known.values()) {
-      if (needsUpdate(item)) break
-      anchor = item
+  async function refreshItems(turnId, ids) {
+    if (!canReadById || !ids.length) return
+    try {
+      return await readHistoryItemsById(request, threadId, turnId, ids)
+    } catch (error) {
+      if (error instanceof CodexRpcError && error.code === -32601) canReadById = false
+      else if (!invalidHistoryCursor(error)) throw error
     }
-    return readThrough(request, itemList, { threadId, turnId, limit: 100, sortDirection: 'asc' },
+  }
+
+  async function* readItems(turnId, known) {
+    // 后台工具可能跨过很多已完成条目。仅点读稳定锚点之前的未完成项，尾部仍由翻页覆盖。
+    const pending = []
+    let anchor, fallback
+    let through = 0
+    for (const item of known.values()) {
+      if (needsUpdate(item)) {
+        if (!canReadById) break
+        if (!pending.length) fallback = anchor
+        pending.push(item.id)
+      } else {
+        anchor = item
+        through = pending.length
+      }
+    }
+    for (let i = 0; i < through; i += 100) {
+      const ids = pending.slice(i, Math.min(i + 100, through))
+      const result = await refreshItems(turnId, ids)
+      if (result?.data.length !== ids.length) {
+        // 旧服务缺少点读或条目已失效时，退回连续前缀，仍由原生游标核对回退。
+        anchor = fallback
+        break
+      }
+      yield { data: result.data, lastPage: false }
+    }
+    const pages = readThrough(request, itemList, { threadId, turnId, limit: 100, sortDirection: 'asc' },
       anchor ? { type: 'item', itemId: anchor.id } : null)
+    for await (const { data, nextCursor } of pages) yield { data: data.map(flattenHistoryItem), lastPage: !nextCursor }
   }
 
   async function deliverTurn({ items = [], itemsView: _view, ...turn }, consume, scanned, isCurrent) {
@@ -94,10 +125,7 @@ export function createHistoryTail(request, thread, initialPage, itemCursor, item
     if (paginated && previous?.partial) {
       // 摘要不是连续前缀。从线程级检查点交付新条目，仅点读已知且尚会变化的记录。
       const itemIds = [...rows.values()].filter(item => !item.historyPreview && needsUpdate(item)).slice(-100).map(item => item.id)
-      const result = itemIds.length ? await readHistoryItemsById(request, threadId, turn.id, itemIds).catch(error => {
-        if (error instanceof CodexRpcError && [-32600, -32601, -32602].includes(error.code)) return null
-        throw error
-      }) : null
+      const result = await refreshItems(turn.id, itemIds)
       if (!isCurrent()) return false
       const changed = (result?.data ?? []).filter(item => !same(rows.get(item.id), item))
       if ((changed.length || !sameTurn) && await consume({ turn, items: changed }, true) === false) return false
@@ -105,18 +133,16 @@ export function createHistoryTail(request, thread, initialPage, itemCursor, item
       seen.set(turn.id, { ...previous, turn })
       return true
     }
-    const pages = paginated ? readItems(turn.id, rows) : [{ data: items }]
+    const pages = paginated ? readItems(turn.id, rows) : [{ data: items, lastPage: true }]
     try {
-      for await (const { data, nextCursor } of pages) {
+      for await (const { data, lastPage } of pages) {
         if (!isCurrent()) return false
         const changed = []
-        for (const entry of data) {
-          const item = paginated ? flattenHistoryItem(entry) : entry
+        for (const item of data) {
           if (same(rows.get(item.id), item)) continue
           rows.set(item.id, item)
           changed.push(item)
         }
-        const lastPage = !nextCursor
         if ((changed.length || (lastPage && !sameTurn))
           && await consume({ turn, items: changed }, lastPage) === false) return false
       }

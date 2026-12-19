@@ -82,11 +82,10 @@ function shellCard(call, parsed, output, terminal, background, failed) {
 }
 
 /** 任务启动、问答和终端完成各有自己的到达顺序，始终沿用原调用身份。 */
-export function projectAcpTool(item, terminals, launched, task, question) {
-  const { call, card } = item
+export function projectAcpTool(item, launched, task, question) {
+  const { call, card, terminal } = item
   const isError = task ? ['failed', 'cancelled'].includes(task.status) : ['failed', 'cancelled'].includes(call.status)
   if (question) return projectQuestionReply(question)
-  const terminal = terminals.get(call.content?.find(part => part.type === 'terminal')?.terminalId)
   const output = task ? task.output ?? task.id : card?.output ?? toolOutput(call, terminal)
   if (card?.command) return shellCard(call, card, output, terminal, launched || Boolean(task), isError)
   // 启动回执也可能早于完整的工具参数。即使退回通用行也要保留后台身份。

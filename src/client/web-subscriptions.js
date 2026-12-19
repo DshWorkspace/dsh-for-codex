@@ -1,4 +1,5 @@
 import { EventSourceParserStream } from 'eventsource-parser/stream'
+import { base64ToBytes } from '@deepseek-ai/dsh-util-crypto'
 import { subscriptionDescriptor, subscriptionNamespace } from '../shared/web-subscriptions.js'
 
 /** 复用 DSH 已认证的 WebSocket。渲染器拉取时才向 Host 要下一块。 */
@@ -27,7 +28,7 @@ export async function openSubscription(connect, kind, query, signal) {
         stream.send(true)
         const chunk = await reader.next()
         if (chunk.done) controller.close()
-        else controller.enqueue(Uint8Array.from(atob(chunk.value), character => character.charCodeAt(0)))
+        else controller.enqueue(base64ToBytes(chunk.value))
       } catch (error) {
         controller.error(error)
         dispose()

@@ -89,9 +89,12 @@ test('Gateway 订阅按浏览器读取递送分块，取消后释放数据源', 
   const response = await opening
   const reader = response.body.getReader()
   assert.equal(pulls, 0)
+  // 支持原生字节解码时，大帧不应再经过中间二进制字符串。
+  const legacy = t.mock.method(globalThis, 'atob')
   const part = (await reader.read()).value
   assert.equal(part.length, 64 * 1024)
   assert.deepEqual(part, payload.subarray(0, part.length))
+  if (Uint8Array.fromBase64) assert.equal(legacy.mock.callCount(), 0)
   await nextTurn()
   assert.equal(pulls, 1)
   const second = (await reader.read()).value

@@ -122,10 +122,11 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           if (entry.replay && acpTurnEnded(entry)) finish(time, reasonOf({ stopReason: update.stopReason ?? update.stop_reason, error: update.error, errorCode: update.errorCode }))
           break
         case 'terminal_update':
-        case 'terminal_output_chunk':
-          observeTerminal(terminals, update)
-          dirty = 0
+        case 'terminal_output_chunk': {
+          const terminal = observeTerminal(terminals, update)
+          if (terminal?.turnIndex != null) dirty = Math.min(dirty, terminal.turnIndex)
           break
+        }
         case 'interjection':
           if (!sent.has(update.interjectionId) && update.text) {
             const current = turn ?? open(time)
@@ -228,6 +229,14 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           if (entry.answers) item.answers = entry.answers
           // 按工具更新解析一次，避免后续每个文字分片都重新处理整段文件和命令输出。
           item.card = parseAcpTool(item.call, cwd, entry.replay, capabilities)
+          // 终端分片和退出通知可能先于工具绑定，也可能跨轮到达。保留最早引用它的轮次。
+          const terminalId = item.call.content?.find(part => part.type === 'terminal')?.terminalId
+          if (terminalId) {
+            const terminal = terminals.get(terminalId) ?? {}
+            terminal.turnIndex = Math.min(terminal.turnIndex ?? item.turnIndex, item.turnIndex)
+            terminals.set(terminalId, terminal)
+            item.terminal = terminal
+          } else item.terminal = undefined
           if (item.call.status === 'in_progress' && item.call.rawInput?.run_in_background && item.call.rawOutput) {
             backgroundTools.set(id, item)
           } else backgroundTools.delete(id)
@@ -285,7 +294,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           const task = !terminal && item.task
           // DSH 的后台命令在启动时返回任务回执。缺少回执会被下一步视为中断。
           const launched = backgroundTools.get(call.toolCallId) === item
-          const card = projectAcpTool(item, terminals, launched, task, question)
+          const card = projectAcpTool(item, launched, task, question)
           const result = (launched || terminal || task) && { id, time: item.updatedAt,
             ...(item.timed && item.updatedAt > item.time && { acpCompletedAtMs: item.updatedAt }) }
           row.tool(item.time, callId, card, result, question && { acpQuestion: question })

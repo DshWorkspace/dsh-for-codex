@@ -68,6 +68,65 @@ test('原生历史头部回退时重新同步，不把已撤回轮次留在增�
   assert.equal(await readChanges(tail), null)
 })
 
+test('长轮次只点读早期未完成条目，跳过其后稳定的工具输出并在轮尾交付终态', async () => {
+  const head = { id: 'turn', status: 'inProgress', items: [] }
+  const running = Array.from({ length: 101 }, (_, i) => ({ id: 'job-' + i, type: 'commandExecution', status: 'inProgress' }))
+  const stable = { type: 'commandExecution', id: 'past', status: 'completed' }
+  const recent = { ...stable, id: 'recent' }
+  const initial = [...running, stable]
+  const reads = []
+  const cursors = []
+  const request = async (method, { turnId, cursor, itemIds }) => {
+    if (method === 'thread/turns/list') return { data: [head] }
+    const row = item => ({ item, turnId: head.id })
+    if (!turnId) return { data: [row(recent)] }
+    if (method === 'thread/items/read') {
+      reads.push(itemIds)
+      return { data: itemIds.map(id => row({ ...stable, id })) }
+    }
+    cursors.push(cursor)
+    return { data: cursor?.itemId === stable.id ? [row(recent)] : [] }
+  }
+  const tail = createHistoryTail(request, { id: 'thread', historyMode: 'paginated' }, {
+    data: [{ ...head, items: initial }],
+  })
+  head.status = 'completed'
+  const changes = []
+  assert.equal(await tail.readChanges(({ items }, lastPage) => changes.push({ items, lastPage })), true)
+  assert.deepEqual(cursors, [{ type: 'item', itemId: stable.id }])
+  assert.deepEqual(changes.map(change => change.lastPage), [false, false, true])
+  assert.deepEqual(reads.map(ids => ids.length), [100, 1])
+  assert.deepEqual(changes.flatMap(change => change.items.map(item => item.id)), [...running.map(item => item.id), recent.id])
+  assert.deepEqual(await readChanges(tail), [])
+})
+
+test('旧 App Server 不支持点读或缺少记录时从最早未完成项前续读', async () => {
+  for (const unavailable of [true, false]) {
+    const first = { id: 'input', type: 'userMessage' }
+    const pending = { id: 'job', type: 'commandExecution', status: 'inProgress' }
+    const last = { id: 'sent', type: 'agentMessage', completedAtMs: 1 }
+    const head = { id: 'active', status: 'inProgress' }
+    let attempts = 0
+    const request = async (method, { cursor, turnId }) => {
+      if (method === 'thread/turns/list') return { data: [head] }
+      if (method === 'thread/items/read') {
+        attempts++
+        if (unavailable) throw new CodexRpcError({ code: -32601, message: 'unsupported' })
+        return { data: [] }
+      }
+      if (!turnId) return { data: [] }
+      assert.equal(cursor.itemId, first.id)
+      return { data: [{ item: { ...pending, status: 'completed' } }, { item: last }] }
+    }
+    const tail = createHistoryTail(request, { id: 'thread', historyMode: 'paginated' }, {
+      data: [{ ...head, items: [first, pending, last] }],
+    })
+    const changes = await readChanges(tail)
+    assert.equal(attempts, 1)
+    assert.deepEqual(changes.flatMap(change => change.items.map(item => item.status)), ['completed'])
+  }
+})
+
 test('App Server 拒绝旧轮次游标时以快照替换历史窗口', async () => {
   const before = { id: 'before', status: 'completed', items: [] }
   const after = { id: 'after', status: 'completed', items: [] }

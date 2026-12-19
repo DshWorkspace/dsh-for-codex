@@ -1,3 +1,4 @@
+import { base64ToBytes } from '@deepseek-ai/dsh-util-crypto'
 import { inlineAttachmentId, readInlineUserImages } from '../native-chat/attachments.js'
 import { acpFileBlock } from '../../shared/acp-files.js'
 import { scopeTurnFile } from '../native-chat/file-links.js'
@@ -69,7 +70,7 @@ export function observeTerminal(terminals, update) {
   if (typeof data === 'string') {
     try {
       const snapshot = update.sessionUpdate === 'terminal_update'
-      const bytes = Uint8Array.from(atob(data), char => char.charCodeAt(0))
+      const bytes = base64ToBytes(data)
       if (snapshot || !terminal.decoder) terminal.decoder = new TextDecoder()
       terminal.output = (snapshot ? '' : terminal.output ?? '') + terminal.decoder.decode(bytes, { stream: true })
     } catch { /* 无效的终端帧不影响工具原生输出。 */ }
@@ -80,4 +81,5 @@ export function observeTerminal(terminals, update) {
     terminal.decoder = undefined
   }
   terminals.set(id, terminal)
+  return terminal
 }
