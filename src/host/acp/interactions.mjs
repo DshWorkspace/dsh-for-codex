@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+import { antigravityInteraction } from './antigravity-questions.mjs'
 import { mcpElicitationResponse, projectMcpElicitation } from '../mcp-elicitation.mjs'
 import { AcpHostError } from './transport.mjs'
 
@@ -80,5 +82,66 @@ export function acpInteraction(method, params) {
       const { decision, feedback } = response.content
       return { outcome: decision, ...(decision === 'cancelled' && feedback && { feedback }) }
     },
+  }
+}
+
+/** 每个 ACP 会话独立持有反向请求。原生撤销、网页应答和轮次清理共用一次性结算。 */
+export class PendingInteractions {
+  #permissions = new Map()
+  #changed
+
+  constructor(changed) {
+    this.#changed = changed
+  }
+
+  get size() { return this.#permissions.size }
+  get views() { return Array.from(this.#permissions.values(), item => item.view) }
+
+  request(method, params, signal, turn, agyLog) {
+    const cancelled = cancelledInteraction(method)
+    if (signal.aborted) return cancelled
+    let interaction = acpInteraction(method, params)
+    if (!interaction) return cancelled
+    if (agyLog && method === 'elicitation/create') {
+      const { toolCallId } = params
+      interaction = antigravityInteraction(agyLog, toolCallId, interaction, answers => {
+        agyLog.push({ kind: 'update', time: Date.now(), answers, update: { sessionUpdate: 'tool_call_update', toolCallId } })
+      })
+    }
+    const requestId = randomUUID()
+    const { promise, resolve } = Promise.withResolvers()
+    const abort = () => settle(cancelled)
+    const settle = (outcome, publish = true) => {
+      if (!this.#permissions.delete(requestId)) return
+      signal.removeEventListener('abort', abort)
+      resolve(outcome)
+      if (publish) this.#changed(true)
+    }
+    this.#permissions.set(requestId, { turn, view: { requestId, ...interaction.view }, settle, cancelled,
+      answer: interaction.answer, elicitationId: params.elicitationId })
+    signal.addEventListener('abort', abort, { once: true })
+    this.#changed(false)
+    return promise
+  }
+
+  answer(requestId, optionId, answer) {
+    const pending = this.#permissions.get(requestId)
+    if (!pending) throw new AcpHostError('ACP 审批已结束。', 404)
+    pending.settle(pending.answer(optionId, answer))
+  }
+
+  completeElicitation(id) {
+    if (id != null) for (const item of this.#permissions.values()) {
+      if (item.elicitationId === id) item.settle({ action: 'accept' })
+    }
+  }
+
+  // 批量清理后由会话一次发布最终状态，避免半途唤醒队列。子会话请求不属于根轮次。
+  cancel(turn) {
+    const before = this.size
+    for (const pending of this.#permissions.values()) {
+      if (!turn || pending.turn === turn) pending.settle(pending.cancelled, false)
+    }
+    return this.size !== before
   }
 }

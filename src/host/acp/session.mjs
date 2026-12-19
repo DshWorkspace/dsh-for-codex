@@ -3,8 +3,8 @@ import { methods } from '@agentclientprotocol/sdk'
 import { AcpHostError, publicAcpError } from './transport.mjs'
 import { acpCommands, sessionOptions } from './extensions.mjs'
 import { grokApproval, requestGrokApproval } from './grok-approval.mjs'
-import { acpInteraction, cancelledInteraction } from './interactions.mjs'
-import { antigravityInteraction, antigravityQuestions, restoreAntigravityAnswers } from './antigravity-questions.mjs'
+import { cancelledInteraction, PendingInteractions } from './interactions.mjs'
+import { antigravityQuestions, restoreAntigravityAnswers } from './antigravity-questions.mjs'
 import { AntigravityTurn } from './antigravity-turn.mjs'
 import { antigravityDiagnostic, antigravityError } from './antigravity-outcome.mjs'
 import { antigravityActivity, restoreAntigravityFailures } from './antigravity-usage.mjs'
@@ -58,7 +58,11 @@ export class AcpSession {
   #receipts = new Map()
   #scheduledResults = new Map()
   #steering = new Map()
-  #permissions = new Map()
+  #permissions = new PendingInteractions(settled => {
+    this.#running?.agy?.permission(this.#permissions.size > 0)
+    this.#publish()
+    if (settled) this.#onTurnEnded()
+  })
   #listeners = new Set()
   #onTurnEnded
 
@@ -137,7 +141,7 @@ export class AcpSession {
         : acpManagement(this.capabilities, this.#log, Boolean(this.transport), agy?.tasks ?? this.#observedTasks),
       tier: this.#tier,
       queue: this.#native?.queue ?? this.#queue.items, queuePaused: this.#native ? false : this.#queue.paused,
-      permissions: this.#native?.interactions.map(item => item.view) ?? Array.from(this.#permissions.values(), ({ view }) => view),
+      permissions: this.#native?.interactions.map(item => item.view) ?? this.#permissions.views,
       configOptions, acceptedRequestIds: Array.from(this.#receipts.keys()),
       ...(this.#error && { error: this.#error }),
     }
@@ -622,10 +626,7 @@ export class AcpSession {
     this.#rememberDelivery()
     this.#running = undefined
     this.#status = 'idle'
-    // 子任务可能继续等待回答。只撤销当前根轮次发起的交互，其他请求遵循各自的取消信号。
-    for (const pending of this.#permissions.values()) {
-      if (pending.turn === running || result.rejected) pending.settle(pending.cancelled, false)
-    }
+    this.#permissions.cancel(result.rejected ? undefined : running)
     if (result.rejected) {
       // Claude 的写入者保护会撤销已加载的会话，下一次查看重新走只读历史。
       const { entry } = running
@@ -685,36 +686,10 @@ export class AcpSession {
   }
 
   requestPermission(method, params, signal) {
-    const cancelled = cancelledInteraction(method)
-    if (signal.aborted || this.#running?.cancelling) return cancelled
-    let interaction = acpInteraction(method, params)
-    if (!interaction) return cancelled
-    if (this.capabilities.antigravity && method === 'elicitation/create' && params.sessionId === this.info.sessionId) {
-      const { toolCallId } = params
-      interaction = antigravityInteraction(this.#log, toolCallId, interaction, answers => {
-        this.#log.push({ kind: 'update', time: Date.now(), answers, update: { sessionUpdate: 'tool_call_update', toolCallId } })
-      })
-    }
-    const requestId = randomUUID()
-    const { promise, resolve } = Promise.withResolvers()
-    const abort = () => settle(cancelled)
-    const settle = (outcome, publish = true) => {
-      if (!this.#permissions.delete(requestId)) return
-      signal.removeEventListener('abort', abort)
-      resolve(outcome)
-      if (publish) {
-        this.#running?.agy?.permission(this.#permissions.size > 0)
-        this.#publish()
-        this.#onTurnEnded()
-      }
-    }
-    const turn = params.sessionId === this.info.sessionId ? this.#running : undefined
-    this.#permissions.set(requestId, { turn, view: { requestId, ...interaction.view }, settle, cancelled,
-      answer: interaction.answer, elicitationId: params.elicitationId })
-    signal.addEventListener('abort', abort, { once: true })
-    this.#running?.agy?.permission(true)
-    this.#publish()
-    return promise
+    if (this.#running?.cancelling) return cancelledInteraction(method)
+    const root = params.sessionId === this.info.sessionId
+    return this.#permissions.request(method, params, signal, root ? this.#running : undefined,
+      root && this.capabilities.antigravity ? this.#log : undefined)
   }
 
   settlePermission(requestId, optionId, answer) {
@@ -723,21 +698,15 @@ export class AcpSession {
       if (!item) throw new AcpHostError('Grok 审批已结束。', 409)
       return item.answer(optionId, answer)
     }
-    const pending = this.#permissions.get(requestId)
-    if (!pending) throw new AcpHostError('ACP 审批已结束。', 404)
-    pending.settle(pending.answer(optionId, answer))
+    this.#permissions.answer(requestId, optionId, answer)
   }
 
   completeElicitation(id) {
-    if (id != null) for (const item of this.#permissions.values()) {
-      if (item.elicitationId === id) item.settle({ action: 'accept' })
-    }
+    this.#permissions.completeElicitation(id)
   }
 
   cancelPermissions(publish = true) {
-    const pending = this.#permissions.size > 0
-    for (const { settle, cancelled } of this.#permissions.values()) settle(cancelled, false)
-    if (publish && pending) this.#publish()
+    if (this.#permissions.cancel() && publish) this.#publish()
   }
 
   async cancel() {

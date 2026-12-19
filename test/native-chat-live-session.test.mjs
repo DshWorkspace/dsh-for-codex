@@ -2018,6 +2018,37 @@ test('轮内详情按原生顺序补齐摘要，保留已有消息身份', async
   assert.deepEqual(cursors, [null, 'next'])
 })
 
+test('轮内补读取消后可立即接管，定位与手动展开共享新请求，旧回执不能覆盖新内容', async t => {
+  const source = mockTransport(t)
+  const { session, events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  await source().onmessage({ data: JSON.stringify({ type: 'snapshot', mode: 'live', page: { data: [
+    { ...turn('summary', 'completed', [ask, answer]), itemsView: 'summary' },
+  ] } }) })
+  const requests = []
+  globalThis.fetch = (_, { signal }) => {
+    const result = Promise.withResolvers()
+    requests.push({ signal, ...result })
+    return result.promise
+  }
+  const detach = session.attachHistoryView({ prepend: run => run() })
+  const old = session.loadHistoryDetails('summary')
+  await new Promise(setImmediate)
+  detach()
+  assert.equal(requests[0].signal.aborted, true)
+  const lookup = session.findMessage({ turnId: 'summary', itemId: 'new' })
+  const current = session.loadHistoryDetails('summary')
+  await new Promise(setImmediate)
+  assert.equal(requests.length, 2)
+  const page = id => Response.json({ data: [ask, { ...answer, id }, answer], nextCursor: null })
+  requests[1].resolve(page('new'))
+  assert.equal(await current, true)
+  assert.ok(await lookup)
+  requests[0].resolve(page('old'))
+  assert.equal(await old, false)
+  const replies = events.getSnapshot().entries.filter(({ event }) => event.type === 'assistant/message')
+  assert.deepEqual(replies.map(({ event }) => event.data.message.id), ['new', 'answer'])
+})
+
 test('没有更早轮次时，仍从最近活动自动补齐长轮次', { timeout: 1500 }, async t => {
   const source = mockTransport(t)
   const history = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })

@@ -208,6 +208,32 @@ test('仅已知 Agent 的原生模式进入权限菜单，更新目录后拒绝�
   assert.deepEqual(await answer, { outcome: { outcome: 'selected', optionId: 'deny' } })
 })
 
+test('ACP 根轮结束只撤销本轮审批，旧信号和重复回执不会撤销新审批', async t => {
+  const record = openSession({ v2: true }, async () => ({}))
+  await record.prompt('first', message('one'))
+  const root = new AbortController()
+  const request = (sessionId, signal) => record.requestPermission('session/request_permission', {
+    sessionId, toolCall: { toolCallId: 'same' }, options: [{ optionId: 'allow', name: '允许一次', kind: 'allow_once' }],
+  }, signal)
+  const first = request('s', root.signal)
+  const child = request('child', t.signal)
+  const [expired, retained] = record.snapshot.permissions
+  record.update({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' })
+  assert.deepEqual(await first, { outcome: { outcome: 'cancelled' } })
+  await record.prompt('second', message('two'))
+  const second = request('s', t.signal)
+  const [, fresh] = record.snapshot.permissions
+  root.abort()
+  assert.throws(() => record.settlePermission(expired.requestId, 'allow'), { status: 404 })
+  assert.throws(() => record.settlePermission(fresh.requestId, 'wrong'), { status: 400 })
+  assert.deepEqual(record.snapshot.permissions, [retained, fresh])
+  record.settlePermission(fresh.requestId, 'allow')
+  assert.deepEqual(await second, { outcome: { outcome: 'selected', optionId: 'allow' } })
+  record.disconnect(new Error('closed'))
+  assert.deepEqual(await child, { outcome: { outcome: 'cancelled' } })
+  assert.equal(record.busy, false)
+})
+
 test('v2 接收回执和子会话 idle 均不推进队列，子会话审批跨越根轮次', async () => {
   const calls = []
   const record = openSession({ v2: true }, async (method, params) => { calls.push([method, params]); return {} })
