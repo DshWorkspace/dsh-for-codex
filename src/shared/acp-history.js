@@ -62,7 +62,21 @@ export function createAcpTurnIndex() {
     }
   }
 
+  function applyNativeAnchor(turn, entry) {
+    if (entry.nativeTurn) turn.fork = { throughTurnId: entry.nativeTurn }
+    if (!entry.before) return
+    turn.rewind = { cursorId: entry.before }
+    // 原生运行 ID 只在当前 daemon 有效。下一条输入的历史引用才是持久的上一轮末尾。
+    const previous = turns[turn.index - 1]
+    if (previous) previous.fork = { baseHistoryBlobId: entry.before }
+  }
+
   return (log, from, capabilities) => {
+    // 上一批的最后一轮可以在结束后才取得落盘位置，此时 current 已经清空。
+    const last = turns.at(-1)
+    if (from && last?.sent && log[last.start].before && last.rewind?.cursorId !== log[last.start].before) {
+      applyNativeAnchor(last, log[last.start])
+    }
     const first = current?.index ?? turns.length
     for (let index = from; index < log.length; index++) {
       const entry = log[index]
@@ -96,13 +110,7 @@ export function createAcpTurnIndex() {
         if (id) current.userId = id
         if (Number.isSafeInteger(marker) && marker >= 0) current.promptIndex = marker
         if (entry.kind === 'prompt') {
-          if (entry.nativeTurn) current.fork = { throughTurnId: entry.nativeTurn }
-          if (entry.before) {
-            current.rewind = { cursorId: entry.before }
-            // 原生运行 ID 只在当前 daemon 有效。下一条输入的历史引用才是持久的上一轮末尾。
-            const previous = turns[current.index - 1]
-            if (previous) previous.fork = { baseHistoryBlobId: entry.before }
-          }
+          applyNativeAnchor(current, entry)
           current.sent = true
           current.content = entry.content ?? []
         } else if (!current.sent && update.content) {

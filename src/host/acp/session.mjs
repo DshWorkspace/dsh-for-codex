@@ -148,9 +148,9 @@ export class AcpSession {
     return () => this.#listeners.delete(notify)
   }
 
-  #publish() {
+  #publish(anchor) {
     this.#revision++
-    for (const listener of this.#listeners) listener()
+    for (const listener of this.#listeners) listener(anchor)
   }
 
   #setInfo({ title = this.info.title, updatedAt, archived, running, model, worktree, unread, pinned, blank }) {
@@ -388,11 +388,12 @@ export class AcpSession {
   nativeAnchor(head) {
     const index = this.#log.findLastIndex(item => item.kind === 'prompt')
     if (index < 0 || this.#log[index].requestId !== head.requestId) return
-    this.#log = this.#log.slice()
-    this.#log[index] = { ...this.#log[index], before: head.before, nativeTurn: head.nativeTurn }
-    // 历史流以末项对象判断可否追加，修改已发布轮次须发完整快照。
-    this.#log[this.#log.length - 1] = { ...this.#log.at(-1) }
-    this.#publish()
+    const { requestId, before, nativeTurn } = head
+    const entry = this.#log[index]
+    if (entry.before === before && entry.nativeTurn === nativeTurn) return
+    // 只修订最后一条根输入的位置，正文不变。各订阅独立判断是否已经发过该输入。
+    this.#log = this.#log.with(index, { ...entry, before, nativeTurn })
+    this.#publish({ index, requestId, before, nativeTurn })
   }
 
   nativePreview(log) {

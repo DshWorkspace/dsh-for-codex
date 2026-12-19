@@ -26,18 +26,24 @@ export async function acpRequest(path, parameters, signal, action) {
 /** 首帧及回退读取完整快照。增量与最近已应用版本不匹配时，让订阅从新快照恢复。 */
 export function watchAcpSession(open, parameters, signal, receive, disconnected) {
   let snapshot
-  const query = new URLSearchParams({ ...parameters, delta: '1' })
+  const query = new URLSearchParams({ ...parameters, delta: '1', anchors: '1' })
   watchSubscription(open, 'acp', query, signal, async (data, event, _id, active) => {
     if (event && !['message', 'snapshot', 'delta'].includes(event)) return
     let next = JSON.parse(data)
     let offset = 0
     if (event === 'delta') {
-      const { baseRevision, from, removed = [], log, agyChanges, ...fields } = next
+      const { baseRevision, from, removed = [], log, agyChanges, anchor, ...fields } = next
       if (!snapshot || snapshot.revision !== baseRevision || snapshot.log.length !== from) {
         throw new Error('ACP 历史版本已变化，正在重新读取。')
       }
       offset = from
       next = { ...snapshot, ...fields, log: snapshot.log.concat(log) }
+      if (anchor) {
+        const { index, requestId, before, nativeTurn } = anchor
+        const input = snapshot.log[index]
+        if (input?.kind !== 'prompt' || input.requestId !== requestId) throw new Error('Grok 回退位置已变化，正在重新读取。')
+        next.log[index] = { ...input, before, nativeTurn }
+      }
       if (agyChanges) {
         next.agyCalls = { ...snapshot.agyCalls }
         for (const [id, change] of Object.entries(agyChanges)) {

@@ -3,6 +3,57 @@ import test from 'node:test'
 import { AcpSession } from '../src/host/acp/session.mjs'
 import { sessionStream } from '../src/host/acp/session-stream.mjs'
 import { watchAcpSession } from '../src/client/native-acp/transport.js'
+import { createAcpTurnIndex, acpHistoryTurns } from '../src/shared/acp-history.js'
+
+test('Grok 落盘后只补原生锚点，旧订阅仍得到完整历史，慢读者不丢位置', { timeout: 4000 }, async t => {
+  const session = new AcpSession({ sessionId: 'a', cwd: '/workspace' }, () => {})
+  const caps = { agentHost: true }
+  session.capabilities = caps
+  session.nativeInputs = new Map()
+  const content = [{ type: 'text', text: 'a'.repeat(1024 * 1024) }]
+  session.applyHistory({ signal: t.signal }, [
+    { kind: 'prompt', requestId: 'first', nativeTurn: 'first-turn', content }, { kind: 'done' },
+    { kind: 'prompt', requestId: 'next', nativeTurn: 'live', content: [] }, { kind: 'done' },
+  ])
+  const initial = Promise.withResolvers()
+  const applied = Promise.withResolvers()
+  const index = createAcpTurnIndex()
+  let bytes
+  watchAcpSession(async (_, query, signal) => {
+    const response = sessionStream(session, signal, () => {}, true, query.get('anchors') === '1')
+    return new Response(response.body.pipeThrough(new TransformStream({
+      transform(chunk, sink) { bytes = chunk.length; sink.enqueue(chunk) },
+    })), { headers: response.headers })
+  }, { sessionId: 'a' }, t.signal, (snapshot, signal, from) => {
+    const turns = index(snapshot.log, from, caps)
+    if (snapshot.log[2].before) applied.resolve({ snapshot, turns, from })
+    else initial.resolve(snapshot)
+  }, applied.reject)
+  const first = await initial.promise
+  const old = sessionStream(session, t.signal, () => {}, true, false).body.getReader()
+  const slow = sessionStream(session, t.signal, () => {}, true, true).body.getReader()
+  await old.read()
+  session.nativeAnchor({ requestId: 'next', before: 'saved', nativeTurn: 'stored' })
+  const { snapshot, turns, from } = await applied.promise
+  t.diagnostic('锚点帧字节数 ' + bytes)
+  assert.ok(bytes < 512)
+  assert.equal(from, 4)
+  assert.equal(first.log[2].before, undefined)
+  assert.equal(first.log[0], snapshot.log[0])
+  assert.deepEqual(turns, acpHistoryTurns(session.snapshot.log, caps))
+  assert.deepEqual(turns[0].fork, { baseHistoryBlobId: 'saved' })
+  assert.deepEqual(turns[1].rewind, { cursorId: 'saved' })
+  assert.deepEqual(turns[1].fork, { throughTurnId: 'stored' })
+  const read = async reader => JSON.parse(new TextDecoder().decode((await reader.read()).value).split('data: ')[1])
+  assert.equal((await read(old)).log[2].before, 'saved')
+  session.nativeEntry({ kind: 'prompt', requestId: 'third', content: [], time: 1000 })
+  await slow.read()
+  const patch = await read(slow)
+  assert.equal(patch.anchor.index, 2)
+  assert.equal(patch.log[0].requestId, 'third')
+  await old.cancel()
+  await slow.cancel()
+})
 
 test('agy 长轮次只发送变化后缀，客户端能合并迟到的计量和移除失效轮次', { timeout: 4000 }, async t => {
   const controller = new AbortController()

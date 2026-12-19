@@ -377,7 +377,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
       const record = source.session(required(query.get('sessionId'), '缺少 ACP 会话 ID。'), query.get('cwd') ?? undefined)
       const watch = new AbortController()
       source.watch(record, AbortSignal.any([signal, watch.signal]))
-      return sessionStream(record, signal, () => watch.abort(), query.get('delta') === '1')
+      return sessionStream(record, signal, () => watch.abort(), query.get('delta') === '1', query.get('anchors') === '1')
     }),
     route('action', 'POST', async (request, signal, verifiedFiles) => {
       const body = await readJsonBody(request) ?? {}

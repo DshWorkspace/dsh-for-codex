@@ -97,6 +97,11 @@ export function createAcpUsage() {
   let resetAt = -1
   return ({ log, capabilities, agyCalls, configOptions, info, grokMetrics, status }, from, turns, entries) => {
     let changed = previousCalls !== agyCalls || previousMetrics !== grokMetrics || previousStatus !== status
+    // 原生历史位置可能在轮次结束后才补全，按落盘后的运行 ID 关联迟到计量。
+    if (capabilities?.agentHost && current && current.start !== log[turns[current.index].start]) {
+      current.start = log[turns[current.index].start]
+      changed = true
+    }
     const showDetails = capabilities?.agentHost || capabilities?.grok || capabilities?.antigravity
     const model = configOptions?.find(option => option.category === 'model')?.currentValue
     if (model && lastModel && model !== lastModel) {
