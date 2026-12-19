@@ -50,6 +50,26 @@ test('读图和生成图片仅凭成功回执定位文件，其他二进制与�
   assert.equal(card('generate_image', {}, saved, { status: 'failed' }).meta, undefined)
 })
 
+test('agy 失败或取消时首行给出实际原因，只移除回执开头的计时和执行器前缀', () => {
+  const header = 'Created At: 2026-12-19T04:17:26+08:00\r\nCompleted At: 2026-12-19T04:17:30+08:00\r\n'
+  const body = 'file does not exist\nCreated At: data'
+  const failed = card('read_file', { Path: 'a' }, header + 'Encountered error in step execution: ' + body, { status: 'failed' })
+  assert.equal(failed.error, true)
+  assert.equal(failed.output, body)
+  assert.equal(card('run_command', { CommandLine: 'pwd' }, header + 'Duration: 4s\nStep was canceled',
+    { status: 'cancelled' }).output, 'Step was canceled')
+  assert.equal(card('unknown', {}, 'Created At: data\n' + body, { status: 'failed' }).output, 'Created At: data\n' + body)
+})
+
+test('agy 的 MCP 以原始调用身份交给通用工具行，第三方同名命令不能派发为本地工具', () => {
+  const input = { ServerName: 'external', ToolName: 'bash', Arguments: { command: 'pwd' } }
+  const result = card('call_mcp_tool', input, 'ok', { title: 'bash' })
+  assert.equal(result.name, 'call_mcp_tool')
+  assert.deepEqual(result.args, input)
+  assert.equal(result.output, 'ok')
+  assert.equal(result.meta, undefined)
+})
+
 test('编辑优先原生差异，终端回执只还原明确的替换和新建，不伪造覆盖前的内容', () => {
   const input = { Path: 'a', Target: 'old', Replacement: 'new' }
   const receipt = 'Made 1 replacement in a starting at line 2 (+1/-1 lines).'

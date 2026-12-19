@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { build, transformSync } from 'esbuild'
 import { createAssistantText } from '../src/host/assistant-text.mjs'
 import { projectCodexTurns } from '../src/client/native-chat/events.js'
+import { createAcpEventProjector } from '../src/client/native-acp/events.js'
 import { fileAttachmentInput } from '../src/shared/file-attachments.js'
 import { openWorkspaceCache } from '../src/client/native-dsh/workspace-cache.js'
 import { createHarnessControllers } from '../src/client/native-dsh/harness-controllers.js'
@@ -30,7 +31,7 @@ const hook = registerHooks({
   resolve(specifier, context, next) {
     if (specifier === '@deepseek-ai/dsh-client-store') return { shortCircuit: true, url: storeModule }
     if (specifier === './live-watch.js' || specifier === '../live-watch.js') return { shortCircuit: true, url: liveWatchModule }
-    if (specifier === '../components/ToolRow.tsx') return { shortCircuit: true, url: 'data:text/javascript,export const ToolRow = null' }
+    if (specifier.endsWith('/components/ToolRow.tsx')) return { shortCircuit: true, url: 'data:text/javascript,export const ToolRow = null' }
     const source = {
       '@deepseek-ai/dsh-client-ui-primitives': `export const Button = null, DisclosureRow = null, IconApiOutlineMedium = null,
         IconChevronDownOutlineRegular = null, IconQuestionOutlineRegular = null, IconRefreshOutlineRegular = null,
@@ -38,6 +39,8 @@ const hook = registerHooks({
         InlineEditor = null, Modal = null, Tag = null, Toast = null, IconCheckOutlineRegular = null,
         IconChevronUpOutlineRegular = null, IconCloseOutlineRegular = null, FileTypeIcon = null, fileSizeText = null,
         IconEditOutlineRegular = null, IconQueueOutlineRegular = null, IconSendOutlineRegular = null,
+        IconApiOutlineRegular = null, IconBrowseOutlineRegular = null, IconCodeOutlineRegular = null,
+        IconSparkleRegular = null, IconSearchOutlineRegular = null, IconAgentsOutlineRegular = null, IconTerminalOutlineRegular = null,
         IconTrashOutlineRegular = null, Tooltip = null`,
       react: `export const createElement = (type, props, ...children) => ({ type, props, children }), cloneElement = null, isValidElement = null;
         export const useState = value => [value, () => {}], useCallback = fn => fn, useEffect = null, useId = null, useLayoutEffect = null,
@@ -69,6 +72,7 @@ const { installComposer } = await import('../src/client/native-dsh/composer.jsx'
 const { installNativeQuestions } = await import('../src/client/native-dsh/question-ui.jsx')
 const { AskQuestionRow } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/toolviews/ask-question-row.tsx')
 const { toolDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/tool.ts')
+const { installAntigravityToolRows } = await import('../src/client/native-acp/antigravity-tool-rows.jsx')
 const { installCodexMcpSettings } = await import('../src/client/native-dsh/codex-mcp-settings.jsx')
 const { SubagentReadOnlyComposer } = await import('@deepseek-ai/dsh-client-ui-subagent/src/client/SubagentReadOnlyComposer.tsx')
 const { zh: subagentCopy } = await import('@deepseek-ai/dsh-client-ui-subagent/src/client/locales.ts')
@@ -2338,6 +2342,73 @@ test('DSH 工具行在折叠时显示图片路径和请求的休眠时长，完�
   ])
   assert.equal(rows[0].filePath, '/repo/.runtime/zh-project.png')
   assert.equal(JSON.parse(rows[1].bodyRaw).durationMs, 30_000)
+})
+
+test('agy 折叠行展示实际工具和对象，保留参数、接收方、文件位置与原生错误', () => {
+  const native = () => null
+  const slots = ['read', 'send_message', 'job_output', 'job_kill'].map(key => ({ options: { key }, component: native, inject: () => ({}) }))
+  const labels = new Map()
+  installAntigravityToolRows({
+    effect: install => install(), on: () => () => {},
+    slots: { entries: () => slots, inject: (_, install) => install(),
+      register: (options, component) => slots.push({ options, component }) },
+    locale: { register: (name, copy) => labels.set(name, copy.zh),
+      bind: name => (key, values) => labels.get(name)[key].replace(/\{(\w+)\}/g, (_, field) => values[field]) },
+  })
+  const state = { acpCapabilities: { antigravity: true }, agyToolLabels: { parentId: 'root', jobs: { 'one/task-2': 'Build bundle' } } }
+  function row(name, rawInput, rawOutput, status = 'completed') {
+    const update = { sessionUpdate: 'tool_call', toolCallId: 'id', name, title: name, rawInput, rawOutput, status }
+    const project = createAcpEventProjector('custom', '/work', state.acpCapabilities)
+    const entries = project([{ kind: 'update', time: 1, update }], 0, 'running', new Map(), [])
+    let node
+    for (const { event } of entries) {
+      const match = toolDefinition.match(event)
+      if (match) node = match.role === 'start' ? toolDefinition.start({}, { event }) : toolDefinition.update({ state: node }, { event })
+    }
+    const block = node.root
+    return slots.find(slot => slot.options.key === block.name).component({
+      block, toolName: block.name, phase: block.kind ? 'result' : 'start', cwd: '/work',
+      t: key => key, useSession: select => select(state), useContextMenu: () => ({ getTriggerProps: () => ({}) }),
+    })
+  }
+  const mcp = { ServerName: 'nocturne-memory', ToolName: 'read_memory', Arguments: { uri: 'system://boot' } }
+  for (const status of ['in_progress', 'completed']) {
+    const { props } = row('call_mcp_tool', mcp, 'ok', status)
+    assert.equal(props.summary, 'read_memory · system://boot')
+    assert.deepEqual(JSON.parse(props.bodyRaw), mcp)
+  }
+  assert.equal(row('call_mcp_tool', { ...mcp, ToolName: 'search_files', Arguments: { sort: 'date', exactName: 'test.png' } }).props.summary,
+    'search_files · test.png')
+  assert.equal(row('call_mcp_tool', { ...mcp, ToolName: 'search_files', Arguments: { extensions: ['png', 'jpg'] } }).props.summary,
+    'search_files · png, jpg')
+  assert.equal(row('call_mcp_tool', { ...mcp, ToolName: 'bash', Arguments: { token: 'secret' } }).props.summary, 'bash · nocturne-memory')
+  assert.equal(row('call_mcp_tool', mcp, 'Encountered error in step execution: failed lookup', 'failed').props.errorSummary, 'failed lookup')
+  const job = { TaskId: 'one/task-2', Action: 'status' }
+  const task = row('manage_task', job, 'Task: one/task-2\nStatus: RUNNING\nLog: log')
+  assert.equal(task.props.summary, 'Build bundle · 运行中')
+  assert.equal(JSON.parse(task.props.bodyRaw).job_id, job.TaskId)
+  assert.equal(row('manage_task', job, 'Task: other\nStatus: RUNNING').props.summary, 'Build bundle')
+  assert.equal(row('manage_task', { ...job, Action: 'kill' }, 'Task "one/task-2" cancelled.').props.summary, 'Build bundle')
+  const message = row('send_message', { Recipient: 'root', Message: '第一行\n第二行' }, 'ok')
+  assert.equal(message.props.summary, '主代理 · 第一行')
+  assert.deepEqual(JSON.parse(message.props.bodyRaw), { target: 'root', message: '第一行\n第二行' })
+  const range = row('read_file', { Path: 'example' }, 'Showing lines 2-3 of 5\n2: a\n3: b')
+  const file = range.type(range.props)
+  assert.equal(file.props.summary, 'example')
+  assert.equal(file.props.summarySuffix, '2–3 行')
+  assert.equal(file.props.filePath, '/work/example')
+  assert.equal(file.props.filePathLine, 2)
+  const preview = 'Showing lines 2-47 of 100\n2: first\n<truncated 3000 bytes>\n47: last'
+  const partial = row('read_file', { Path: 'example' }, preview)
+  const truncated = partial.type(partial.props)
+  assert.equal(truncated.props.summarySuffix, '2–47 行')
+  assert.equal(truncated.props.filePathLine, 2)
+  assert.equal(truncated.props.read, null)
+  assert.equal(truncated.props.output, preview)
+  assert.equal(row('read_file', { Path: 'example' }, 'Showing lines 1-1 of 1\n1: a').type, native)
+  state.acpCapabilities = {}
+  assert.equal(row('send_message', { target: 'root', message: 'hi' }, 'ok').type, native)
+  assert.notEqual(row('call_mcp_tool', mcp, 'ok').props.summary, 'read_memory · system://boot')
 })
 
 test('DSH 基座用独立会话来源列出、打开、显示消息和发送', async t => {

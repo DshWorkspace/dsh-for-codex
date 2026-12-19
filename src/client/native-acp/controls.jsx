@@ -3,6 +3,7 @@ import { useRef, useState, useSyncExternalStore } from 'react'
 import { McpRequestCard, mcpInteractionLabels } from '../native-dsh/mcp-interaction.jsx'
 import { FileChangesRow, changeLabels } from '../native-dsh/turn-changes.jsx'
 import { acpChanges } from './content.js'
+import { installAntigravityToolRows } from './antigravity-tool-rows.jsx'
 import { optionChoices } from '../../shared/acp-presets.js'
 import { installAcpPermissionPicker } from './permissions.jsx'
 import { installAcpCommands } from './commands.jsx'
@@ -124,6 +125,7 @@ function ConfigControls({ acpSourceSession: session, t, useSession }) {
 /** 把 ACP 来源的原生选项和审批装到 DSH 现成的会话插槽。 */
 export function installAcpControls(ctx, ownsSession) {
   installAcpCommands(ctx, ownsSession)
+  installAntigravityToolRows(ctx)
   // 极简 Host 没有原生 DSH 模型和权限服务。全局预热读取空目录，各会话按来源查询真实选项。
   if (globalThis.__DSH_CODEX_WEB_MODE__?.standalone) {
     ctx.inject(['remote.models'], scope => scope.effect(() =>

@@ -272,6 +272,52 @@ test('agy 完整和简版历史还原同一组工具，截断的参数不会生�
   assert.deepEqual(await read(f.full, calls), compact)
 })
 
+test('agy 简版的换行截断标记不能成为可复制命令或真实差异，后台通知仍关联原调用', async t => {
+  const f = await terminal(t)
+  const cut = '"echo first\n<truncated 165 bytes>'
+  const command = { name: 'run_command', args: { CommandLine: cut, toolSummary: '"inspect"' } }
+  const literal = 'echo <truncated 165 bytes>'
+  const start = input(0, 'go') + step(1, 'PLANNER_RESPONSE', undefined, {
+    tool_calls: [command, command, { name: 'edit_file', args: { Path: '"a"', Target: '"old"', Replacement: cut } },
+      { name: 'run_command', args: { CommandLine: JSON.stringify(literal) } }],
+  }) + step(2, 'GENERIC', 'Command exited with code 0.') + background(3)
+    + step(4, 'GENERIC', 'Made 1 replacement in a starting at line 2 (+1/-1 lines).')
+    + step(5, 'GENERIC', 'Command exited with code 0.')
+  await writeFile(f.file, start)
+  const id = sessionId + '/task-3'
+  for (const finished of [false, true]) {
+    if (finished) await appendFile(f.file, notification(6, id, 'Task id "' + id + '" finished with result:\nDuration: 1s\nCommand exited with code 0.'))
+    await f.history.read(f.record, t.signal)
+    const { events } = meteredHistory(f.record.snapshot)
+    const calls = events.filter(row => row.event.type === 'tool/call').map(row => row.event.data)
+    assert.deepEqual(calls.map(call => call.name), ['run_command', 'run_command', 'edit', 'bash'])
+    for (const call of calls.slice(0, 2)) assert.equal(JSON.parse(call.arguments).CommandLine, cut)
+    assert.equal(JSON.parse(calls[3].arguments).command, literal)
+    const results = events.filter(row => row.event.type === 'tool/result').map(row => row.event.data)
+    assert.equal(results.length, 4)
+    assert.equal(results[1].message.toolCallId, calls[1].callId)
+    assert.equal(results[2].meta, undefined)
+    assert.equal(f.record.snapshot.acpManagement.tasks.length, finished ? 0 : 1)
+  }
+})
+
+test('agy 从启动回执和父会话记录关联工具摘要，任务结束仍可回看，历史改写后撤回', async t => {
+  const f = await terminal(t)
+  using db = new DatabaseSync(join(f.transport.antigravityHome, 'conversation_summaries.db'))
+  db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT)')
+  db.prepare('INSERT INTO conversation_summaries VALUES (?, ?)').run(sessionId, 'root')
+  const id = sessionId + '/task-2'
+  await writeFile(f.full, input(0, 'go') + step(1, 'PLANNER_RESPONSE', undefined, {
+    tool_calls: [{ name: 'run_command', args: { CommandLine: 'private command', toolSummary: 'Build bundle' } }],
+  }) + background(2) + notification(3, id, 'Task id "' + id + '" finished with result:\nDuration: 1s\nCommand exited with code 0.'))
+  await f.history.read(f.record, t.signal)
+  assert.deepEqual(f.record.snapshot.agyToolLabels, { parentId: 'root', jobs: { [id]: 'Build bundle' } })
+  db.exec('DELETE FROM conversation_summaries')
+  await writeFile(f.full, input(0, 'replacement'))
+  await f.history.read(f.record, t.signal)
+  assert.equal(f.record.snapshot.agyToolLabels, undefined)
+})
+
 test('agy 终端工具返回后保留未结束轮次，直到模型给出最终回复', { timeout: 5000 }, async t => {
   const f = await terminal(t)
   const project = createAcpEventProjector('agy', cwd)

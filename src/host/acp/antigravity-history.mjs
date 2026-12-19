@@ -50,17 +50,20 @@ function transcripts(home, sessionId) {
   return [join(logs, 'transcript_full.jsonl'), join(logs, 'transcript.jsonl')]
 }
 
-// IDLE 只描述当前推理循环。旧版摘要表可能没有 not_fully_idle，缺少该列时仍核对步数。
-function idleSummary(home, sessionId, stepCount, parent) {
+function sessionSummary(home, sessionId) {
   try {
     using db = new DatabaseSync(join(home, 'conversation_summaries.db'), { readOnly: true })
-    const row = db.prepare('SELECT * FROM conversation_summaries WHERE conversation_id = ?').get(sessionId)
-    if (!row || (parent ? row.parent_conversation_id !== parent : row.step_count !== stepCount)) return
-    if (row.not_fully_idle || row.status === 'CASCADE_RUN_STATUS_RUNNING') return false
-    if (row.status === 'CASCADE_RUN_STATUS_IDLE') return true
+    return db.prepare('SELECT * FROM conversation_summaries WHERE conversation_id = ?').get(sessionId)
   } catch {
     // 旧版没有摘要库或正在替换文件时，仍可按 transcript 的模型回复判断。
   }
+}
+
+// IDLE 只描述当前推理循环。旧版摘要表可能没有 not_fully_idle，缺少该列时仍核对步数。
+function idleSummary(row, stepCount, parent) {
+  if (!row || (parent ? row.parent_conversation_id !== parent : row.step_count !== stepCount)) return
+  if (row.not_fully_idle || row.status === 'CASCADE_RUN_STATUS_RUNNING') return false
+  if (row.status === 'CASCADE_RUN_STATUS_IDLE') return true
 }
 
 /** 先监听后读取。文件可能在首条输入之后才出现，父目录创建或替换时重新绑定。 */
@@ -150,10 +153,16 @@ function projectTool(row, state, sessionId, emit) {
   }
   const job = antigravityLaunch(sessionId, row, call)
   if (job) {
-    state.jobs.set(job.id, { ...job, input: state.input })
+    const label = job.kind === 'task' ? rawInput?.toolSummary : job.command
+    state.jobs.set(job.id, { ...job, input: state.input, label })
     if (job.kind === 'task') {
-      result.title = 'bash'
-      result.rawInput = { command: job.command, description: rawInput?.toolSummary || job.command, run_in_background: true }
+      if (call.agyTruncated?.includes('CommandLine')) {
+        // 保留后台配对标记，不把半截命令交给终端卡的复制操作。
+        result.rawInput = { ...rawInput, run_in_background: true }
+      } else {
+        result.title = 'bash'
+        result.rawInput = { command: job.command, description: label || job.command, run_in_background: true }
+      }
     }
   }
   if (job?.kind === 'child') result.rawOutput = { conversationId: job.id }
@@ -162,12 +171,15 @@ function projectTool(row, state, sessionId, emit) {
 }
 
 // 简版把每个参数分别编码成 JSON，连文件名也包含引号。截断的字段保留原文供检查。
-function compactArguments(args) {
+function compactArguments(update) {
+  const args = update.rawInput
   for (const [key, value] of Object.entries(args)) {
     if (typeof value !== 'string') continue
-    try { args[key] = JSON.parse(value) } catch { /* 旧记录的普通文本或不完整的 JSON。 */ }
+    try { args[key] = JSON.parse(value) } catch {
+      // 仅未闭合的简版参数会被 agy 追加标记。完整字符串可以恰好以相同的文本结尾。
+      if (/[ \n]<truncated \d+ bytes>$/.test(value)) (update.agyTruncated ??= []).push(key)
+    }
   }
-  return args
 }
 
 /** 只转换可展示的步骤。原生 USER_INPUT 的环境附录、系统提示和工具内嵌指令不作为用户消息。 */
@@ -235,8 +247,9 @@ function projectStep(row, state, entries, sessionId, compact) {
     calls.length = 0
     for (const [position, call] of (row.tool_calls ?? []).entries()) {
       const toolCallId = index + ':' + position
-      const rawInput = compact && call.args && typeof call.args === 'object' ? compactArguments(call.args) : call.args
+      const rawInput = call.args
       const update = { sessionUpdate: 'tool_call', toolCallId, title: call.name, rawInput, status: 'pending' }
+      if (compact && rawInput && typeof rawInput === 'object') compactArguments(update)
       const entry = emit(update)
       if (call.name === 'ask_question') entry.questions = antigravityQuestions(rawInput)
       calls.push(entry)
@@ -270,7 +283,7 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
   // 子智能体既可能主动发消息，也可能由服务代发 idle 通知。普通消息还须有同一父会话的空闲记录。
   let jobs = next.jobs
   for (const job of jobs.values()) {
-    if (job.kind !== 'child' || job.result || job.wake == null || !idleSummary(home, job.id, undefined, sessionId)) continue
+    if (job.kind !== 'child' || job.result || job.wake == null || !idleSummary(sessionSummary(home, job.id), undefined, sessionId)) continue
     if (jobs === next.jobs) jobs = new Map(jobs)
     jobs.set(job.id, { ...job, result: { status: 'completed' } })
   }
@@ -279,7 +292,9 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
   const outcome = next.awaitingReply && next.inputText && !next.cancelled
     ? antigravityOutcome(home, sessionId, { index: Number(next.input) - 1 }, [next.inputText]) : undefined
   const diagnostic = outcome?.step === next.stepCount ? outcome.diagnostic : next.diagnostic
-  const idle = !tasks.length && idleSummary(home, sessionId, next.stepCount)
+  const summary = sessionSummary(home, sessionId)
+  const idle = !tasks.length && idleSummary(summary, next.stepCount)
+  const parentId = summary?.parent_conversation_id || undefined
   const active = tasks.length || diagnostic?.kind === 'retry' || (diagnostic?.kind !== 'failure'
     && ((next.waking && !next.cancelled) || (idle == null ? next.awaitingReply : !idle)))
   const status = active ? 'running' : 'idle'
@@ -291,12 +306,15 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
   }
   const progress = active ? diagnostic ?? (tasks.length ? { kind: 'background' } : next.waking ? { kind: 'finishing' } : undefined) : undefined
   const ending = !active && end
-  if (next === previous && next.status === status && jobs === next.jobs
+  if (next === previous && next.status === status && jobs === next.jobs && parentId === next.toolLabels?.parentId
     && isDeepStrictEqual(progress, next.progress)
     && Boolean(ending) === (next.log !== openLog)
     && (!ending || ending.update.error === next.log.at(-1)?.update?.error)) return next
   const log = ending ? openLog.concat(ending) : openLog
-  return { ...next, jobs, tasks, status, log, openLog, progress }
+  // 管理和发信发生在启动之后，任务结束仍要能回看。只带显示名称，不附带命令和委派正文。
+  const toolLabels = parentId || jobs.size ? { parentId, jobs: Object.fromEntries(
+    [...jobs.values()].filter(job => typeof job.label === 'string' && job.label).map(job => [job.id, job.label])) } : undefined
+  return { ...next, jobs, tasks, status, log, openLog, progress, toolLabels }
 }
 
 /** agy 会原地重写已落盘步骤，即使 inode 不变且文件变长也不能只看尾行。

@@ -2,13 +2,8 @@ import { scopeTurnFile } from '../native-chat/file-links.js'
 import { commandOutput } from '../native-chat/tools.js'
 import { acpChanges } from './content.js'
 
-// 简版日志被截断的参数仍可供检查，但不能拿来定位文件、复制命令或还原差异。
-function complete(value) {
-  return typeof value === 'string' && !/ <truncated \d+ bytes>$/.test(value)
-}
-
 function present(value) {
-  return complete(value) && value.trim() !== ''
+  return typeof value === 'string' && value.trim() !== ''
 }
 
 // 回执只在开头携带计时及退出码。命令本身也能输出完全相同的文本。
@@ -42,9 +37,17 @@ function readFile(input, path, text) {
   const header = /^Showing lines (\d+)-(\d+) of (\d+)\n/.exec(text)
   if (!header) return card
   const [offset, last, totalLines] = header.slice(1).map(Number)
+  if (!Number.isSafeInteger(totalLines) || offset < 1 || last < offset || last > totalLines) return card
+  const range = offset === 1 && last === totalLines ? undefined : offset === last ? String(offset) : offset + '–' + last
   const body = text.slice(header[0].length).replace(/\n$/, '')
+  // 简版保留了真实起止行，但中间缺失的正文不能按连续行交给代码卡片。
+  if (/^<truncated \d+ bytes>$/m.test(body)) {
+    args.offset = offset
+    if (range) card.meta = { agyReadRange: range }
+    return card
+  }
   const rows = body.split('\n')
-  if (offset < 1 || last > totalLines || rows.length !== last - offset + 1) return card
+  if (rows.length !== last - offset + 1) return card
   const lines = []
   for (const row of rows) {
     const number = offset + lines.length
@@ -53,7 +56,7 @@ function readFile(input, path, text) {
     lines.push({ number, text: row.slice(prefix.length) })
   }
   args.offset = offset
-  card.meta = { path, offset, totalLines, lines }
+  card.meta = { path, offset, totalLines, lines, ...(range && { agyReadRange: range }) }
   card.output = '<path>' + path + '</path>\n<type>file</type>\n<content>\n' + body + '\n</content>'
   return card
 }
@@ -61,7 +64,7 @@ function readFile(input, path, text) {
 // 终端日志没有 ACP 的前后全文。只接受文件和替换次数都与参数匹配的成功回执。
 function appliedEdits(path, input, text) {
   const edits = input.Edits ?? [input]
-  if (!Array.isArray(edits) || !edits.length || !edits.every(edit => present(edit?.Target) && complete(edit.Replacement))) return
+  if (!Array.isArray(edits) || !edits.length || !edits.every(edit => present(edit?.Target) && typeof edit.Replacement === 'string')) return
   const single = /^Made 1 replacement in (.+) starting at line \d+ \([^)]+\)\.$/.exec(text)
   const batch = /^Applied (\d+) edits? \((\d+) replacements?\) in (.+) \([^)]+\)\.$/.exec(text)
   if (single) {
@@ -75,25 +78,43 @@ function mutation(name, input, path, call, cwd, text) {
   if (!changes.length && text) {
     let diffs
     if (name === 'edit') diffs = appliedEdits(path, input, text)
-    else if (text === 'Created file.' && !input.Overwrite && !input.Append && complete(input.Content)) {
+    else if (text === 'Created file.' && !input.Overwrite && !input.Append && typeof input.Content === 'string') {
       diffs = [{ path, oldText: null, newText: input.Content }]
     }
     if (diffs) changes.push({ path, diffs })
   }
   // 保留原参数大小写。DSH 会把 write.content 当成整文件新增，覆盖写缺旧内容时不能给出该字段。
-  const { Path, ...fields } = input
+  const { Path, ...fields } = call.rawInput ?? call.args
   return { name, args: { file_path: path, ...fields }, changes }
 }
 
 /** 仅用于握手已识别的 agy。在线 title 是给人看的命令或摘要，终端重放才用它保存工具名。 */
 export function antigravityTool(call, cwd, replay, output) {
-  const input = call.rawInput ?? call.args
-  if (!input) return
+  let input = call.rawInput ?? call.args
+  // 简版参数的截断由日志解码器确认。仅从派生卡片排除该字段，原始参数仍可检查。
+  if (call.agyTruncated) {
+    input = { ...input }
+    for (const key of call.agyTruncated) delete input[key]
+  }
   const done = call.status === 'completed'
-  const text = done && typeof output === 'string' ? output.replace(/\r\n/g, '\n')
-    .replace(/^(?:Created At: [^\n]+\nCompleted At: [^\n]+\n)?(?:Duration: [^\n]+\n)?/, '') : ''
+  const text = typeof output === 'string' ? output.replace(/\r\n/g, '\n') : ''
+  const receipt = text.replace(/^(?:Created At: [^\n]+\nCompleted At: [^\n]+\n)?(?:Duration: [\dhms. ]+\n)?/, '')
+  const card = input && toolCard(call, input, cwd, replay, done ? receipt : '', done)
+  // DSH 用错误回执的第一行做折叠摘要。保留后续详情，不能拿失败正文推断成功的差异或退出码。
+  if (call.status === 'failed' || call.status === 'cancelled') {
+    const error = receipt.replace(/^Encountered error in step execution: /, '')
+    if (error && error !== text) return { ...card, output: error }
+  }
+  return card
+}
+
+function toolCard(call, input, cwd, replay, text, done) {
   const name = call.name ?? (replay ? call.title : undefined)
   switch (name) {
+    case 'call_mcp_tool':
+      // 内层名称只用于显示。MCP 的 bash、edit 等不能派发到对应的本地工具插槽。
+      if (present(input.ToolName) && present(input.ServerName)) return { name, args: call.rawInput ?? call.args }
+      break
     case 'run_command':
       return shell(input, call.rawOutput, text, done)
     case 'read_file':
@@ -117,7 +138,11 @@ export function antigravityTool(call, cwd, replay, output) {
       if (input.Action === 'list') return { name: 'job_list', args: input,
         output: text === 'No background tasks are currently running.' ? '(no background jobs)' : undefined }
       if (!present(input.TaskId)) return
-      if (input.Action === 'status') return { name: 'job_output', args: { job_id: input.TaskId } }
+      if (input.Action === 'status') {
+        const [task, status] = text.split('\n', 2)
+        const running = task === 'Task: ' + input.TaskId && status === 'Status: RUNNING'
+        return { name: 'job_output', args: { job_id: input.TaskId }, ...(running && { meta: { agyTaskRunning: true } }) }
+      }
       if (input.Action === 'kill') return { name: 'job_kill', args: { job_id: input.TaskId } }
       break
     case 'invoke_subagent':
