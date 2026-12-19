@@ -71,7 +71,7 @@ export async function readThreadSummary(request, threadId) {
   const parentThreadId = subagentParentThreadId(result.thread)
   if (!parentThreadId) return result
   const archived = await readChildThreads(request, parentThreadId, true)
-  return archived.some(thread => thread.id === threadId)
+  return archived.some(thread => thread.id === result.thread.id)
     ? { ...result, thread: { ...result.thread, archived: true } }
     : result
 }

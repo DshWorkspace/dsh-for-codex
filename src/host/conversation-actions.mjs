@@ -1,5 +1,4 @@
 import { isAbsolute } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
 import { isJsonRequest, json, readJsonBody, requestSignal } from './json-route.mjs'
 import { CodexRpcError, withCodexReader } from './app-server.mjs'
 import { replaceUserInputText, userInputText } from '../shared/user-input.js'
@@ -10,7 +9,7 @@ import { readLatestTurn, readThreadTurns } from './live-history.mjs'
 import { updateModelSelection, validateModelDraft } from './models.mjs'
 import { threadModelOptions } from './model-preferences.mjs'
 import { addressableThread, createThreadSubmissionQueue, findThreadSubmission, readConversationQueue, resumeThread,
-  unarchiveForSubmission, waitForThreadActivity } from './thread-runtime.mjs'
+  unarchiveForSubmission, waitForSubmissionReceipt, waitForThreadActivity } from './thread-runtime.mjs'
 import { createThreadTitles } from './thread-titles.mjs'
 import { resolveInputSkills } from './skills.mjs'
 import { createQueuedSteers } from './queued-steers.mjs'
@@ -203,12 +202,8 @@ async function startQueued(request, threadId, fields, signal, permissions, sched
   } catch (error) {
     if (!(error instanceof CodexRpcError) || error.code !== -32600
       || !/active or pending turn|queued .*not found/.test(error.message)) throw error
-    const deadline = performance.now() + 750
-    do {
-      const claimed = await claimedTurn()
-      if (claimed) return started(claimed)
-      await delay(50, undefined, { signal })
-    } while (performance.now() < deadline)
+    const claimed = await waitForSubmissionReceipt(signal, claimedTurn)
+    if (claimed) return started(claimed)
     if ((await readConversationQueue(request, threadId)).some(item => item.id === target.id)) throw error
     throw conflict('queue-start-unknown', '待发消息已离开队列，暂无法确认是否开始。请检查会话。')
   }

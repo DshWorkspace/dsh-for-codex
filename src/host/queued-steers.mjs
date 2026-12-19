@@ -1,5 +1,6 @@
+import { iterateCodexPages } from './app-server.mjs'
 import { readThreadTurns } from './live-history.mjs'
-import { readConversationQueue } from './thread-runtime.mjs'
+import { canonicalThreadId, readConversationQueue } from './thread-runtime.mjs'
 
 /** Host 持有被原生队列取走的完整输入，寿命独立于 HTTP 和 SSE 请求。 */
 export function createQueuedSteers() {
@@ -7,18 +8,19 @@ export function createQueuedSteers() {
   const listeners = new Map()
 
   function notify(threadId, nativeChange) {
-    for (const wake of listeners.get(threadId) ?? []) wake(nativeChange)
+    for (const wake of listeners.get(canonicalThreadId(threadId)) ?? []) wake(nativeChange)
   }
 
   function done({ threadId, item }, nativeChange) {
-    const records = pending.get(threadId)
+    const key = canonicalThreadId(threadId)
+    const records = pending.get(key)
     records.delete(item.id)
-    if (!records.size) pending.delete(threadId)
+    if (!records.size) pending.delete(key)
     notify(threadId, nativeChange)
   }
 
   function entries(threadId) {
-    return [...(pending.get(threadId)?.values() ?? [])]
+    return [...(pending.get(canonicalThreadId(threadId))?.values() ?? [])]
   }
 
   function list(threadId) {
@@ -30,7 +32,7 @@ export function createQueuedSteers() {
       .map(record => [record, record.status]))
 
     function confirm(record, status, restored) {
-      if (pending.get(threadId)?.get(record.item.id) === record && record.status === status) {
+      if (pending.get(canonicalThreadId(threadId))?.get(record.item.id) === record && record.status === status) {
         done(record, { removedId: record.item.id, restored })
       }
       unsettled.delete(record)
@@ -43,12 +45,11 @@ export function createQueuedSteers() {
       if (restored) confirm(record, status, restored)
     }
 
-    let cursor
-    const seen = new Set()
-    while (unsettled.size && !seen.has(cursor)) {
-      seen.add(cursor)
-      const page = await readThreadTurns(request, { threadId, limit: 25, sortDirection: 'desc', itemsView: 'full',
-        ...(cursor != null && { cursor }) })
+    if (!unsettled.size) return
+    const pages = iterateCodexPages(cursor => readThreadTurns(request, {
+      threadId, limit: 25, sortDirection: 'desc', itemsView: 'full', ...(cursor != null && { cursor }),
+    }))
+    for await (const page of pages) {
       for (const turn of page.data) {
         for (const [record, status] of unsettled) {
           if (turn.items?.some(item => item.type === 'userMessage' && item.clientId === record.item.clientUserMessageId)) {
@@ -59,29 +60,30 @@ export function createQueuedSteers() {
           }
         }
       }
-      cursor = page.nextCursor
-      if (cursor == null) break
+      if (!unsettled.size) break
     }
   }
 
   function subscribe(threadId, wake) {
-    const callbacks = listeners.get(threadId) ?? new Set()
+    const key = canonicalThreadId(threadId)
+    const callbacks = listeners.get(key) ?? new Set()
     callbacks.add(wake)
-    listeners.set(threadId, callbacks)
+    listeners.set(key, callbacks)
     return () => {
       callbacks.delete(wake)
-      if (!callbacks.size) listeners.delete(threadId)
+      if (!callbacks.size) listeners.delete(key)
     }
   }
 
   return {
     list,
-    find: (threadId, id) => pending.get(threadId)?.get(id),
+    find: (threadId, id) => pending.get(canonicalThreadId(threadId))?.get(id),
     begin(threadId, item, expectedTurnId) {
       const record = { threadId, item, expectedTurnId, status: 'steering' }
-      const records = pending.get(threadId) ?? new Map()
+      const key = canonicalThreadId(threadId)
+      const records = pending.get(key) ?? new Map()
       records.set(item.id, record)
-      pending.set(threadId, records)
+      pending.set(key, records)
       notify(threadId)
       return record
     },

@@ -1,6 +1,7 @@
 import { serializeTaskResult } from '../src/host/codex-task-read.mjs'
 import { createTask } from '../src/host/codex-task-write.mjs'
 import { createThreadSubmissionQueue } from '../src/host/thread-runtime.mjs'
+import { createQueuedSteers } from '../src/host/queued-steers.mjs'
 import assert from 'node:assert/strict'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -37,6 +38,29 @@ test('同一线程的不同 UUID 写法共享提交顺序，独立线程不受�
   gate.resolve()
   await Promise.all([assert.rejects(first, /failed/), next, last])
   assert.deepEqual(order, ['other', 'first', 'second', 'third'])
+})
+
+test('插话跟踪按同一 UUID 通知并跨页核对，确认后不再读更早的历史', async () => {
+  const steers = createQueuedSteers()
+  const item = { id: 'item', clientUserMessageId: 'msg' }
+  const changes = []
+  const release = steers.subscribe(targetId, change => changes.push(change))
+  const record = steers.begin(targetId.toUpperCase(), item, 'original')
+  steers.setStatus(record, 'unconfirmed')
+  assert.equal(steers.find(targetId, item.id), record)
+  assert.deepEqual(steers.list(callerId), [])
+  const pages = []
+  await steers.match(async (method, { cursor, threadId }) => {
+    assert.equal(method, 'thread/turns/list')
+    assert.equal(threadId, targetId)
+    pages.push(cursor)
+    return cursor ? { data: [completed('original', [{ type: 'userMessage', clientId: 'msg' }])], nextCursor: 'older' }
+      : { data: [completed('newer', [])], nextCursor: 'original' }
+  }, targetId, [])
+  release()
+  assert.deepEqual(pages, [undefined, 'original'])
+  assert.deepEqual(steers.list(targetId.toUpperCase()), [])
+  assert.equal(changes.at(-1).removedId, item.id)
 })
 
 test('标准输入输出注册九项原生任务工具，列表保留原生顺序和归档游标', { timeout: 8_000 }, async t => {

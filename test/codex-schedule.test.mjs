@@ -114,6 +114,15 @@ test('归档会话不能启用计划或接收消息', async () => {
   assert.equal(calls.includes('thread/queue/add'), false)
 })
 
+test('冷会话只由归档目录报告状态时，其他 UUID 写法也不能启用计划', async () => {
+  const delivery = createScheduleDelivery(undefined, signal, (_, run) => run(async method => {
+    if (method === 'thread/read') return { thread: { id: threadId, status: { type: 'notLoaded' } } }
+    assert.equal(method, 'thread/list')
+    return { data: [{ id: threadId }] }
+  }))
+  await assert.rejects(delivery.validate(threadId.toUpperCase()), /已归档/)
+})
+
 test('Host 拒绝绕过界面选择还未保存的原生空白草稿', async () => {
   const { calls, delivery } = fixture({ blank: true })
   await assert.rejects(delivery.validate(threadId), /空白草稿/)

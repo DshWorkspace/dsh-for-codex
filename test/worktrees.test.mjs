@@ -192,17 +192,18 @@ test('子目录项目切换时沿用各工作树中相同的项目路径', async
 
 
 test('原生空草稿创建工作树会话时断线，重试沿用首发身份且不重复创建', async t => {
+  const draft = randomUUID()
   const { repo, existing, conversation, calls } = await fixture(t, {
-    'thread/read': () => ({ thread: { id: 'draft', cwd: repo, projectId: 'project', historyMode: 'paginated', status: idle } }),
+    'thread/read': () => ({ thread: { id: draft, cwd: repo, projectId: 'project', historyMode: 'paginated', status: idle } }),
     'thread/queue/list': () => ({ data: [] }),
     'thread/turns/list': () => ({ error: { code: -32600, message: 'thread/turns/list is unavailable before first user message' } }),
     'thread/start': () => 'disconnect',
   })
   const id = randomUUID()
   const fields = { action: 'prompt', mode: 'queue', input: [{ type: 'text', text: 'one' }],
-    threadId: 'draft', clientUserMessageId: id, worktree: { kind: 'existing', path: existing, id } }
+    threadId: draft, clientUserMessageId: id, worktree: { kind: 'existing', path: existing, id } }
   assert.ok(!(await post(conversation, fields)).ok)
-  const retry = await post(conversation, fields)
+  const retry = await post(conversation, { ...fields, threadId: draft.toUpperCase().replaceAll('-', '') })
   assert.equal(calls.filter(call => call.method === 'thread/start').length, 1)
   assert.equal(retry.status, 409)
   assert.equal((await retry.json()).reason, 'worktree-delivery-unconfirmed')

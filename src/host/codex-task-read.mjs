@@ -1,8 +1,9 @@
-import { addAbortListener, EventEmitter, once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { CodexRpcError, openCodexReader } from './app-server.mjs'
 import { codexTaskToolsServerName } from './codex-task-tools-config.mjs'
 import { readThreadTurns } from './live-history.mjs'
 import { canonicalThreadId } from './thread-runtime.mjs'
+import { waitForRead } from '../shared/wait-for-read.js'
 import { externalWebUrl } from '../shared/external-url.js'
 
 const defaultOutputChars = 2000
@@ -239,13 +240,7 @@ async function snapshotTask(request, target) {
 function deadlineRequest(request, signal) {
   return async (method, params) => {
     signal.throwIfAborted()
-    const { promise, reject } = Promise.withResolvers()
-    const listener = addAbortListener(signal, () => reject(signal.reason))
-    try {
-      return await Promise.race([request(method, params), promise])
-    } finally {
-      listener[Symbol.dispose]()
-    }
+    return waitForRead(request(method, params), signal)
   }
 }
 

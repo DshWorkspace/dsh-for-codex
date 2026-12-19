@@ -1,11 +1,10 @@
 import { createHash } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
-import { setTimeout as delay } from 'node:timers/promises'
 import { CodexRpcError, withCodexReader } from './app-server.mjs'
 import { threadTaskToolsConfig } from './codex-task-tools-config.mjs'
 import { resolveWorktreeCwd, validateWorktreeSelection, worktreeConflict } from './git-worktrees.mjs'
-import { addressableThread, readConversationQueue } from './thread-runtime.mjs'
+import { addressableThread, canonicalThreadId, readConversationQueue, waitForSubmissionReceipt } from './thread-runtime.mjs'
 import { readLatestTurn } from './live-history.mjs'
 import { isLocalSessionId } from '../shared/local-session.js'
 import { validateModelDraft } from './models.mjs'
@@ -23,16 +22,6 @@ function digest(value) {
 
 export function explicitlyRejected(error) {
   return error instanceof CodexRpcError && [-32600, -32601, -32602].includes(error.code)
-}
-
-/** 原生可能在确认入队与历史落盘之间暂时查不到回执。 */
-async function waitForFirstReceipt(signal, read) {
-  const deadline = performance.now() + 750
-  do {
-    const result = await read()
-    if (result) return result
-    await delay(50, undefined, { signal })
-  } while (performance.now() < deadline)
 }
 
 function receiptOf({ goal, turn, reviewThreadId, queuedSubmission, queuedForLater, permission, planMode }) {
@@ -124,7 +113,7 @@ export function createFirstSubmission(socketPath, submit, permissions, openProje
     if (nativeDraft && worktree?.id !== clientUserMessageId) throw invalid('工作树会话需要通过新会话的首条消息启动。')
     const target = digest([cwd, projectId, worktree, modelDraft?.provider, permissionDraft])
     const fingerprint = digest([action, input, planMode, modelDraft?.model, modelDraft?.reasoningEffort, target])
-    const key = JSON.stringify([threadId, clientUserMessageId])
+    const key = JSON.stringify([canonicalThreadId(threadId), clientUserMessageId])
     return submit(threadId, async () => {
       signal.throwIfAborted()
       let attempt = attempts.get(key)
@@ -151,7 +140,7 @@ export function createFirstSubmission(socketPath, submit, permissions, openProje
         if (recovering) {
           // 原生队列不会按客户端 ID 去重。回执不明确时只查询原生记录。
           const result = await withCodexReader(socketPath, signal, rpc =>
-            waitForFirstReceipt(signal, () => recover(rpc, attempt.thread, clientUserMessageId)))
+            waitForSubmissionReceipt(signal, () => recover(rpc, attempt.thread, clientUserMessageId)))
           if (result) return await finish(result)
           throw new Error('原生记录暂未确认此次提交。')
         }

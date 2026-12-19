@@ -44,7 +44,8 @@ export async function isArchived(request, threadId) {
   const { data } = await request('thread/list', {
     archived: true, includedThreadIds: [threadId], modelProviders: [], limit: 1, sourceKinds: catalogSourceKinds,
   })
-  return data.some(thread => thread.id === threadId)
+  const key = canonicalThreadId(threadId)
+  return data.some(thread => canonicalThreadId(thread.id) === key)
 }
 
 /** 用户提交时才取消归档。thread/read 的 notLoaded 同样适用于未归档的冷会话。 */
@@ -75,6 +76,16 @@ export async function resumeThread(request, thread, onResume, settings) {
   })
   onResume?.(thread.id, resumed)
   return resumed.thread
+}
+
+/** 原生可能在确认入队与历史落盘之间暂时查不到回执。 */
+export async function waitForSubmissionReceipt(signal, read) {
+  const deadline = performance.now() + 750
+  do {
+    const result = await read()
+    if (result) return result
+    await delay(50, undefined, { signal })
+  } while (performance.now() < deadline)
 }
 
 /** 原生接纳提交时可能还未发布活动状态。确认这段空闲期之前不要释放刚建立的订阅。 */
