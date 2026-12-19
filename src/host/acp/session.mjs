@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { methods } from '@agentclientprotocol/sdk'
 import { AcpHostError, publicAcpError } from './errors.mjs'
-import { acpCommands, sessionOptions } from './extensions.mjs'
+import { acpCommands, grokSessionModels, sessionOptions, setSessionOption } from './extensions.mjs'
 import { grokApproval, requestGrokApproval } from './grok-approval.mjs'
 import { cancelledInteraction, PendingInteractions } from './interactions.mjs'
 import { antigravityQuestions, restoreAntigravityAnswers } from './antigravity-questions.mjs'
@@ -201,6 +201,17 @@ export class AcpSession {
     this.#ready(response, capabilities)
   }
 
+  // 正常关闭和连接异常都要撤销连接提供的操作，历史和提交回执由会话继续持有。
+  #releaseTransport() {
+    this.#native?.close()
+    this.#native = undefined
+    this.transport = this.#agyHome = undefined
+    this.#requestedApproval = undefined
+    this.#commands = undefined
+    this.#configOptions = []
+    this.#configRevision++
+  }
+
   /** 对端确认关闭后回到可只读重放状态。保留最近历史及提交回执，避免重连重复投递。 */
   detach(transport, archived = false) {
     if (this.transport !== transport) return
@@ -208,14 +219,8 @@ export class AcpSession {
       this.#queue.paused = true
       this.cancelPermissions(false)
     }
-    this.#native?.close()
-    this.#native = undefined
-    this.transport = this.#agyHome = undefined
-    this.#requestedApproval = undefined
+    this.#releaseTransport()
     this.#status = archived ? 'idle' : 'opening'
-    this.#commands = undefined
-    this.#configOptions = []
-    this.#configRevision++
     this.#publish()
   }
 
@@ -450,19 +455,9 @@ export class AcpSession {
 
   modelsChanged(models) {
     if (!models?.availableModels) return
-    // Grok 的目录广播携带进程默认值，不能覆盖各会话已选的模型和推理档位。
-    const current = this.#configOptions.find(item => item.category === 'model')
-    const effort = this.#configOptions.find(item => item.category === 'thought_level')
-    const updated = { ...models, currentModelId: current?.currentValue ?? models.currentModelId }
-    const fallback = sessionOptions({ models: updated }, { grok: true }).filter(option => option.category !== 'mode')
-    for (const option of fallback) {
-      const previous = option.category === 'model' ? current : effort
-      if (!previous) continue
-      option.id = previous.id
-      if (optionChoices(option).some(item => item.value === previous.currentValue)) option.currentValue = previous.currentValue
-    }
-    this.capabilities = { ...this.capabilities, models: fallback }
-    this.#configOptions = this.#configOptions.filter(option => !['model', 'thought_level'].includes(option.category)).concat(fallback)
+    const updated = grokSessionModels(models, this.#configOptions)
+    this.capabilities = { ...this.capabilities, models: updated }
+    this.#configOptions = this.#configOptions.filter(option => !['model', 'thought_level'].includes(option.category)).concat(updated)
     this.#configRevision++
     this.#publish()
   }
@@ -532,14 +527,9 @@ export class AcpSession {
   }
 
   #unavailable(message) {
-    this.#native?.close()
-    this.#native = undefined
-    this.transport = this.#agyHome = undefined
-    this.#requestedApproval = undefined
+    this.#releaseTransport()
     this.#queue.paused = true
     this.#queue.native = []
-    this.#commands = undefined
-    this.#configOptions = []
     this.#status = 'unavailable'
     this.#error = message
     if (this.#running) {
@@ -817,23 +807,8 @@ export class AcpSession {
     }
     const option = this.#configOptions.find(option => option.id === configId)
     if (!option) throw new AcpHostError('Agent 未提供此配置项。', 400)
-    if (option.type === 'boolean' ? typeof value !== 'boolean' : typeof value !== 'string') {
-      throw new AcpHostError('ACP 配置值类型不符。', 400)
-    }
-    if (option.permissionAgent && !optionChoices(option).some(item => item.value === value)) {
-      throw new AcpHostError('此会话没有对应的权限选项。', 409)
-    }
-    if (this.capabilities.grok && ['model', 'thought_level'].includes(option.category)
-      && !optionChoices(option).some(item => item.value === value)) {
-      throw new AcpHostError('此 Grok 会话没有对应的模型或推理档位。', 409)
-    }
     const revision = this.#configRevision
-    const { sessionId } = this.info
-    const method = option.method ?? methods.agent.session.setConfigOption
-    const params = method === 'session/set_mode' ? { sessionId, modeId: value }
-      : method === 'session/set_model' ? { sessionId, modelId: value }
-        : { sessionId, configId, value, ...(option.type === 'boolean' ? { type: 'boolean' } : this.capabilities.v2 && { type: 'id' }) }
-    const response = await transport.agent.request(method, params)
+    const response = await setSessionOption(transport, this.info.sessionId, this.capabilities, option, value)
     if (this.transport === transport && this.#configRevision === revision) {
       if (!response?.configOptions && option.category === 'model') this.#clearPreviousEffort(value)
       this.#configOptions = response?.configOptions ? sessionOptions(response, this.capabilities, this.#configOptions)

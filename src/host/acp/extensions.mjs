@@ -1,3 +1,4 @@
+import { methods } from '@agentclientprotocol/sdk'
 import { AcpHostError } from './errors.mjs'
 import { optionChoices } from '../../shared/acp-presets.js'
 
@@ -37,6 +38,19 @@ function modelOptions(models, grok) {
     options: meta.reasoningEfforts.map(({ id, value, label, description }) => ({ value: id ?? value, name: label ?? id, description })),
   })
   return result
+}
+
+/** Grok 目录广播携带进程默认值。按会话的原生模型刷新可选档位，保留已有的配置 ID 和选择。 */
+export function grokSessionModels(models, options) {
+  const current = options.find(item => item.category === 'model')
+  const updated = modelOptions({ ...models, currentModelId: current?.currentValue ?? models.currentModelId }, true)
+  for (const option of updated) {
+    const previous = options.find(item => item.category === option.category)
+    if (!previous) continue
+    option.id = previous.id
+    if (optionChoices(option).some(item => item.value === previous.currentValue)) option.currentValue = previous.currentValue
+  }
+  return updated
 }
 
 /** 两代握手统一为 DSH 实际使用的能力。顶层元数据可能包含用户、主机和 MCP 配置，不整体下发。 */
@@ -124,6 +138,22 @@ export function sessionOptions(response, caps, previous = []) {
     return options.filter(item => item.category !== 'thought_level')
   }
   return options
+}
+
+/** 使用 sessionOptions 已核对的选项选择写入方法，保持 v1、v2 和旧模式的参数格式。 */
+export function setSessionOption(transport, sessionId, caps, option, value) {
+  if (option.type === 'boolean' ? typeof value !== 'boolean' : typeof value !== 'string') {
+    throw new AcpHostError('ACP 配置值类型不符。', 400)
+  }
+  const grokModel = caps.grok && ['model', 'thought_level'].includes(option.category)
+  if ((option.permissionAgent || grokModel) && !optionChoices(option).some(item => item.value === value)) {
+    throw new AcpHostError(option.permissionAgent ? '此会话没有对应的权限选项。' : '此 Grok 会话没有对应的模型或推理档位。', 409)
+  }
+  const method = option.method ?? methods.agent.session.setConfigOption
+  const params = method === 'session/set_mode' ? { sessionId, modeId: value }
+    : method === 'session/set_model' ? { sessionId, modelId: value }
+      : { sessionId, configId: option.id, value, ...(option.type === 'boolean' ? { type: 'boolean' } : caps.v2 && { type: 'id' }) }
+  return transport.agent.request(method, params)
 }
 
 /** 扩展方法只在对应 Host 操作中选择，未向网页开放任意 JSON-RPC 调用。 */

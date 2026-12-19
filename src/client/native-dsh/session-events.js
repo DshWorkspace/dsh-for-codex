@@ -556,6 +556,13 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     return queue
   }
 
+  // 只有当前连接能响应实时请求。已落盘的异步问答仍由历史和队列投影维护。
+  function clearLiveInteractions() {
+    liveQuestions = []
+    codexApprovals.set([])
+    codexMcpRequests.set([])
+  }
+
   function publishQuestions() {
     const canAcceptDirectInput = allowsDirectInput(state.getSnapshot())
     const turnId = rows.at(-1)?.id
@@ -714,11 +721,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
         planRevisionAtConnect = state.getSnapshot().planRevision
         goalRevisionAtConnect = state.getSnapshot().goalRevision
       }
-      if (mode === 'disconnected') {
-        liveQuestions = []
-        codexApprovals.set([])
-        codexMcpRequests.set([])
-      }
+      if (mode === 'disconnected') clearLiveInteractions()
       publishState({ mode, reconnecting: mode === 'disconnected' ? true : undefined })
       if (mode !== 'disconnected' || opened || triedFallback) return
       triedFallback = true
@@ -875,7 +878,6 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     publishOlderInView(() => {
       publish()
       publishState()
-      publishQuestions()
     }, manual)
   }
 
@@ -1015,9 +1017,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     triedFallback = false
     if (!selected) {
       void enqueue(clearPreviews)
-      liveQuestions = []
-      codexApprovals.set([])
-      codexMcpRequests.set([])
+      clearLiveInteractions()
     }
     if (!nextWatch) {
       publishState({ mode: 'disconnected', reconnecting: false })

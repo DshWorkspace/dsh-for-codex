@@ -1767,7 +1767,7 @@ test('归档会话接收队列投影时保留会话和目录的归档状态', as
   assert.deepEqual(store.getSnapshot().threads[0], thread)
 })
 
-test('快速切走再返回会话时，已排入队列的旧审批不会出现在新连接', async t => {
+test('切换会话与断线都撤下实时交互，已排入队列的旧审批不会出现在新连接', async t => {
   const source = mockTransport(t)
   const thread = { id: 'thread' }
   const catalog = { store: createSnapshotStore({ selected: thread }) }
@@ -1776,13 +1776,20 @@ test('快速切走再返回会话时，已排入队列的旧审批不会出现�
   const history = createCodexHistory({ effect(install) { disposers.push(install()) } }, thread, catalog)
   await Promise.resolve()
   const approvals = history.session.projections.faceOf('codexApprovals')
+  const questions = history.session.projections.faceOf('codexQuestions')
+  const mcp = history.session.projections.faceOf('codexMcpRequests')
   const first = source()
-  const emit = (from, key) => from.onmessage({ data: JSON.stringify({ type: 'approvals', requests: [{ key }] }) })
+  const emit = (from, type, request) => from.onmessage({ data: JSON.stringify({ type, requests: [request] }) })
+  async function show(from, key) {
+    await emit(from, 'approvals', { key })
+    await emit(from, 'questions', { key, itemId: key, questions: [{ id: key, question: '继续吗？' }] })
+    await emit(from, 'mcp-requests', { key })
+    for (const store of [approvals, questions, mcp]) assert.equal(store.getSnapshot()[0].key, key)
+  }
   assert.equal(first.options.questions, true)
-  await emit(first, 'shown')
-  assert.deepEqual(approvals.getSnapshot(), [{ key: 'shown' }])
+  await show(first, 'shown')
 
-  const stale = emit(first, 'stale')
+  const stale = emit(first, 'approvals', { key: 'stale' })
   catalog.store.set({ selected: { id: 'different' } })
   const passive = source()
   assert.equal(first.closed, true)
@@ -1790,10 +1797,12 @@ test('快速切走再返回会话时，已排入队列的旧审批不会出现�
   catalog.store.set({ selected: thread })
   assert.equal(passive.closed, true)
   await stale
-  assert.deepEqual(approvals.getSnapshot(), [])
+  for (const store of [approvals, questions, mcp]) assert.deepEqual(store.getSnapshot(), [])
 
-  await emit(source(), 'current')
-  assert.deepEqual(approvals.getSnapshot(), [{ key: 'current' }])
+  await show(source(), 'current')
+  await source().onmessage({ data: JSON.stringify({ type: 'snapshot', page: { data: [] }, mode: 'live', status: { type: 'idle' } }) })
+  await source().onerror()
+  for (const store of [approvals, questions, mcp]) assert.deepEqual(store.getSnapshot(), [])
 })
 
 test('异步问答随当前轮次的原生条目弹出，即使没有等待状态或后面还有回复', async t => {
