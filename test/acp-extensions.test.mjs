@@ -3,6 +3,7 @@ import test from 'node:test'
 import { setImmediate as nextTick } from 'node:timers/promises'
 import { acpCapabilities, grokRequest, sessionOptions } from '../src/host/acp/extensions.mjs'
 import { AcpSession } from '../src/host/acp/session.mjs'
+import { sessionStream } from '../src/host/acp/session-stream.mjs'
 import { projectAcpEvents } from '../src/client/native-acp/events.js'
 import { acpProjections } from '../src/client/native-acp/projections.js'
 import { acpQuotaWindows } from '../src/host/subscription-quota-providers.mjs'
@@ -379,6 +380,58 @@ test('插话回执到达前换成排队重试，同一请求只投递一次，�
   record.update({ sessionUpdate: 'state_update', state: 'idle' })
   assert.deepEqual(calls, [['session/prompt', '开始'], ['_session/steering', '补充']])
   assert.equal(record.snapshot.log.filter(entry => entry.requestId === 'follow').length, 1)
+})
+
+test('原轮次结束后才收到插话成功回执，旧订阅和重放都只在原轮显示一次', async t => {
+  for (const caps of [{ grok: true }, { steering: true }]) {
+    const steering = Promise.withResolvers()
+    const record = openSession(caps, method => method === 'session/prompt' ? new Promise(() => {}) : steering.promise)
+    await record.prompt('original', message('开始'))
+    const content = message('补充')
+    if (!caps.grok) await record.prompt('follow', content)
+    const pending = caps.grok ? record.prompt('follow', content, 'steer') : record.changeQueue('follow', { kind: 'steer' })
+    if (caps.grok) record.update({ sessionUpdate: 'interjection', interjectionId: 'follow', text: '补充' })
+    await record.prompt('next', message('下一轮'), 'scheduled')
+    record.update({ sessionUpdate: 'state_update', state: 'idle' })
+    const reader = sessionStream(record, t.signal, () => {}, true).body.getReader()
+    const read = async () => JSON.parse(new TextDecoder().decode((await reader.read()).value).split('data: ')[1])
+    const initial = await read()
+    assert.equal(initial.log.at(-1).requestId, 'next')
+    steering.resolve({ outcome: 'accepted' })
+    await pending
+    const corrected = await read()
+    await reader.cancel()
+    // 插入点在已交付前缀内，不能将修订当成下一轮的新消息追加。
+    assert.equal(corrected.baseRevision, undefined)
+    for (const log of [corrected.log, record.snapshot.log]) {
+      const events = projectAcpEvents(log, 'running', 'test').map(row => row.event)
+      assert.deepEqual(events.flatMap(({ type, data }) => type === 'turn/end' ? ['结束']
+        : type === 'user/message' ? [data.content[0].text] : []), ['开始', '补充', '结束', '下一轮'])
+      assert.equal(log.filter(item => item.requestId === 'follow').length, 1)
+    }
+    record.update({ sessionUpdate: 'agent_message_chunk', content: message('完成')[0] })
+    record.update({ sessionUpdate: 'state_update', state: 'idle' })
+    assert.equal(record.scheduledResult('next'), 'done')
+  }
+})
+
+test('同一位置发起的多条插话晚于结算时仍按回执顺序显示，重放替换后不插回旧内容', async () => {
+  const replies = new Map(['a', 'b', 'c'].map(id => [id, Promise.withResolvers()]))
+  const record = openSession({ steering: true }, (method, { prompt }) =>
+    method === '_session/steering' ? replies.get(prompt[0].text).promise : new Promise(() => {}))
+  await record.prompt('first', message('开始'))
+  const sends = [...replies.keys()].map(id => record.prompt(id, message(id), 'steer'))
+  record.update({ sessionUpdate: 'state_update', state: 'idle' })
+  for (const id of ['a', 'b']) {
+    replies.get(id).resolve({ outcome: 'accepted' })
+    await sends.shift()
+  }
+  assert.deepEqual(record.snapshot.log.filter(entry => entry.kind === 'steer').map(entry => entry.requestId), ['a', 'b'])
+  record.applyHistory(record.transport, [])
+  replies.get('c').resolve({ outcome: 'accepted' })
+  await sends[0]
+  assert.deepEqual(record.snapshot.log, [])
+  assert.ok(record.receipt('c', message('c')))
 })
 
 test('原轮次结束后插话失败，观察者能看到恢复到暂停队列的条目', async () => {

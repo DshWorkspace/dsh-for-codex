@@ -649,6 +649,8 @@ export class AcpSession {
     const running = this.#running
     if (!running || running.cancelling) throw new AcpHostError('当前轮次无法接收插话。', 409)
     const transport = this.transport
+    const previous = this.#log.at(-1)
+    const time = Date.now()
     // agy 允许原请求在插话抵达时先返回，也可能先回复插话。两者都属于原轮次。
     running.agy?.send(entry.content)
     const sending = sendAcpPrompt(this, entry, true)
@@ -656,7 +658,18 @@ export class AcpSession {
       void sending.then(result => running.agy.reply(result), error => running.agy.reply(turnFailure(error)))
     } else await sending
     transport.signal.throwIfAborted()
-    this.#appendTurnActivity({ kind: 'steer', ...entry })
+    if (running === this.#running) this.#appendTurnActivity({ kind: 'steer', ...entry })
+    else {
+      // 成功回执可能晚于下一轮。按发起时的条目定位，已被重放替换的历史以原生内容为准。
+      const index = this.#log.lastIndexOf(previous)
+      if (index < 0) return
+      let position = index + 1
+      while (this.#log[position]?.kind === 'steer') position++
+      this.#log = this.#log.toSpliced(position, 0, { kind: 'steer', ...entry, time })
+      if (this.#running?.start >= position) this.#running.start++
+      // 日志替换使原轮结算时尚未完成的计时读取失效。
+      this.#readGrokTimings(transport)
+    }
     this.#publish()
   }
 
