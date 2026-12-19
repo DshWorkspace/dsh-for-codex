@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { open, readFile } from 'node:fs/promises'
+import { open } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -87,12 +87,20 @@ export function watchAntigravity(home, sessionId, refresh, signal) {
   }
   let transcriptChanged = false
   let databaseChanged = false
+  let nextTranscriptRead = 0
   function schedule(changed = true, database = false) {
     if (signal.aborted) return
+    // 仅摘要或步骤库变更不需要校验日志。正文也有变化时，共用下一次完整校验。
+    if (changed && !transcriptChanged && timer) {
+      clearTimeout(timer)
+      timer = undefined
+    }
     transcriptChanged ||= changed
     databaseChanged ||= database
     dirty = true
     if (timer || reading) return
+    // 首次仍按 50 ms 合批，连续写入时每秒至多核对四次旧前缀。新通知不推迟已定的读取。
+    const delay = transcriptChanged ? Math.max(50, nextTranscriptRead - performance.now()) : 50
     timer = setTimeout(async () => {
       timer = undefined
       reading = true
@@ -100,12 +108,15 @@ export function watchAntigravity(home, sessionId, refresh, signal) {
       const changed = transcriptChanged
       const database = databaseChanged
       transcriptChanged = databaseChanged = false
-      if (changed) bind()
+      if (changed) {
+        nextTranscriptRead = performance.now() + 250
+        bind()
+      }
       // 在途读取可能已取到旧文件的末尾。收到后续通知时再补读一次。
       try { await refresh(changed, database) } catch { /* 保留上次完整快照，下一次通知继续。 */ }
       reading = false
       if (dirty) schedule(false)
-    }, 50)
+    }, delay)
   }
   bind()
   // 停止或中断时可能只有摘要落盘。共享库的写入不触发正文重读。
@@ -250,7 +261,10 @@ function projectStep(row, state, entries, sessionId, compact) {
       const toolCallId = index + ':' + position
       const rawInput = call.args
       const update = { sessionUpdate: 'tool_call', toolCallId, title: call.name, rawInput, status: 'pending' }
-      if (compact && rawInput && typeof rawInput === 'object') compactArguments(update)
+      if (rawInput && typeof rawInput === 'object') {
+        state.compactArgs = compact
+        if (compact) compactArguments(update)
+      }
       const entry = emit(update)
       if (call.name === 'ask_question') entry.questions = antigravityQuestions(rawInput)
       calls.push(entry)
@@ -323,42 +337,74 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
 /** agy 会原地重写已落盘步骤，即使 inode 不变且文件变长也不能只看尾行。
  * 校验已提交字节的摘要后只解析新增完整行，沿用旧条目对象以便订阅只发送增量。 */
 async function readAntigravitySteps(home, sessionId, previous, signal) {
-  let data
-  let compact = false
-  for (const path of transcripts(home, sessionId)) {
-    data = await readFile(path, { signal }).catch(error => {
+  for (const [index, path] of transcripts(home, sessionId).entries()) {
+    signal?.throwIfAborted()
+    await using file = await open(path, 'r').catch(error => {
       if (error.code !== 'ENOENT') throw error
     })
-    if (data) break
-    compact = true
+    if (file) return await scanSteps(file, sessionId, index !== 0, previous, signal)
   }
-  if (!data) return previous
-  const end = data.lastIndexOf(10) + 1
-  if (!end) return data.length ? previous ?? { log: [] } : { log: [] }
-  const offset = previous?.offset ?? 0
+  return previous
+}
+
+// 每次只保留一个读缓冲区和当前跨块行。半行不进入摘要，追加后按原始字节从行首重读。
+async function scanSteps(file, sessionId, compact, previous, signal) {
+  const { size } = await file.stat()
+  if (!size) return { log: [] }
+  const buffer = Buffer.allocUnsafe(Math.min(size, 512 * 1024))
+  let position = 0
+  async function readTo(end) {
+    signal?.throwIfAborted()
+    const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, end - position), position)
+    position += bytesRead
+    return buffer.subarray(0, bytesRead)
+  }
+
+  // 两种日志中相同的 JSON 字符串可能分别是编码后的参数和字面量。纯消息前缀仍可复用。
+  const offset = previous?.offset <= size && (previous.compactArgs ?? compact) === compact ? previous.offset : 0
   let hash = createHash('sha256')
-  const append = offset && end >= offset
-    && hash.update(data.subarray(0, offset)).copy().digest().equals(previous.digest)
-  if (append && end === offset) return previous
-  if (!append) hash = createHash('sha256')
-  const extra = data.subarray(append ? offset : 0, end)
-  const state = append ? { calls: previous.calls.slice(), jobs: new Map(previous.jobs),
+  while (position < offset) {
+    const chunk = await readTo(offset)
+    if (!chunk.length) return previous
+    hash.update(chunk)
+  }
+  const append = offset && hash.copy().digest().equals(previous.digest)
+  if (append && size === offset) return previous
+  if (offset && !append) {
+    position = 0
+    hash = createHash('sha256')
+  }
+  const state = append ? { calls: previous.calls.slice(), jobs: new Map(previous.jobs), compactArgs: previous.compactArgs,
     input: previous.input, inputTime: previous.inputTime, inputText: previous.inputText, expectAnswer: previous.expectAnswer, diagnostic: previous.diagnostic, empty: previous.empty,
     measurements: new Map(previous.measurements),
     waking: previous.waking, awaitingReply: previous.awaitingReply, hasPlan: previous.hasPlan, cancelled: previous.cancelled }
     : { calls: [], jobs: new Map(), measurements: new Map() }
   const entries = []
+  const parts = []
+  let end = position
   let stepCount
-  for (const line of extra.toString('utf8').split('\n')) {
-    if (!line) continue
-    const row = JSON.parse(line)
-    stepCount = row.step_index + 1
-    projectStep(row, state, entries, sessionId, compact)
+  while (position < size) {
+    const chunk = await readTo(size)
+    if (!chunk.length) return previous
+    let start = 0
+    for (let newline; (newline = chunk.indexOf(10, start)) !== -1; start = newline + 1) {
+      const part = chunk.subarray(start, newline + 1)
+      const line = parts.length ? Buffer.concat([...parts, part]) : part
+      parts.length = 0
+      end += line.length
+      hash.update(line)
+      if (line.length === 1) continue
+      const row = JSON.parse(line.toString('utf8'))
+      stepCount = row.step_index + 1
+      projectStep(row, state, entries, sessionId, compact)
+    }
+    if (start < chunk.length) parts.push(Buffer.from(chunk.subarray(start)))
   }
+  if (!end || append && end === offset) return previous ?? { log: [] }
   const prefix = previous?.openLog ?? previous?.log
   const log = append ? entries.length ? prefix.concat(entries) : prefix : entries
   const tasks = antigravityTasks(state.jobs)
   const status = state.awaitingReply || tasks.length ? 'running' : 'idle'
-  return { ...state, offset: end, digest: hash.update(extra).digest(), log, tasks, status, stepCount,
+  return { ...state, offset: end, digest: hash.digest(), log, tasks, status, stepCount,
     info: log.length ? { updatedAt: new Date(log.at(-1).time).toISOString() } : undefined }
 }
