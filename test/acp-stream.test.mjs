@@ -3,7 +3,95 @@ import test from 'node:test'
 import { AcpSession } from '../src/host/acp/session.mjs'
 import { sessionStream } from '../src/host/acp/session-stream.mjs'
 import { watchAcpSession } from '../src/client/native-acp/transport.js'
+import { observeTerminal } from '../src/client/native-acp/content.js'
 import { createAcpTurnIndex, acpHistoryTurns } from '../src/shared/acp-history.js'
+import { fixture } from './support/acp-history.mjs'
+
+const output = (data, terminalId = 'term') => ({ sessionUpdate: 'terminal_update', terminalId, output: { data } })
+const appendOutput = data => ({ sessionUpdate: 'terminal_output_chunk', terminalId: 'term', data })
+const terminalBytes = log => log.reduce((sum, { update }) => sum + (update?.output?.data ?? update?.data ?? '').length, 0)
+
+test('终端替换快照释放旧字节，快速订阅继续增量交付，重连保留退出状态和最后的分片', async t => {
+  const session = new AcpSession({ sessionId: 'a', cwd: '/work' }, () => {})
+  session.useNewSession({ signal: t.signal }, {}, { v2: true })
+  session.update({ ...output('b2xk'), command: 'example', capabilities: { cancel: {} } })
+  const reader = sessionStream(session, t.signal, () => {}, true).body.getReader()
+  const read = async reader => JSON.parse(new TextDecoder().decode((await reader.read()).value).split('data: ')[1])
+  const first = await read(reader)
+  const inputs = [appendOutput('IQ=='), output('b3RoZXI=', 'other'), { ...output('Y2hpbGQ='), childSessionId: 'child' }]
+  for (let i = 1; i <= 64; i++) inputs.push(output(Buffer.alloc(i * 1024, 97).toString('base64')))
+  inputs.push(appendOutput('IQ=='), { sessionUpdate: 'terminal_update', terminalId: 'term', exitStatus: { exitCode: 3 } })
+  for (const [index, update] of inputs.entries()) {
+    session.update(update)
+    const patch = await read(reader)
+    assert.equal(patch.from, index + 1)
+    assert.deepEqual(patch.log.map(row => row.update), [update])
+  }
+  await reader.cancel()
+  assert.equal(first.log[0].update.output.data, 'b2xk')
+  const latest = Buffer.alloc(64 * 1024, 97).toString('base64')
+  assert.equal(terminalBytes(session.snapshot.log), latest.length + 4 + 8 + 8)
+  const fresh = sessionStream(session, t.signal, () => {}, true).body.getReader()
+  const snapshot = await read(fresh)
+  await fresh.cancel()
+  assert.ok(JSON.stringify(snapshot).length < 110000)
+  assert.equal(snapshot.log.length, inputs.length + 1)
+  assert.equal(snapshot.log[0].update.command, 'example')
+  assert.deepEqual(snapshot.log[0].update.capabilities, { cancel: {} })
+  const terminals = new Map()
+  for (const { update } of snapshot.log) if (!update.childSessionId) observeTerminal(terminals, update)
+  assert.equal(terminals.get('term').output, 'a'.repeat(64 * 1024) + '!')
+  assert.equal(terminals.get('term').exitCode, 3)
+  assert.equal(terminals.get('other').output, 'other')
+})
+
+test('浏览器接收连续终端替换时保留已发布快照，空快照也清空此前的输出', async t => {
+  const session = new AcpSession({ sessionId: 'a', cwd: '/work' }, () => {})
+  const seen = []
+  const updates = [output('YQ=='), appendOutput('Yg=='), output(''), appendOutput('Yw==')]
+  const done = Promise.withResolvers()
+  watchAcpSession(async (_, query, signal) => sessionStream(session, signal, () => {}, true), {}, t.signal, (value, _, from) => {
+    seen.push([value.log, from])
+    if (value.log.length === updates.length) done.resolve()
+    else session.update(updates[value.log.length])
+  }, done.reject)
+  await done.promise
+  assert.deepEqual(seen.map(([log, from]) => [terminalBytes(log), from]), [[0, 0], [4, 0], [8, 1], [0, 2], [4, 3]])
+})
+
+test('ACP 只读重放与增量历史都只保留仍有效的终端输出', async t => {
+  const f = fixture({ sessionRead: true }, (method, { replayFrom }, emit) => {
+    if (replayFrom.type === 'start') {
+      emit(output('YQ=='))
+      emit(output('Yg=='))
+    } else emit(output('Yw=='))
+    emit(appendOutput('IQ=='))
+    return { cursorId: 'cursor' }
+  })
+  await f.history.read(f.record, t.signal)
+  assert.equal(terminalBytes(f.record.snapshot.log), 8)
+  await f.history.read(f.record, t.signal)
+  assert.equal(terminalBytes(f.record.snapshot.log), 8)
+  assert.equal(f.record.snapshot.log.at(-2).update.output.data, 'Yw==')
+})
+
+test('插话回执插入旧轮次后，替换快照仍只释放原终端的字节', async t => {
+  const session = new AcpSession({ sessionId: 'a', cwd: '/work' }, () => {})
+  const steering = Promise.withResolvers()
+  const agent = { request: method => method === '_session/steering' ? steering.promise : new Promise(() => {}) }
+  session.useNewSession({ signal: t.signal, agent }, {}, { steering: true })
+  const content = [{ type: 'text', text: 'hello' }]
+  await session.prompt('first', content)
+  const pending = session.prompt('second', content, 'steer')
+  session.update(output('YQ==', 'other'))
+  session.update(output('Yg=='))
+  session.update({ sessionUpdate: 'state_update', state: 'idle' })
+  steering.resolve({ outcome: 'accepted' })
+  await pending
+  session.update(output('Yw=='))
+  const updates = session.snapshot.log.map(entry => entry.update).filter(update => update?.output)
+  assert.deepEqual(updates, [output('YQ==', 'other'), output('Yw==')])
+})
 
 test('Grok 落盘后只补原生锚点，旧订阅仍得到完整历史，慢读者不丢位置', { timeout: 4000 }, async t => {
   const session = new AcpSession({ sessionId: 'a', cwd: '/workspace' }, () => {})

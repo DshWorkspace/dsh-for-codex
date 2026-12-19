@@ -1,6 +1,7 @@
 import { AcpHostError } from './errors.mjs'
 import { catalogInfo, listHistory, searchHistory } from './history-catalog.mjs'
-import { readGrokHistory, readTranscript, readHistoryOptions } from './history-read.mjs'
+import { readGrokHistory, readTranscript, readHistoryOptions, replayEntry } from './history-read.mjs'
+import { compactTerminalOutputs } from '../../shared/acp-history.js'
 import { readAntigravityHistory, terminalOwnsSession, watchAntigravity } from './antigravity-history.mjs'
 import { mutateHistory } from './history-actions.mjs'
 import { grokRequest } from './extensions.mjs'
@@ -178,7 +179,10 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     if (method !== 'session/update') return false
     const read = pending.get(params.sessionId)
     if (read?.transport !== transport || !read.stage) return false
-    read.stage.push(params.update)
+    // 回放完成前也可能收到许多替换快照。暂存区独立回收，读取成功后再合并旧前缀。
+    const { update } = params
+    read.stage.push(replayEntry(update, update.timestamp ?? update._meta?.timestamp))
+    compactTerminalOutputs(read.stage, read.terminals ??= new Map(), read.stage.length - 1)
     return true
   }
 

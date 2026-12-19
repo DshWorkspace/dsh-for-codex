@@ -64,14 +64,15 @@ export async function readTranscript(transport, record, previous, stage, signal)
     const append = Boolean(cursorId && result.cursorId)
     const entries = []
     const info = {}
-    for (const update of stage) {
+    for (const entry of stage) {
+      const { update } = entry
       if (!update.childSessionId && update.sessionUpdate === 'session_info_update') {
         if (Object.hasOwn(update, 'title')) info.title = update.title
         if (update.updatedAt) info.updatedAt = update.updatedAt
         if (!update._meta) continue
       }
       if (update.sessionUpdate === 'replay_complete' || update.capabilities?.read) continue
-      entries.push(replayEntry(update, update.timestamp ?? update._meta?.timestamp))
+      entries.push(entry)
     }
     const log = append ? entries.length ? previous.log.concat(entries) : previous.log : entries
     return { cursorId: result.cursorId, log, info }

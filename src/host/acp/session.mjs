@@ -11,7 +11,7 @@ import { antigravityActivity, restoreAntigravityFailures } from './antigravity-u
 import { AcpQueue, sendAcpPrompt, turnFailure } from './turns.mjs'
 import { liveTasks } from './managed-tasks.mjs'
 import { acpManagement } from './management.mjs'
-import { acpAnswerUpdate, acpHistoryTurns, canResumeSession } from '../../shared/acp-history.js'
+import { acpAnswerUpdate, acpHistoryTurns, canResumeSession, compactTerminalOutputs } from '../../shared/acp-history.js'
 import { optionChoices } from '../../shared/acp-presets.js'
 
 function contentDigest(content) {
@@ -42,6 +42,7 @@ export class AcpSession {
   #status = 'opening'
   #revision = 0
   #log = []
+  #terminals = new Map()
   #preview
   #transcript
   #agyCalls
@@ -109,6 +110,7 @@ export class AcpSession {
   releaseHistory() {
     if (this.transport || this.busy || this.#opening || this.#listeners.size || this.#queue.items.length) return
     this.#log = []
+    this.#terminals.clear()
     this.#preview = undefined
     this.#transcript = this.#agyCalls = undefined
     this.#grokMetrics = undefined
@@ -220,6 +222,11 @@ export class AcpSession {
   /** 外部轮次只更新展示状态，不占用本连接的提交队列、审批或取消句柄。 */
   applyHistory(transport, log, info, status = 'idle', tasks, transcript) {
     if (this.running || transport.signal.aborted || (this.transport && this.transport !== transport)) return
+    if (log !== this.#log) {
+      const length = this.#log.length
+      const from = length && log[length - 1] === this.#log[length - 1] ? length : 0
+      compactTerminalOutputs(log, this.#terminals, from)
+    }
     this.#log = log
     this.#preview = undefined
     this.#grokMetrics = undefined
@@ -310,6 +317,7 @@ export class AcpSession {
           throw new AcpHostError('Grok 会话连接已变更。', 409)
         }
         this.#log = response.log
+        this.#terminals.clear()
         this.#native = response.live
         this.info = { ...this.info, blank: response.log.length ? false : this.info.blank }
         this.#ready(response, capabilities)
@@ -322,6 +330,7 @@ export class AcpSession {
       let response
       if (capabilities.v2 || capabilities.loadSession) {
         opening.replay = []
+        opening.terminals = new Map()
         response = capabilities.v2
           ? await transport.agent.request(methods.agent.session.resume, { ...input, replayFrom: { type: 'start' } })
           : await transport.agent.request(methods.agent.session.load, input)
@@ -336,6 +345,7 @@ export class AcpSession {
           restoreAntigravityFailures(this.#log, opening.replay)
         }
         this.#log = opening.replay
+        this.#terminals = opening.terminals
         this.#grokMetrics = undefined
         this.#readGrokTimings(transport)
         this.#agyCalls = antigravityActivity(this.#transcript, this.#log).calls
@@ -493,6 +503,9 @@ export class AcpSession {
       entry.questions = antigravityQuestions(update.rawInput)
     }
     entries.push(entry)
+    if (type === 'terminal_update' || type === 'terminal_output_chunk') {
+      compactTerminalOutputs(entries, replay ? this.#opening.terminals : this.#terminals, entries.length - 1)
+    }
     if (!replay && root) this.#running?.agy?.update(update)
     if (!replay && root && acpAnswerUpdate(type)) this.#confirmPrompt(this.#running)
     if (!replay && root && type === 'state_update' && !this.#running?.agy) {

@@ -1,4 +1,5 @@
 import { watchSubscription } from '../web-subscriptions.js'
+import { compactTerminalOutputs } from '../../shared/acp-history.js'
 
 function acpUrl(path, parameters) {
   const url = new URL(`api/acp/${path}`, document.baseURI)
@@ -26,6 +27,7 @@ export async function acpRequest(path, parameters, signal, action) {
 /** 首帧及回退读取完整快照。增量与最近已应用版本不匹配时，让订阅从新快照恢复。 */
 export function watchAcpSession(open, parameters, signal, receive, disconnected) {
   let snapshot
+  const terminals = new Map()
   const query = new URLSearchParams({ ...parameters, delta: '1', anchors: '1' })
   watchSubscription(open, 'acp', query, signal, async (data, event, _id, active) => {
     if (event && !['message', 'snapshot', 'delta'].includes(event)) return
@@ -56,10 +58,12 @@ export function watchAcpSession(open, parameters, signal, receive, disconnected)
       }
       for (const key of removed) delete next[key]
     }
+    compactTerminalOutputs(next.log, terminals, offset, true)
     await receive(next, active, offset)
     snapshot = next
   }, error => {
     snapshot = undefined
+    terminals.clear()
     disconnected?.(error)
   })
 }

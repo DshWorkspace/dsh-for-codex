@@ -1,5 +1,31 @@
 import { acpContentParts } from './acp-messages.js'
 
+/** 终端完整快照替换此前的字节，包括期间追加的分片。保留日志位置、能力和退出状态。
+ * Host 用条目身份跟随迟到插话造成的位置变化，增量游标也依赖该身份。
+ * 浏览器按下标替换拼接后的条目，避免修改已经发布的快照。 */
+export function compactTerminalOutputs(log, terminals, from = 0, copyPrefix = false) {
+  if (!from) terminals.clear()
+  for (let i = from; i < log.length; i++) {
+    const update = log[i].update
+    const kind = update?.sessionUpdate
+    if (kind !== 'terminal_update' && kind !== 'terminal_output_chunk') continue
+    if (!update.terminalId || typeof (update.output?.data ?? update.data) !== 'string') continue
+    const key = JSON.stringify([update.childSessionId, update.terminalId])
+    let outputs = terminals.get(key)
+    if (!outputs) terminals.set(key, outputs = [])
+    if (kind === 'terminal_update') {
+      for (const ref of outputs) {
+        const entry = copyPrefix ? log[ref] : ref
+        const { output, data, ...fields } = entry.update
+        if (copyPrefix && ref < from) log[ref] = { ...entry, update: fields }
+        else entry.update = fields
+      }
+      outputs.length = 0
+    }
+    outputs.push(copyPrefix ? i : log[i])
+  }
+}
+
 /** Host 与输入栏按同一组能力判断能否在新连接中打开原会话。 */
 export function canResumeSession(capabilities) {
   return Boolean(capabilities.loadSession || capabilities.sessionCapabilities?.resume != null)
