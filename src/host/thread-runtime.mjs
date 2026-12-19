@@ -95,13 +95,15 @@ export async function waitForThreadActivity(request, threadId, signal) {
 export function createThreadSubmissionQueue() {
   const pending = new Map()
   return async (threadId, run) => {
-    const previous = pending.get(threadId)
+    // 只规范化互斥键。原生 RPC 和本地草稿仍使用提交者提供的原标识。
+    const key = canonicalThreadId(threadId)
+    const previous = pending.get(key)
     const current = previous ? previous.then(run, run) : run()
-    pending.set(threadId, current)
+    pending.set(key, current)
     try {
       return await current
     } finally {
-      if (pending.get(threadId) === current) pending.delete(threadId)
+      if (pending.get(key) === current) pending.delete(key)
     }
   }
 }

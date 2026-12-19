@@ -6,7 +6,7 @@ import { submissionRuntime, validateSubmissionSettings } from './conversation-ac
 import { resolveWorkspacePaths } from './workspace-paths.mjs'
 import { readEditableInput, sendAfterRevert } from './thread-edit.mjs'
 import { readThreads } from './catalog.mjs'
-import { createThreadSubmissionQueue, resumeThread, unarchiveForSubmission } from './thread-runtime.mjs'
+import { canonicalThreadId, createThreadSubmissionQueue, resumeThread, unarchiveForSubmission } from './thread-runtime.mjs'
 import { readLatestTurn } from './live-history.mjs'
 import { replaceUserInputText, userInputText } from '../shared/user-input.js'
 import { resolveInputSkills } from './skills.mjs'
@@ -75,9 +75,10 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
       }
 
       const modifiesHistory = action === 'edit' || action === 'revert'
+      const historyKey = modifiesHistory && canonicalThreadId(threadId)
       if (modifiesHistory) {
-        if (historyActions.has(threadId)) return json({ error: '此会话正在修改历史。' }, 409)
-        historyActions.add(threadId)
+        if (historyActions.has(historyKey)) return json({ error: '此会话正在修改历史。' }, 409)
+        historyActions.add(historyKey)
       }
       try {
         if (action === 'terminate-background-terminal') {
@@ -195,7 +196,7 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
         }
         return json({ error: '无法连接 Codex App Server。' }, 503)
       } finally {
-        if (modifiesHistory) historyActions.delete(threadId)
+        if (modifiesHistory) historyActions.delete(historyKey)
       }
     },
   }

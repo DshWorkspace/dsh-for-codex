@@ -1,5 +1,6 @@
 import { serializeTaskResult } from '../src/host/codex-task-read.mjs'
 import { createTask } from '../src/host/codex-task-write.mjs'
+import { createThreadSubmissionQueue } from '../src/host/thread-runtime.mjs'
 import assert from 'node:assert/strict'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -20,6 +21,23 @@ const thread = (id, fields = {}) => ({
 const agentMessage = (id, text) => ({ type: 'agentMessage', id, phase: 'final_answer', text })
 const completed = (id, items = []) => ({ id, status: 'completed', items })
 const standalone = (t, handler, options) => taskMcp(t, handler, { caller, ...options })
+
+test('同一线程的不同 UUID 写法共享提交顺序，独立线程不受阻，失败后仍能继续', async () => {
+  const submit = createThreadSubmissionQueue()
+  const gate = Promise.withResolvers()
+  const order = []
+  const first = submit(targetId, async () => {
+    await gate.promise
+    order.push('first')
+    throw new Error('failed')
+  })
+  const next = submit(targetId.toUpperCase(), async () => order.push('second'))
+  const last = submit(targetId.replaceAll('-', ''), async () => order.push('third'))
+  await submit(callerId, async () => order.push('other'))
+  gate.resolve()
+  await Promise.all([assert.rejects(first, /failed/), next, last])
+  assert.deepEqual(order, ['other', 'first', 'second', 'third'])
+})
 
 test('标准输入输出注册九项原生任务工具，列表保留原生顺序和归档游标', { timeout: 8_000 }, async t => {
   const mcp = await standalone(t, (method, params) => {
