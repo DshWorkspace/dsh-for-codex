@@ -84,6 +84,7 @@ export function createHistoryCatalog(signal, open) {
   const threadChanges = new Map()
   const childReads = new Map()
   const childChanges = new Map()
+  const staleChildren = new Set()
   const changedPaths = {}
   let followsLocalReceipts = false
 
@@ -187,6 +188,7 @@ export function createHistoryCatalog(signal, open) {
       }
       recordActivity(waiting)
     }
+    return snapshot.activeChildParents
   }
 
   function loadArchived() {
@@ -226,9 +228,28 @@ export function createHistoryCatalog(signal, open) {
     })
   }
 
+  // 活动链接也可以单独补入子线程，清理不能只靠已展开目录的成员列表。
+  function forgetBranches(state, removed) {
+    if (!removed.size) return
+    const children = Map.groupBy(Object.values(state.childThreads), thread => subagentAddress(thread)?.parentSessionId)
+    for (const id of removed) {
+      for (const child of children.get(id) ?? []) removed.add(child.id)
+      childReads.delete(id)
+      staleChildren.delete(id)
+      // 删除通知仍需覆盖更早启动的父级读取，只有存活的旧摘要可以直接释放。
+      if (childChanges.get(id)) childChanges.delete(id)
+      observedStatuses.delete(id)
+      catalogStatuses.delete(id)
+      observedReadStates.delete(id)
+      delete state.childCatalogs[id]
+      delete state.childThreads[id]
+    }
+  }
+
   function loadChildren(parentId, force = false) {
     if (childReads.has(parentId)) return childReads.get(parentId)
-    if (!force && store.getSnapshot().childCatalogs[parentId]?.state === 'idle') return Promise.resolve()
+    const stale = staleChildren.delete(parentId)
+    if (!stale && !force && store.getSnapshot().childCatalogs[parentId]?.state === 'idle') return Promise.resolve()
     store.update(state => {
       state.childCatalogs[parentId] = { state: 'loading', ids: state.childCatalogs[parentId]?.ids ?? [] }
     })
@@ -236,10 +257,14 @@ export function createHistoryCatalog(signal, open) {
     const parent = snapshot.childThreads[parentId] ?? snapshot.threads.find(thread => thread.id === parentId)
     const read = readPage('children', { threadId: parentId, ...(parent?.archived && { archived: 1 }) }, signal).then(entries => {
       signal.throwIfAborted()
+      if (childReads.get(parentId) !== read) return
       store.update(state => {
         const matching = [...childChanges].filter(([id, thread]) =>
           subagentAddress(thread)?.parentSessionId === parentId || (!thread && entries.some(child => child.id === id)))
         const children = applyChanges(entries, matching)
+        const removed = new Set(state.childCatalogs[parentId].ids)
+        for (const child of children) removed.delete(child.id)
+        forgetBranches(state, removed)
         for (const thread of children) state.childThreads[thread.id] = {
           ...thread, status: observedStatuses.get(thread.id) ?? thread.status,
           parentThreadId: parentId,
@@ -247,12 +272,14 @@ export function createHistoryCatalog(signal, open) {
         state.childCatalogs[parentId] = { state: 'idle', ids: children.map(thread => thread.id) }
       })
     }).catch(error => {
-      if (signal.aborted) return
+      if (signal.aborted || childReads.get(parentId) !== read) return
       store.update(state => {
         state.childCatalogs[parentId].state = 'error'
         state.childCatalogs[parentId].error = { code: 'codex/history', message: error.message }
       })
-    }).finally(() => childReads.delete(parentId))
+    }).finally(() => {
+      if (childReads.get(parentId) === read) childReads.delete(parentId)
+    })
     childReads.set(parentId, read)
     return read
   }
@@ -285,6 +312,32 @@ export function createHistoryCatalog(signal, open) {
     return subagentAddress(store.getSnapshot().childThreads[threadId])
   }
 
+  // 断线期间父子会话都可能改为运行或空闲。当前导航路径和运行计数立即对账，
+  // 其他目录下次进入再核对，避免逐一重开本页曾浏览过的所有父会话连接。
+  async function refreshBranches(previous, activeParents) {
+    const { threads, childThreads, selected, childCatalogs } = store.getSnapshot()
+    const active = new Set(activeParents)
+    for (const thread of threads) {
+      previous.delete(thread.id)
+      if (thread.status?.type === 'active') active.add(thread.id)
+    }
+    for (const child of Object.values(childThreads)) {
+      if (child.status?.type === 'active') {
+        active.add(child.id)
+        active.add(subagentAddress(child)?.parentSessionId)
+      }
+    }
+    const path = new Set()
+    for (let id = selected?.id; id && !path.has(id); id = subagentAddress(childThreads[id])?.parentSessionId) path.add(id)
+    for (const id of Object.keys(childCatalogs)) staleChildren.add(id)
+    if (previous.size) store.update(state => forgetBranches(state, previous))
+    for (const id of [...path].reverse().concat([...active])) {
+      if (!staleChildren.has(id)) continue
+      await childReads.get(id)
+      if (staleChildren.has(id)) await loadChildren(id)
+    }
+  }
+
   async function refresh(fresh = false) {
     if (signal.aborted) return
     if (refreshing) {
@@ -298,13 +351,11 @@ export function createHistoryCatalog(signal, open) {
         for (const changes of [threadChanges, childChanges, observedStatuses, observedReadStates]) changes.clear()
         liveProjects = undefined
         searchThreads.clear()
-        await refreshCompleteCatalog(true)
+        const previous = new Set(store.getSnapshot().threads.map(thread => thread.id))
+        const activeParents = await refreshCompleteCatalog(true)
         verified = true
         await loadArchived()
-        for (const parentId of Object.keys(store.getSnapshot().childCatalogs)) {
-          await childReads.get(parentId)
-          await loadChildren(parentId, true)
-        }
+        await refreshBranches(previous, activeParents)
         return
       }
       // 归档首读失败时，下一次正常刷新也要完成核对，不能一直保留旧工作区预览。
@@ -440,6 +491,7 @@ export function createHistoryCatalog(signal, open) {
         state.selected = thread
         state.readVisit = thread && explicit ? ++nextReadVisit : 0
       })
+      if (thread && staleChildren.has(thread.id)) void loadChildren(thread.id)
     },
   }
 
@@ -487,7 +539,7 @@ export function createHistoryCatalog(signal, open) {
             state.childThreads[id] = current
             if (branch && !branch.ids.includes(id)) branch.ids.push(id)
           } else {
-            delete state.childThreads[id]
+            forgetBranches(state, new Set([id]))
             if (branch) branch.ids = branch.ids.filter(childId => childId !== id)
           }
         })
@@ -497,13 +549,10 @@ export function createHistoryCatalog(signal, open) {
       threadChanges.set(id, current)
       if (!current) {
         searchThreads.delete(id)
-        observedStatuses.delete(id)
-        catalogStatuses.delete(id)
         seededActivity.delete(id)
         for (const [projectionId, target] of activityAliases) {
           if (target === id) activityAliases.delete(projectionId)
         }
-        observedReadStates.delete(id)
       }
       Object.assign(changedPaths, workspacePaths)
       store.update(state => {
@@ -515,6 +564,7 @@ export function createHistoryCatalog(signal, open) {
           if (index < 0 || state.activityByThread[id] !== activity) sortThreadsByActivity(state)
         } else {
           if (index >= 0) state.threads.splice(index, 1)
+          forgetBranches(state, new Set([id]))
           delete state.activityByThread[id]
         }
         if (current && !thread.blank) recordNewThreads(state, [current], confirmedCreation)

@@ -3075,6 +3075,60 @@ test('项目归属通知早于归档清单时保留归档状态，显式取消�
   assert.equal(catalog.store.getSnapshot().threads[0].archived, false)
 })
 
+test('目录重连仅补当前和活跃分支，移除离线删除的整棵树，其他分支下次打开补读', async t => {
+  const source = mockTransport(t)
+  const roots = ['current', 'wasRunning', 'newlyRunning', 'cold', 'removed'].map(id => ({ id, cwd: '/project' }))
+  const reads = []
+  let reconnected = false
+  globalThis.fetch = async url => {
+    if (url.pathname.endsWith('/catalog')) return Response.json({ projects: [], threads: roots, workspacePaths: {},
+      complete: true, ...(reconnected && { activeChildParents: ['newlyRunning'] }) })
+    if (url.pathname.endsWith('/archived')) return Response.json({ threads: [], workspacePaths: {} })
+    assert.ok(url.pathname.endsWith('/children'))
+    const parent = url.searchParams.get('threadId')
+    reads.push(parent)
+    const active = parent === (reconnected ? 'newlyRunning' : 'wasRunning')
+    return Response.json([{ id: parent + '-child', name: reconnected ? 'new' : 'old', status: { type: active ? 'active' : 'idle' } }])
+  }
+  const catalog = createHistoryCatalog(t.signal)
+  await new Promise(setImmediate)
+  for (const { id } of roots) await catalog.loadChildren(id)
+  await catalog.loadChildren('removed-child')
+  catalog.select(roots[0])
+  reads.length = 0
+  roots.pop()
+  reconnected = true
+  await source().onmessage({ data: JSON.stringify({ type: 'catalog-ready' }) })
+  await new Promise(setImmediate)
+  assert.deepEqual(reads.sort(), ['current', 'newlyRunning', 'wasRunning'])
+  const state = catalog.store.getSnapshot()
+  assert.equal(state.childThreads['removed-child-child'], undefined)
+  assert.equal(state.childCatalogs['removed-child'], undefined)
+  assert.equal(state.childThreads['newlyRunning-child'].status.type, 'active')
+  assert.equal(state.childThreads['wasRunning-child'].status.type, 'idle')
+  assert.equal(state.childThreads['cold-child'].name, 'old')
+  catalog.select(roots.at(-1))
+  await new Promise(setImmediate)
+  assert.equal(catalog.store.getSnapshot().childThreads['cold-child'].name, 'new')
+  await catalog.loadChildren('cold')
+  assert.equal(reads.filter(id => id === 'cold').length, 1)
+})
+
+test('父会话删除后在途子清单不能恢复失效分支', async t => {
+  mockTransport(t)
+  const pending = Promise.withResolvers()
+  globalThis.fetch = async url => url.pathname.endsWith('/children') ? pending.promise
+    : Response.json({ projects: [], threads: url.pathname.endsWith('/catalog') ? [{ id: 'root' }] : [], workspacePaths: {}, complete: true })
+  const catalog = createHistoryCatalog(t.signal)
+  await new Promise(setImmediate)
+  const read = catalog.loadChildren('root')
+  catalog.removeThread('root')
+  pending.resolve(Response.json([{ id: 'orphan' }]))
+  await read
+  assert.deepEqual(catalog.store.getSnapshot().childThreads, {})
+  assert.deepEqual(catalog.store.getSnapshot().childCatalogs, {})
+})
+
 test('从活动打开的未展开子会话仍跟随原生目录更新与删除', async t => {
   const source = mockTransport(t)
   const root = { id: 'root' }

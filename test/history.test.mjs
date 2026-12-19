@@ -3612,6 +3612,20 @@ test('归档浏览按 Codex 原生归档分页保留原会话 ID', async t => {
   assert.deepEqual(messages.map(message => message.method), ['initialize', 'initialized', 'thread/list', 'thread/list'])
 })
 
+test('完整清单复用已加载线程读取，提示断线期间开始运行的子会话父级', async t => {
+  const { get, messages } = await fakeCodex(t, {
+    'project/list': () => ({ result: { data: [] } }),
+    'thread/list': () => ({ result: { data: [{ id: 'parent', cwd: '/work' }] } }),
+    'thread/loaded/list': () => ({ result: { data: ['active', 'active2', 'idle'] } }),
+    'thread/read': ({ threadId }) => ({ result: { thread: { id: threadId, parentThreadId: threadId === 'idle' ? 'other' : 'parent',
+      status: { type: threadId === 'idle' ? 'idle' : 'active' } } } }),
+  })
+  const result = await (await get('/api/codex/catalog?complete=1&fresh=1')).json()
+  assert.deepEqual(result.activeChildParents, ['parent'])
+  assert.deepEqual(result.threads.map(item => item.id), ['parent'])
+  assert.equal(messages.filter(message => message.method === 'thread/read').length, 3)
+})
+
 test('按父线程读取 Codex 子代理，不走全局清单', async t => {
   const child = { id: 'native-child', parentThreadId: 'native-parent', agentNickname: 'Scout' }
   const { get } = await fakeCodex(t, {

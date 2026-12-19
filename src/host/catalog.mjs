@@ -82,7 +82,7 @@ export function withBlankDraft(thread) {
   return blank ? { ...thread, blank: true } : thread
 }
 
-async function readUnlistedLoadedThreads(request, listed) {
+async function readUnlistedLoadedThreads(request, listed, activeChildParents) {
   const ids = await readCodexPages(cursor => request('thread/loaded/list', { ...(cursor != null && { cursor }) }))
     .catch(error => {
       if (error instanceof CodexRpcError && error.code === -32601) return []
@@ -92,7 +92,11 @@ async function readUnlistedLoadedThreads(request, listed) {
   const extra = await Promise.all(ids.filter(id => !known.has(id)).map(async threadId => {
     try {
       const { thread, readState } = await request('thread/read', { threadId })
-      if (thread.ephemeral || thread.archived || !catalogSourceKinds.includes(thread.source)) return null
+      if (thread.ephemeral || thread.archived) return null
+      // 复用已加载线程的摘要，重连时只提示需要核对运行计数的父级。
+      const parent = subagentParentThreadId(thread)
+      if (parent && thread.status?.type === 'active') activeChildParents.add(parent)
+      if (!catalogSourceKinds.includes(thread.source)) return null
       return withBlankDraft(readState ? { ...thread, readState } : thread)
     } catch (error) {
       // 会话可能在读取清单后被卸载，也可能正在保存首条记录。
@@ -104,11 +108,12 @@ async function readUnlistedLoadedThreads(request, listed) {
 }
 
 async function loadCatalog(socketPath, signal, complete) {
+  const activeChildParents = new Set()
   const { projects, persisted, loaded } = await withCodexReader(socketPath, signal, async request => {
     const [projects, persisted] = await Promise.all([
       readProjects(request), readThreads(request, { useStateDbOnly: !complete, sourceKinds: catalogSourceKinds }),
     ])
-    return { projects, persisted, loaded: await readUnlistedLoadedThreads(request, persisted) }
+    return { projects, persisted, loaded: await readUnlistedLoadedThreads(request, persisted, activeChildParents) }
   }, complete ? 90_000 : 15_000)
 
   const threads = loaded.length ? mergePages(persisted, loaded).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)) : persisted
@@ -118,7 +123,8 @@ async function loadCatalog(socketPath, signal, complete) {
   ]
   const workspacePaths = await resolveWorkspacePaths(paths)
   signal?.throwIfAborted()
-  return { result: { projects, threads, workspacePaths, complete }, persisted }
+  return { result: { projects, threads, workspacePaths, complete,
+    ...(activeChildParents.size && { activeChildParents: [...activeChildParents] }) }, persisted }
 }
 
 /** 缓存同一进程使用的原生列表快照，完整扫描只在需要时补齐旧历史。 */
