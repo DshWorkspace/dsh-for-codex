@@ -27,3 +27,18 @@ test('ACP 审批通知保留展示会话和原请求身份，替换与销毁释�
   assert.deepEqual(removed, ['first', 'second'])
   assert.equal(listener, undefined)
 })
+
+test('只能在原生端处理的提示不遮挡可回答的审批', () => {
+  const notice = { requestId: 'native', form: { readOnly: true } }
+  let pending = [notice, { requestId: 'web' }]
+  let listener, active
+  const stop = observeAcpPermission({
+    getSnapshot: () => pending,
+    subscribe(notify) { listener = notify; return () => {} },
+  }, 'grok', interaction => { active = interaction.key })
+  assert.equal(active, 'web')
+  pending = [notice]
+  listener()
+  assert.equal(active, 'native')
+  stop()
+})

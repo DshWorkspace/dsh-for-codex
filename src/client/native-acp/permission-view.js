@@ -3,7 +3,8 @@ export function observeAcpPermission(requests, sessionId, publish) {
   let key
   let remove
   function sync() {
-    const next = requests.getSnapshot()[0]?.requestId
+    const pending = requests.getSnapshot()
+    const next = (pending.find(item => !item.form?.readOnly) ?? pending[0])?.requestId
     if (next === key) return
     remove?.()
     key = next

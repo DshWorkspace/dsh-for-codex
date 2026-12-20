@@ -103,12 +103,12 @@ export function McpRequestCard({ request, t, submit = writeMcpElicitation }) {
         return next
       })} />)}
     {error && <p role="alert">{error}</p>}
-    <div style={actions}>
+    {!request.readOnly && <div style={actions}>
       <Button variant="outline" size="sm" disabled={busy} onClick={() => void respond('cancel')}>{t('cancel')}</Button>
       <Button variant="outline" size="sm" disabled={busy} onClick={() => void respond('decline')}>{t('decline')}</Button>
       {!request.error && <Button variant="primary" size="sm" disabled={busy || (request.mode === 'url' && !opened)}
         onClick={() => void respond('accept')}>{t(request.mode === 'url' ? 'continue' : 'accept')}</Button>}
-    </div>
+    </div>}
   </section>
 }
 

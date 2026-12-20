@@ -75,7 +75,7 @@ function frame(value) {
   return Buffer.concat([header, data])
 }
 
-async function setup(t, { managed = false, signedIn = !managed, catalog, checkpoints, queued } = {}) {
+async function setup(t, { managed = false, signedIn = !managed, catalog, checkpoints, queued, interactions } = {}) {
   await mkdir('.runtime', { recursive: true })
   const dir = await mkdtemp(join(cwd, '.runtime', 'native-'))
   const socket = join(dir, 'grok.sock')
@@ -113,7 +113,8 @@ async function setup(t, { managed = false, signedIn = !managed, catalog, checkpo
           frame({ eventId: '5', interactionUpdate: { textDelta: { text: '第一段' } } })])
         stream.write(data.subarray(0, 2))
         stream.write(data.subarray(2))
-      } else push(method, { snapshot: method === 'WatchSessions' ? { sessions: [row] } : {} })
+      } else if (method === 'WatchSessionInteractions') push(method, { snapshot: { interactions } })
+      else push(method, { snapshot: method === 'WatchSessions' ? { sessions: [row] } : {} })
       return
     }
     switch (method) {
@@ -525,6 +526,66 @@ test('Grok 原生队列投递去重，审批跟随另一端的撤销，过期队
   await next(state => !state.permissions.length)
   await action({ action: 'permission', sessionId: id, requestId: 'other', optionId: 'allow' }, 409)
   assert.equal(requests.filter(req => req.method === 'RespondToInteraction').length, 1)
+})
+
+test('Grok 网页审批展示目标，按原生查询回答允许、拒绝和取消', { timeout: 8000 }, async t => {
+  const search = { args: { searchTerm: 'test query', toolCallId: 'search' } }
+  const fetch = { args: { url: 'https://example.org/page', toolCallId: 'fetch' } }
+  const cases = [
+    [{ webSearchRequestQuery: search }, 'allow', { webSearchRequestResponse: { approved: {} } }],
+    [{ id: 1, webSearchRequestQuery: search }, 'deny', { id: 1, webSearchRequestResponse: { rejected: { decline: 1 } } }],
+    [{ id: 2, webSearchRequestQuery: search }, undefined, { id: 2, webSearchRequestResponse: { rejected: { decline: 2 } } }],
+    [{ id: 3, webSearchRequestQuery: { ...search, xSearch: true } }, 'allow', { id: 3, webSearchRequestResponse: { approved: {} } }],
+    [{ id: 4, webFetchRequestQuery: fetch }, 'allow', { id: 4, webFetchRequestResponse: { approved: {} } }],
+    [{ id: 5, webFetchRequestQuery: fetch }, undefined, { id: 5, webFetchRequestResponse: { rejected: {} } }],
+  ]
+  const pending = cases.map(([interactionQuery], i) => ({ interactionId: 'external:' + i, turnId: 'external', interactionQuery }))
+  const { watch, action, requests, push } = await setup(t, { interactions: [pending[0]] })
+  const next = await watch(id)
+  for (const [index, [interactionQuery, optionId, interactionResponse]] of cases.entries()) {
+    const { interactionId } = pending[index]
+    if (index) push('WatchSessionInteractions', { state: { interactions: [pending[index]] } })
+    const { permissions: [card] } = await next(state => state.permissions.length)
+    assert.equal(card.form, undefined)
+    assert.deepEqual(card.options.map(option => option.optionId), ['allow', 'deny'])
+    const web = interactionQuery.webSearchRequestQuery
+    assert.match(card.toolCall.title, web ? web.xSearch ? /XSearch/ : /WebSearch/ : /WebFetch/)
+    assert.equal(card.toolCall.toolCallId, web ? 'search' : 'fetch')
+    assert.deepEqual(card.toolCall.rawInput, web ? { query: 'test query' } : { url: fetch.args.url })
+    const reply = { action: 'permission', sessionId: id, requestId: card.requestId }
+    await action({ ...reply, optionId: 'unknown' }, 400)
+    await action({ ...reply, optionId })
+    await next(state => !state.permissions.length)
+    assert.deepEqual(requests.filter(req => req.method === 'RespondToInteraction').at(-1).params,
+      { sessionId: id, interactionId, interactionResponse })
+  }
+  assert.equal(requests.filter(req => req.method === 'RespondToInteraction').length, cases.length)
+})
+
+test('Grok 未识别的交互只提示原生处理，不接受网页代答', { timeout: 8000 }, async t => {
+  const unknown = { interactionId: 'other', interactionQuery: { futureRequestQuery: {} } }
+  const { watch, action, requests, push } = await setup(t, { interactions: [unknown] })
+  const next = await watch(id)
+  const { permissions: [card] } = await next(state => state.permissions.length)
+  assert.equal(card.form.serverName, 'Grok')
+  assert.equal(card.form.readOnly, true)
+  assert.match(card.form.message, /原生客户端/)
+  await action({ action: 'permission', sessionId: id, requestId: card.requestId, optionId: 'allow' }, 409)
+  assert.equal(requests.some(req => req.method === 'RespondToInteraction'), false)
+  push('WatchSessionInteractions', { state: {} })
+  await next(state => !state.permissions.length)
+})
+
+test('Grok 网页工具把原生查询词和网址交给现有网页工具卡', () => {
+  const log = [
+    { webSearchToolCall: { args: { searchTerm: 'test query' } } },
+    { webFetchToolCall: { args: { url: 'https://example.org/page' } } },
+  ].map((call, index) => ({ kind: 'update', time: 1, update: toolUpdate(call, false, 'call-' + index) }))
+  const events = projectAcpEvents(log, 'running', agentId, new Map(), cwd, { agentHost: true })
+  const tools = events.filter(row => row.event.type === 'tool/call').map(row => row.event.data)
+  assert.deepEqual(tools.map(tool => tool.name), ['web_search', 'web_fetch'])
+  assert.equal(JSON.parse(tools[0].arguments).query, 'test query')
+  assert.equal(JSON.parse(tools[1].arguments).url, 'https://example.org/page')
 })
 
 test('Grok 更新计划按原生条目合并，其他来源的工具结果不替换已有计划', () => {

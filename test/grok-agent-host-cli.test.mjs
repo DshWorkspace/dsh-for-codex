@@ -31,17 +31,18 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     const profile = { dir, installAnchor: fileURLToPath(import.meta.resolve('@deepseek-ai/dsh/package.json')) }
     const location = await serviceLocation(profile)
     const clients = []
-    let writeTarget = file
+    const writeFileCall = path => ({ name: 'Write', arguments: JSON.stringify({ path, contents: 'accepted' }) })
+    let nextCall = writeFileCall(file)
+    let searches = 0
     const server = createServer(async (req, res) => {
       if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: 'local-probe', object: 'model' }] }))
+      if (req.url === '/v1/responses') searches++
       if (req.url !== '/v1/chat/completions') { res.writeHead(404); return res.end() }
       const input = await new Response(req).json()
-      const tool = writeTarget && input.tools?.some(entry => entry.function?.name === 'Write')
-      const target = writeTarget
-      if (tool) writeTarget = undefined
+      const tool = input.tools?.some(entry => entry.function?.name === nextCall?.name) && nextCall
+      if (tool) nextCall = undefined
       res.writeHead(200, { 'content-type': 'text/event-stream' })
-      const deltas = tool ? [{ tool_calls: [{ index: 0, id: randomUUID(), type: 'function',
-        function: { name: 'Write', arguments: JSON.stringify({ path: target, contents: 'accepted' }) } }] }]
+      const deltas = tool ? [{ tool_calls: [{ index: 0, id: randomUUID(), type: 'function', function: tool }] }]
         : [{ content: 'native' }, { content: ' answer' }]
       for (const delta of [...deltas, null]) {
         const choice = { index: 0, delta: delta ?? {}, finish_reason: delta ? null : tool ? 'tool_calls' : 'stop' }
@@ -72,7 +73,8 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     })
     const url = 'http://127.0.0.1:' + server.address().port + '/v1'
     await writeFile(join(home, 'config.toml'), [
-      '[cli]', 'auto_update=false', '[models]', 'default="local-probe"', 'remote_fetch=false',
+      '[cli]', 'auto_update=false', '[models]', 'default="local-probe"', 'remote_fetch=false', 'web_search="local-search"',
+      '[model.local-search]', 'model="local-search"', 'base_url="' + url + '"', 'api_backend="responses"', 'api_key="dummy"',
       '[model.local-probe]', 'model="local-probe"', 'base_url="' + url + '"', 'api_backend="chat_completions"',
       'api_key="dummy"', 'context_window=128000', '[ui]', 'permission_mode="ask"',
     ].join('\n'))
@@ -171,7 +173,7 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     const observe = await third.watch(session.sessionId, agentId, third.owner.signal, false, cwd)
     const write = async (value, path, count) => {
       await third.action({ action: 'config', sessionId: session.sessionId, configId: 'grok-approval', value })
-      writeTarget = path
+      nextCall = writeFileCall(path)
       await third.action(prompt(session.sessionId, randomUUID(), 'write ' + value))
       const result = await observe(state => state.permissions.length || state.status === 'idle'
         && state.log.filter(item => item.before).length === count)
@@ -189,4 +191,24 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     await third.action({ action: 'permission', sessionId: session.sessionId, requestId: request.requestId, optionId: 'deny' })
     await observe(state => state.status === 'idle')
     await assert.rejects(readFile(manual), { code: 'ENOENT' })
+
+    // WebSearch 在原生端走 interactionQuery。取消必须真正撤卡并停止本轮，不能触发搜索。
+    const web = (await third.action({ action: 'new', cwd })).session
+    const search = await third.watch(web.sessionId, agentId, third.owner.signal, false, cwd)
+    nextCall = { name: 'WebSearch', arguments: JSON.stringify({ search_term: 'local test query' }) }
+    await third.action(prompt(web.sessionId, randomUUID(), 'search'))
+    const { permissions: [approval] } = await search(state => state.permissions.length || state.log.some(item => item.kind === 'done'))
+    assert.equal(approval?.toolCall?.rawInput.query, 'local test query')
+    await third.action({ action: 'permission', sessionId: web.sessionId, requestId: approval.requestId })
+    const cancelled = await search(state => state.status === 'idle' && !state.permissions.length)
+    assert.equal(cancelled.log.at(-1).stopReason, 'cancelled')
+    assert.equal(searches, 0)
+    await stop()
+    const fourth = await open()
+    const playback = await fourth.watch(web.sessionId, agentId, fourth.owner.signal, false, cwd)
+    const history = await playback(state => state.status === 'idle')
+    const call = history.log.find(item => item.update?.toolCallId === approval.toolCall.toolCallId)
+    assert.equal(call?.update.rawInput.query, 'local test query')
+    assert.equal(call.update.status, 'failed')
+    assert.ok(call.update.rawOutput)
   })

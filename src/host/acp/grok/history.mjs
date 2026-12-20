@@ -23,8 +23,16 @@ message Tool {
   ShellCall shellToolCall = 1; PathCall deleteToolCall = 3; PathCall globToolCall = 4;
   ReadCall readToolCall = 8; TodoCall updateTodosToolCall = 9; EditCall editToolCall = 12; PathCall lsToolCall = 13;
   bytes grepToolCall = 5; bytes mcpToolCall = 15; bytes taskToolCall = 19;
+  SearchCall webSearchToolCall = 18; FetchCall webFetchToolCall = 37; SearchCall xSearchToolCall = 82;
   bytes askQuestionToolCall = 23; string toolCallId = 57; uint64 startedAtMs = 59;
 }
+// WebSearch 和 XSearch 的首字段都是查询词。只还原审批目标与失败状态，不读取网页正文。
+message SearchCall { SearchArgs args = 1; WebResult result = 2; }
+message SearchArgs { string query = 1; }
+message FetchCall { FetchArgs args = 1; WebResult result = 2; }
+message FetchArgs { string url = 1; }
+message WebResult { bytes error = 2; WebRejected rejected = 3; }
+message WebRejected { string reason = 1; }
 message TodoCall { TodoArgs args = 1; }
 message TodoArgs { repeated Todo todos = 1; bool merge = 2; }
 message Todo { string id = 1; string content = 2; uint32 status = 3; }

@@ -40,22 +40,44 @@ export async function setApproval(peer, sessionId, clientInstanceId, policy, val
   return { value, confirmed }
 }
 
-function approval(request) {
+function approval(toolCall, description) {
+  return acpInteraction('session/request_permission', { toolCall, description,
+    options: [{ optionId: 'allow', name: '允许一次', kind: 'allow_once' }, { optionId: 'deny', name: '拒绝', kind: 'reject_once' }] })
+}
+
+function execApproval(request) {
   const { operation, toolCallId, hookToolName } = request
   const value = operation.shell ?? operation.write ?? operation.read ?? operation.delete ?? operation.mcp ?? operation.tool ?? {}
   const toolCall = { toolCallId, title: hookToolName ?? value.command ?? value.path ?? operation.type,
     rawInput: { command: value.command, path: value.path, cwd: value.workingDirectory },
     ...(operation.write && { content: [{ type: 'diff', path: value.path, oldText: value.before, newText: value.after }] }) }
-  return acpInteraction('session/request_permission', { toolCall, description: value.reason,
-    options: [{ optionId: 'allow', name: '允许一次', kind: 'allow_once' }, { optionId: 'deny', name: '拒绝', kind: 'reject_once' }] })
+  return approval(toolCall, value.reason)
+}
+
+/** WebSearch 和 WebFetch 是原生交互查询，必须保留查询 ID，不能用 execApproval 应答。
+ * 只有搜索的 rejected 支持区分主动拒绝 (REJECTED) 与取消 (DISMISSED)。 */
+function webApproval(query) {
+  const search = query.webSearchRequestQuery
+  const { args, hookApprovalRequirement } = search ?? query.webFetchRequestQuery
+  const title = search ? search.xSearch ? 'XSearch' : 'WebSearch' : 'WebFetch'
+  const rawInput = search ? { query: args.searchTerm } : { url: args.url }
+  const card = approval({ toolCallId: args.toolCallId, title: 'Grok · ' + title, rawInput }, hookApprovalRequirement?.reason)
+  const response = search ? 'webSearchRequestResponse' : 'webFetchRequestResponse'
+  return { view: card.view, answer(id) {
+    const { optionId } = card.answer(id).outcome
+    const verdict = optionId === 'allow' ? { approved: {} }
+      : { rejected: search ? { decline: optionId === 'deny' ? 1 : 2 } : {} }
+    return { interactionResponse: { id: query.id, [response]: verdict } }
+  } }
 }
 
 function interaction(item) {
   if (item.execApproval) {
-    const card = approval(item.execApproval)
+    const card = execApproval(item.execApproval)
     return { view: card.view, answer: id => ({ execApproval: { approved: card.answer(id).outcome.optionId === 'allow' } }) }
   }
   const query = item.interactionQuery
+  if (query?.webSearchRequestQuery?.args?.searchTerm || query?.webFetchRequestQuery?.args?.url) return webApproval(query)
   if (query?.askQuestionInteractionQuery) {
     const { questions } = query.askQuestionInteractionQuery.args
     const card = acpInteraction('_x.ai/ask_user_question', { questions: questions.map(q =>
@@ -89,13 +111,13 @@ function interaction(item) {
   }
   if (query?.switchModeRequestQuery) {
     const { args } = query.switchModeRequestQuery
-    const card = approval({ operation: { tool: { reason: args.explanation } }, toolCallId: item.interactionId,
-      hookToolName: '切换工作模式 ' + args.targetModeId })
+    const card = approval({ toolCallId: item.interactionId, title: '切换工作模式 ' + args.targetModeId }, args.explanation)
     return { view: card.view, answer: id => ({ interactionResponse: { id: query.id,
       switchModeRequestResponse: card.answer(id).outcome.optionId === 'allow' ? { approved: {} } : { rejected: {} } } }) }
   }
-  return { view: { form: { error: '此交互请在 Grok 原生客户端处理。' } },
-    answer() { throw new AcpHostError('此交互请在 Grok 原生客户端处理。', 409) } }
+  const message = '此交互请在 Grok 原生客户端处理。'
+  return { view: { form: { serverName: 'Grok', readOnly: true, message } },
+    answer() { throw new AcpHostError(message, 409) } }
 }
 
 /** 每次广播都是完整清单。以原生 ID 核对竞答，不用网页请求序号猜测目标。 */

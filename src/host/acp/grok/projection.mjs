@@ -24,7 +24,9 @@ export function toolUpdate(call, done, callId) {
   const field = Object.keys(call).find(key => key.endsWith('ToolCall'))
   const name = field?.slice(0, -8) || 'Grok'
   const { args = {}, result = {} } = call[field] ?? {}
-  const { command, path, query, pattern, description } = args
+  const { command, path, pattern, description } = args
+  const query = name === 'webSearch' ? args.searchTerm ?? args.query : args.query
+  const url = name === 'webFetch' ? args.url : undefined
   const todos = name === 'updateTodos' && done && args.todos?.map(item => ({
     id: item.id, content: item.content, status: typeof item.status === 'number'
       ? ['pending', 'pending', 'in_progress', 'completed', 'cancelled'][item.status]
@@ -42,13 +44,17 @@ export function toolUpdate(call, done, callId) {
   const receipt = shell ?? success
   const output = receipt?.interleavedOutput || receipt?.content || [receipt?.stdout, receipt?.stderr].filter(Boolean).join('\n')
     || Object.values(result).find(value => value?.error)?.error
-  const kind = { shell: 'execute', edit: 'edit', read: 'read', delete: 'delete', glob: 'search', grep: 'search' }[name] ?? 'other'
+  const kind = { shell: 'execute', edit: 'edit', read: 'read', delete: 'delete', glob: 'search', grep: 'search',
+    webSearch: 'fetch', webFetch: 'fetch', xSearch: 'fetch' }[name] ?? 'other'
+  // DSH 会把所有网页工具归为「已搜索网页」或「已访问网页」。原生明确拒绝时只展示调用和原因。
+  const rejected = kind === 'fetch' && result.rejected
   return { sessionUpdate: done ? 'tool_call_update' : 'tool_call', toolCallId: call.toolCallId || callId,
-    title: command || description || [name, path || pattern || query].filter(Boolean).join(' '), kind, name,
+    title: command || description || [name, path || pattern || query || url].filter(Boolean).join(' '),
+    kind: rejected ? 'other' : kind, name,
     ...(Number.isSafeInteger(shell?.exitCode) && { exitCode: shell.exitCode }),
     ...(Number.isFinite(shell?.executionTime) && { durationMs: shell.executionTime }),
-    rawInput: { command, path, query, pattern, description, ...(shell?.workingDirectory && { workdir: shell.workingDirectory }) },
-    content, rawOutput: output,
+    rawInput: { command, path, query, url, pattern, description, ...(shell?.workingDirectory && { workdir: shell.workingDirectory }) },
+    content, rawOutput: rejected ? rejected.reason || '操作未获批准，未执行。' : output,
     ...(todos && { todos, merge: args.merge }),
     status: !done ? 'in_progress' : failure ? 'failed' : 'completed' }
 }

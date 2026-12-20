@@ -228,6 +228,22 @@ test('Grok Agent Host 的非零退出在实时与 protobuf 历史保留输出、
   assert.deepEqual(card(acp([acpCall], { grok: true })), { ...projected, meta: undefined })
 })
 
+test('Grok 未获批准的网页操作保留目标及原因，不计作已搜索或已访问', () => {
+  for (const [name, args, target] of [
+    ['webSearch', { searchTerm: 'test' }, { query: 'test' }],
+    ['webFetch', { url: 'https://example.org' }, { url: 'https://example.org' }],
+  ]) {
+    const step = result => stepEntry({ [result ? 'toolCallCompleted' : 'toolCallStarted']: {
+      callId: 'web', toolCall: { [name + 'ToolCall']: { args, result } },
+    } }, result ? 3 : 2)
+    const rejected = card(acp([step(), step({ rejected: { reason: 'denied' } })], { agentHost: true }))
+    assert.deepEqual(rejected.args, target)
+    assert.equal(rejected.failed, true)
+    assert.equal(rejected.text, 'denied')
+    assert.ok(!['web_search', 'web_fetch'].includes(rejected.name))
+  }
+})
+
 test('ACP 的文件分组、网页查询和消息与已识别的原生工具共享语义', () => {
   const patch = { format: 'git_patch', text: '@@ -1 +1 @@\n-a\n+b\n' }
   const content = [{ type: 'diff', changes: [{ path: 'a' }], patch }, { type: 'diff', path: 'b', oldText: 'x', newText: 'y' }]
