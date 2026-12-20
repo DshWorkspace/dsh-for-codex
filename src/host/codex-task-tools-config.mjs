@@ -1,9 +1,9 @@
 import { fileURLToPath } from 'node:url'
 import { CodexRpcError } from './app-server.mjs'
+import { codexTaskToolsServerName, taskServers } from '../shared/codex-delegation.js'
 
-export const codexTaskToolsServerName = 'dsh_codex_tasks'
+export { codexTaskToolsServerName }
 const toolProgram = fileURLToPath(new URL('./codex-task-tools.mjs', import.meta.url))
-const taskServers = [codexTaskToolsServerName, 'codex_tui', 'codex_app']
 
 /** Codex 按线程启动 stdio 进程。三项委派操作沿用原版 TUI 的审批配置。 */
 export function codexTaskToolsConfig(socketPath, profileDirectory) {

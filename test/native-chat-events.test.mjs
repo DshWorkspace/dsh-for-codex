@@ -6,6 +6,7 @@ import { codexSubagentActivity } from '../src/client/native-chat/subagent-activi
 import { codexTurnChanges } from '../src/client/native-chat/turn-changes.js'
 import { visualizeFence } from '../src/client/native-chat/visualize.js'
 import { modelCallHeaders } from '../src/client/native-chat/model-calls.js'
+import { delegatedPrompt } from '../src/shared/codex-delegation.js'
 
 test('只对可信的工具区间判断并发，启动区间冲突时优先使用直接 ID', () => {
   const command = (id, startedAtMs, completedAtMs) => ({ id, type: 'commandExecution', startedAtMs, completedAtMs })
@@ -56,6 +57,37 @@ function turn(id, items, fields = {}) {
 function types(entries, type) {
   return entries.map(({ event }) => event).filter(event => event.type === type)
 }
+
+test('委派只识别接收端的完整原生记录，保留普通输入、同名调用和不可解析的输出', () => {
+  const text = delegatedPrompt('source', '原文')
+  const output = { type: 'functionCallOutput', name: 'create_thread', namespace: 'codex_tui', output: text }
+  const items = [
+    { id: 'human', type: 'userMessage', content: [{ type: 'text', text }] },
+    { id: 'caller', type: 'mcpToolCall', server: 'dsh_codex_tasks', tool: 'create_thread',
+      arguments: { prompt: '原文' }, result: { threadId: 'new' } },
+    { ...output, id: 'other', namespace: 'third-party' },
+    { ...output, id: 'unknown', name: 'read_thread' },
+    { ...output, id: 'partial', output: text.slice(0, -1) },
+    { ...output, id: 'missing', output: delegatedPrompt('', '未标记来源') },
+    { ...output, id: 'empty', output: delegatedPrompt('source', ' ') },
+    { ...output, id: 'mixed', output: [{ type: 'input_text', text }, { type: 'input_image', image_url: 'image' }] },
+  ]
+  const entries = projectCodexTurns([turn('test', items)])
+  assert.deepEqual(types(entries, 'user/message').map(({ data }) => [data.source.kind, data.content[0].text]), [['user', text]])
+  assert.deepEqual(types(entries, 'tool/call').map(({ data }) => data.callId), items.slice(1).map(item => item.id))
+  assert.equal(types(entries, 'tool/result').at(-1).data.message.content[0].text, JSON.stringify(items.at(-1).output, null, 2))
+})
+
+test('超过 DSH 展示上限的委派仍能导出完整工具记录', async () => {
+  const { formatCodexMarkdown } = await import('../src/host/session-markdown.mjs')
+  const { formatSessionMarkdown } = await import('@deepseek-ai/dsh-session-log-export')
+  const output = delegatedPrompt('source', '长正文'.repeat(7000) + '末尾')
+  const item = { type: 'functionCallOutput', id: 'task', name: 'create_thread', namespace: 'codex_tui', output }
+  const turns = [turn('task', [item])]
+  const markdown = formatCodexMarkdown({ id: 'target' }, turns, formatSessionMarkdown)
+  assert.ok(markdown.includes(output))
+  assert.match(markdown, /create_thread/)
+})
 
 test('目标轮次用原生 DSH 用户气泡显示手动设定的目标', () => {
   const goalInput = { objective: '核对发布项', time: 99_990 }

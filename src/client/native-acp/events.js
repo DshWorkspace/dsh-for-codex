@@ -250,7 +250,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           if (!item.blocks.length) continue
           const rpcId = item.rpcId ?? requestId
           const message = { id, role: 'user', content: item.blocks.map(block => ({ ...block })), source: { kind: 'user', acpPosition: item.position, ...(rpcId && { rpcId }) } }
-          row.user(item.time, message, item.steer)
+          row.user(item.time, message, item.steer ? 'next-step' : undefined)
         } else if (item.kind === 'compact') {
           row.compact(item.time, 'acp:' + turn, item.start)
         } else if (item.kind === 'assistant' || waiting) {

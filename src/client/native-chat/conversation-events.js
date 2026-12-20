@@ -21,11 +21,11 @@ export function createTurnEmitter(emit, turn, step = 0) {
       if (step) emit('step/end', stepEnd, coordinates())
       emit('turn/end', time, { turn, reason, ...extra })
     },
-    user(time, message, steer = false) {
-      // DSH 根据同一条消息的入队和领取记录识别插话，不能额外生成用户气泡。
-      if (steer) {
-        emit('agent/inbox/spliced', time, { target: 'next-step', start: 0, inserted: [message] })
-        emit('agent/inbox/spliced', time, { target: 'next-step', start: 0, removedCount: 1, inserted: [] })
+    user(time, message, target) {
+      // DSH 根据入队与领取记录区分启动轮次的通知和运行中的插话。
+      if (target) {
+        emit('agent/inbox/spliced', time, { target, start: 0, inserted: [message] })
+        emit('agent/inbox/spliced', time, { target, start: 0, removedCount: 1, inserted: [] })
       }
       emit('user/message', time, message, 'append')
     },

@@ -1,4 +1,5 @@
 import { serializeTaskResult } from '../src/host/codex-task-read.mjs'
+import { delegatedPrompt } from '../src/shared/codex-delegation.js'
 import { createTask } from '../src/host/codex-task-write.mjs'
 import { createThreadSubmissionQueue } from '../src/host/thread-runtime.mjs'
 import { createQueuedSteers } from '../src/host/queued-steers.mjs'
@@ -99,6 +100,8 @@ test('按原生游标读取历史，文本输出按需截断并排除不透明�
     { type: 'commandExecution', id: 'command', command: 'status', status: 'completed', aggregatedOutput: '测试🙂output' },
     { type: 'imageGeneration', id: 'reference', fileId: 'saved-file' },
     { type: 'imageGeneration', id: 'generated', result: '图像🙂内容' },
+    { type: 'functionCallOutput', id: 'delegated', name: 'send_message_to_thread', namespace: 'codex_app',
+      output: [{ type: 'input_text', text: delegatedPrompt(callerId, '<a> & ' + 'x'.repeat(2200)) }] },
     agentMessage('answer', 'Answer'),
   ]
   const mcp = await standalone(t, method => ({ result: method === 'thread/read'
@@ -110,6 +113,8 @@ test('按原生游标读取历史，文本输出按需截断并排除不透明�
   assert.deepEqual(summaryItems.find(item => item.id === 'dynamic').arguments, dynamicArguments)
   assert.equal(summaryItems.find(item => item.id === 'command').output, undefined)
   assert.equal(summaryItems.find(item => item.id === 'generated').result, undefined)
+  assert.deepEqual(summaryItems.find(item => item.id === 'delegated').codexDelegation,
+    { sourceThreadId: callerId, input: '<a> & ' + 'x'.repeat(1993) + '…' })
   const detailed = await mcp.call('read_thread', { threadId: targetId, cursor: 'next-turn', includeOutputs: true, maxOutputCharsPerItem: 3 })
   assert.deepEqual(detailed.page, { order: 'newest_first', limit: 1, hasMore: true, nextCursor: 'next-turn' })
   assert.equal(detailed.turns[0].items.at(-1).text, 'Answer')

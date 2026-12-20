@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { requireProfile } from './permissions.mjs'
-import { delegatedPrompt, historyPaginationUnsupported, readTaskTurnPage, taskErrorMessage } from './codex-task-read.mjs'
+import { historyPaginationUnsupported, readTaskTurnPage, taskErrorMessage } from './codex-task-read.mjs'
+import { delegatedPrompt } from '../shared/codex-delegation.js'
 import { canonicalThreadId, waitForThreadActivity } from './thread-runtime.mjs'
 import { threadModelOptions } from './model-preferences.mjs'
 

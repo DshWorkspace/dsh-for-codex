@@ -8,6 +8,7 @@ import { createAssistantText } from '../src/host/assistant-text.mjs'
 import { projectCodexTurns } from '../src/client/native-chat/events.js'
 import { createAcpEventProjector } from '../src/client/native-acp/events.js'
 import { fileAttachmentInput } from '../src/shared/file-attachments.js'
+import { delegatedPrompt } from '../src/shared/codex-delegation.js'
 import { openWorkspaceCache } from '../src/client/native-dsh/workspace-cache.js'
 import { createHarnessControllers } from '../src/client/native-dsh/harness-controllers.js'
 import { filterWorkspaceRows } from '../src/client/native-dsh/aggregate-workspace-filter.js'
@@ -2911,6 +2912,40 @@ test('增量改写时间、目标提示和压缩完成后的事件与整轮回�
   await change([], end)
   assertReplay([ask, compaction, completed, goal, corrected], end)
   assert.equal(events.getSnapshot().change.kind, 'replace')
+})
+
+test('委派在分页、增量更新和重连后各出现一次，不挤占用户输入或插话身份', async t => {
+  const source = mockTransport(t)
+  const slots = { entries: () => [{ options: { id: 'context-modal' } }] }
+  const { events, session } = createCodexHistory({ slots, effect: install => t.after(install()) }, { id: 'target' })
+  const emit = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const create = { type: 'functionCallOutput', id: 'create', name: 'create_thread', namespace: 'codex_tui',
+    output: delegatedPrompt('source', '新任务') }
+  const followup = { ...create, id: 'send', name: 'send_message_to_thread', namespace: 'dsh_codex_tasks',
+    output: delegatedPrompt('source', '新一轮补充') }
+  const older = turn('old', 'completed', [create])
+  const active = turn('active', 'inProgress', [followup])
+  const snapshot = (data, nextCursor) => emit({ type: 'snapshot', mode: 'live', page: { nextCursor, data } })
+  await snapshot([active], 'older')
+  const items = [ask, answer, { ...ask, id: 'steer' }]
+  await emit({ type: 'change', turn: { id: 'active' }, items: [followup, ...items] })
+  globalThis.fetch = async () => Response.json({ data: [older], nextCursor: null })
+  await session.loadOlder()
+  function check() {
+    const entries = events.getSnapshot().entries.map(({ event }) => event)
+    const messages = entries.filter(event => event.type === 'user/message')
+    assert.deepEqual(messages.map(({ data }) => [data.id, data.source.kind]), [
+      ['create', 'agent-message'], ['send', 'agent-message'], ['ask', 'user'], ['steer', 'user'],
+    ])
+    assert.equal(entries.some(event => event.type.startsWith('tool/')), false)
+    assert.deepEqual(entries.filter(event => event.type === 'agent/inbox/spliced' && event.data.inserted.length)
+      .map(({ data }) => [data.target, data.inserted[0].id]), [['next-turn', 'create'], ['next-turn', 'send'], ['next-step', 'steer']])
+    assert.equal(session.projections.faceOf('contextTimeline').getSnapshot().humanInputs, 2)
+  }
+  check()
+  await source().onopen()
+  await snapshot([{ ...active, items: [followup, ...items] }, older], null)
+  check()
 })
 
 test('Agent 通信按活动和收件时间合并，分页、原生调用迟到和重连不产生重复或用户插话', async t => {

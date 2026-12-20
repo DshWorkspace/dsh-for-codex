@@ -6,6 +6,7 @@ import { transformSync } from 'esbuild'
 import { createElement, memo } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { projectCodexTurns } from '../src/client/native-chat/events.js'
+import { delegatedPrompt } from '../src/shared/codex-delegation.js'
 
 const source = new URL('../src/client/native-dsh/history-details.jsx', import.meta.url)
 
@@ -33,11 +34,48 @@ const load = async () => {
     const { TurnProcessNodeView } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnProcessNodeView.tsx')
     const { zh } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/locale.ts')
     const { messageDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/message.ts')
+    const { nextTurnInboxDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/inbox.ts')
+    const { turnTriggerDetails } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/turn-trigger.ts')
     const { contextBody } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/ContextBody.tsx')
     const { detailsCardModel } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/models/details-card-model.ts')
-    return { installHistoryDetails, TurnProcessNodeView, zh, messageDefinition, contextBody, detailsCardModel }
+    return { installHistoryDetails, TurnProcessNodeView, zh, messageDefinition, nextTurnInboxDefinition,
+      turnTriggerDetails, contextBody, detailsCardModel }
   } finally { hook.deregister() }
 }
+
+test('DSH 将轮首委派显示为收到任务消息，轮中追加保留为原位置的来信', async () => {
+  const { messageDefinition, nextTurnInboxDefinition: inbox, turnTriggerDetails, contextBody, zh } = await load()
+  const prompt = '检查 <a> & &lt;\n' + '原文'.repeat(1200) + '结尾'
+  const first = { type: 'functionCallOutput', id: 'first', name: 'create_thread', namespace: 'codex_tui',
+    output: delegatedPrompt('source', prompt) }
+  const followup = { ...first, id: 'more', name: 'send_message_to_thread', namespace: 'codex_app',
+    output: [{ type: 'input_text', text: delegatedPrompt('other', '补充消息') }] }
+  const entries = projectCodexTurns([{ id: 'work', status: 'completed', items: [
+    first, { type: 'commandExecution', id: 'run', command: 'pwd', status: 'completed', exitCode: 0 }, followup,
+  ] }])
+  let claim
+  const reader = { previous: kind => kind === inbox.kind ? claim : undefined }
+  const nodes = []
+  for (const { event } of entries) {
+    const start = { event, location: { kind: 'step', turn: { turn: 1 }, step: { step: 1 } } }
+    if (inbox.match(event)) claim = { state: inbox.start({}, start, reader) }
+    if (messageDefinition.match(event)) {
+      const state = messageDefinition.start({}, start, reader)
+      nodes.push(messageDefinition.buildViewNode({ state, start }))
+    }
+  }
+  const calls = entries.filter(({ event }) => event.type === 'tool/call')
+  assert.deepEqual(calls.map(({ event }) => event.data.callId), ['run'])
+  assert.deepEqual(nodes.map(node => node.kind), ['turn-trigger', 'context'])
+  const [trigger, relay] = nodes
+  assert.equal(trigger.groupTree, 'input')
+  assert.ok(trigger.anchorSeq < calls[0].event.seq && calls[0].event.seq < relay.anchorSeq)
+  assert.equal(zh[turnTriggerDetails(trigger.data).title], '收到任务消息')
+  assert.equal(trigger.data.content[0].text, '来自会话 source\n\n' + prompt)
+  const t = (key, args) => zh[key].replace('{session}', args?.session)
+  const { body } = contextBody(relay.data.form, { ...relay.data, t })
+  assert.match(renderToStaticMarkup(body), /来自会话 other.*补充消息/s)
+})
 
 test('DSH 原生 relay 展示发送方和答复，发送回执展示目标和后续任务', async () => {
   const { messageDefinition, contextBody, detailsCardModel, zh } = await load()

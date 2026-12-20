@@ -420,6 +420,8 @@ Host 在新建、分叉和冷恢复持久会话时传入当前 Profile 的 `dsh_
 
 未加载 dsh-orchestrator 的 Profile 沿用原有九项 Codex 任务工具。检测到同一 Host 的编排服务时，dsh_codex_tasks 在注册工具时扩展创建和续聊参数，提供关联目录、成员、委派详情和目标查询。已有的创建与发送审批配置保持不变。
 
+[接收会话的委派消息](superpowers/specs/2026-11-23-codex-thread-references-design.md#接收会话的委派消息)与 `read_thread` 共用委派解析。网页将已识别的轮首 `functionCallOutput` 投影为 DSH 的 `next-turn` 入队、领取和 `agent-message` 通知，轮中追加沿用 `relay`。Markdown 导出器会忽略 Agent 来信，因此导出仍保留原始工具记录。
+
 MCP 进程从原生元数据提取调用者，复用本地 ACP 服务的认证传输，在独立的 Profile 套接字调用 Host。凭据只写入该 Profile 的私有文件，MCP 每次调用重新读取，Host 核对 App Server 地址和当前模式。断线或插件卸载时不重放写入。调用者的 cwd、项目、权限、审批方式取自原生线程，不能由模型自报。显式目录重新核验权限预设，路径专属授权不可直接搬到其他项目。
 
 编排插件负责关系和投递回执，Host 使用已有工作树、线程提交队列和原生工具输入路径。创建时先登记目标再提交任务，续聊前核对队列与活动状态。普通委派中的审查不改变沙箱。ACP 委派使用已配置来源的原生会话。关联树只负责导航，普通执行会话不会被转换为原生 subagent。

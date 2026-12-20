@@ -6,6 +6,7 @@ import { projectQuestionHistory, questionMarkdown, questionReplyContent, turnQue
 import { projectFileLinks } from './file-links.js'
 import { projectVisualizeReferences } from './visualize.js'
 import { agentRelay, subagentActivityEvent, subagentActivityKinds } from './subagent-activity.js'
+import { incomingDelegation } from '../../shared/codex-delegation.js'
 import { goalCommandObjective } from '../../shared/user-input.js'
 import { fileAttachmentOf, splitFileAttachmentInput } from '../../shared/file-attachments.js'
 import { displayThreadReferenceText } from '../../shared/thread-references.js'
@@ -180,6 +181,7 @@ function mergeRolloutItems(items, cancelled, received, firstChanged, previous) {
 function turnEvents(turn, number, {
   provider = 'codex', model = '', createdAt, attachments, cancelledToolCalls, turnWorkingDirectories, turnImageViews,
   turnAgentMessages, goalInputs, goalCompletions, renderMarkdown = renderChatMarkdown, liveTurns, fileThreadId, previews,
+  delegationsAsTools = false,
   questionHistory = projectQuestionHistory([turnQuestions(turn)]),
 }, firstChanged = 0) {
   const source = { kind: 'model', provider, model }
@@ -279,8 +281,15 @@ function turnEvents(turn, number, {
 
     const start = item.startedAtMs ?? item.completedAtMs ?? lastTime
     const end = item.completedAtMs ?? start
+    const opensTurn = row.step === 0
     beginItem(start, end, isAssistant || isUser)
 
+    const delegation = !delegationsAsTools && incomingDelegation(item)
+    if (delegation) {
+      const message = agentRelay({ id: item.id, author: delegation.sourceThreadId, text: delegation.input }, opensTurn)
+      row.user(end, message, opensTurn ? 'next-turn' : undefined)
+      return
+    }
     if (item.type === 'agentRelay') {
       row.user(end, agentRelay(item))
       return
@@ -298,7 +307,7 @@ function turnEvents(turn, number, {
         const content = projectUserContent(item.id, item.content, attachments, fileLocation)
         const message = { id: item.id, role: 'user', content, source: { kind: 'user', ...(item.clientId && { rpcId: item.clientId }),
           ...(goalMessageId && item.id === goalMessageId && { codexGoal: true }) } }
-        row.user(start, message, hasUserInput)
+        row.user(start, message, hasUserInput ? 'next-step' : undefined)
         hasUserInput = true
         return
       }

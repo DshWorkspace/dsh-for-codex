@@ -1,6 +1,6 @@
 import { EventEmitter, once } from 'node:events'
 import { CodexRpcError, openCodexReader } from './app-server.mjs'
-import { codexTaskToolsServerName } from './codex-task-tools-config.mjs'
+import { parseDelegation, readTaskOutput } from '../shared/codex-delegation.js'
 import { readThreadTurns } from './live-history.mjs'
 import { canonicalThreadId } from './thread-runtime.mjs'
 import { waitForRead } from '../shared/wait-for-read.js'
@@ -9,11 +9,6 @@ import { externalWebUrl } from '../shared/external-url.js'
 const defaultOutputChars = 2000
 const maxResponseBytes = 8000
 const maxTurnItems = 20
-const delegationStart = '<codex_delegation>\n  <source_thread_id>'
-const delegationSeparator = '</source_thread_id>\n  <input>'
-const delegationEnd = '</input>\n</codex_delegation>'
-const delegationNamespaces = new Set([codexTaskToolsServerName, 'codex_tui', 'codex_app'])
-const delegationTools = new Set(['create_thread', 'send_message_to_thread'])
 const waitingFlags = new Set(['waitingOnApproval', 'waitingOnUserInput'])
 const taskStatusTimeout = 'Timed out while reading task status'
 
@@ -37,20 +32,8 @@ export function taskErrorMessage(error) {
   return truncate(error instanceof Error ? error.message : String(error), 248)
 }
 
-export function delegatedPrompt(threadId, prompt) {
-  const escape = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
-  return `${delegationStart}${escape(threadId)}${delegationSeparator}${escape(prompt)}${delegationEnd}`
-}
-
-function delegation(source) {
-  if (!source?.startsWith(delegationStart) || !source.endsWith(delegationEnd)) return
-  const endOfId = source.indexOf(delegationSeparator, delegationStart.length)
-  if (endOfId < 0) return
-  const unescape = text => text.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&')
-  return {
-    sourceThreadId: unescape(source.slice(delegationStart.length, endOfId)),
-    input: truncate(unescape(source.slice(endOfId + delegationSeparator.length, -delegationEnd.length))),
-  }
+function delegationSummary(delegation) {
+  return delegation && { ...delegation, input: truncate(delegation.input) }
 }
 
 export function historyPaginationUnsupported(error) {
@@ -106,7 +89,7 @@ function outputSummary(text, limit) {
 function inputSummary(input) {
   const { type } = input
   switch (type) {
-    case 'text': return { type, text: truncate(input.text), codexDelegation: delegation(input.text) }
+    case 'text': return { type, text: truncate(input.text), codexDelegation: delegationSummary(parseDelegation(input.text)) }
     case 'image':
     case 'audio': return { type, url: externalWebUrl(input.url), fileId: input.fileId }
     case 'localImage':
@@ -115,15 +98,6 @@ function inputSummary(input) {
     case 'mention': return { type, name: input.name, path: input.path }
     default: return { type }
   }
-}
-
-function textToolOutput(output) {
-  if (typeof output === 'string') return output
-  if (Array.isArray(output)) {
-    return output.filter(item => item.type === 'input_text' && typeof item.text === 'string').map(item => item.text).join('\n')
-      || '[non-text output]'
-  }
-  return '[non-text output]'
 }
 
 function webAction(action) {
@@ -145,9 +119,9 @@ function itemSummary(item, includeOutputs, outputChars) {
     case 'userMessage': return { ...base, content: (item.content ?? []).map(inputSummary) }
     case 'hookPrompt': return { ...base, fragmentCount: item.fragments?.length ?? 0 }
     case 'functionCallOutput': {
-      const text = textToolOutput(item.output)
+      const { text, delegation } = readTaskOutput(item)
       return { ...base, name: item.name, namespace: item.namespace ?? null,
-        codexDelegation: delegationNamespaces.has(item.namespace) && delegationTools.has(item.name) ? delegation(text) : undefined,
+        codexDelegation: delegationSummary(delegation),
         output: output(text) }
     }
     case 'agentMessage': return { ...base, text: item.text, phase: item.phase ?? null }
