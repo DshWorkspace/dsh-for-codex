@@ -1,3 +1,4 @@
+import { inputResponse } from './input-stream.mjs'
 import { isAbsolute, join } from 'node:path'
 import { isJsonRequest, json, readJsonBody, requestSignal } from './json-route.mjs'
 import { searchUserInputs } from './user-input-search.mjs'
@@ -76,8 +77,8 @@ async function readThreadTerminals(request, threadId, status) {
 
 /** 将 Codex 浏览与会话管理入口注册在 DSH 的受保护 API 下。 */
 export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, ownerSignal, cacheDirectory, attachmentStore,
-  submit = createThreadSubmissionQueue(), onDraftAccepted, dshTitles, models = createModelPreferences(cacheDirectory), available) {
-  const readCatalog = createCatalogReader(socketPath, ownerSignal, cacheDirectory)
+  submit = createThreadSubmissionQueue(), onDraftAccepted, dshTitles, models = createModelPreferences(cacheDirectory), available, inputs) {
+  const readCatalog = createCatalogReader(socketPath, ownerSignal, cacheDirectory, inputs)
   const questions = createQuestionBridge(socketPath, ownerSignal)
   const steers = createQueuedSteers()
   const imageViews = new Map()
@@ -135,7 +136,7 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
     createAsyncQuestionActionRoute(socketPath, ownerSignal, submit, steers, models),
     createImageViewRoute(imageViews),
     createWatchRoute(socketPath, ownerSignal, questions, backgroundTerminals, readDraftPlanMode, steers, historyPreferences.get,
-      titles.watchHistory, models, imageViews, watchCompact),
+      titles.watchHistory, models, imageViews, watchCompact, inputs),
     createOlderHistoryRoute(socketPath, ownerSignal, historyPreferences.get),
     route('history-items', (query, signal) => {
       const itemIds = query.getAll('itemId')
@@ -147,7 +148,11 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
         requiredParam(query, 'turnId', '缺少 Codex 轮次 ID。'), cursor, itemIds, sortDirection)
     }),
     route('catalog', query => readCatalog(query.get('complete') === '1', query.get('fresh') === '1')),
-    route('archived', (_, signal) => readArchivedCatalog(socketPath, signal)),
+    route('archived', async (_, signal) => {
+      const result = await readArchivedCatalog(socketPath, signal)
+      inputs?.()?.warm(result.threads, true)
+      return result
+    }),
     route('children', (query, signal) => {
       const threadId = requiredParam(query, 'threadId', '缺少 Codex 线程 ID。')
       return withCodexReader(socketPath, signal, request => readChildThreads(request, threadId, query.get('archived') === '1'))
@@ -219,11 +224,14 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
       path: '/api/codex/search-inputs', methods: ['POST'], requestBody: 'buffered',
       async fetch(request) {
         if (!isJsonRequest(request)) return json({ error: '需要 JSON 查询。' }, 415)
-        const { query, sessionIds, archived, includeExec, cursor } = await readJsonBody(request) ?? {}
+        const body = await readJsonBody(request) ?? {}
+        const { query, sessionIds, archived, includeExec, cursor } = body
         if (typeof query !== 'string' || !query.trim() || !Array.isArray(sessionIds)) {
           return json({ error: '缺少搜索内容或会话范围。' }, 400)
         }
         const signal = requestSignal(request, ownerSignal)
+        const indexed = inputs?.()
+        if (indexed && body.stream === true) return inputResponse(indexed.search(body, signal), signal)
         const params = threadSearchParams(query.trim(), 100, includeExec, archived, cursor)
         try {
           return json(await withCodexReader(socketPath, signal,

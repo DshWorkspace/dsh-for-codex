@@ -250,9 +250,15 @@ Codex 提交互斥、首发去重、插话副本及归档比对按同一原生 U
 
 DSH 的会话搜索调用 Codex `thread/search`，按侧栏归档筛选读取对应范围，仅在开启「显示 exec 会话」时扩展来源，避免隐藏项占用正文命中名额。搜索补齐内存清单中未知的命中会话，并保留当次正文摘要。搜索结果通过原生会话导航打开，归档标记来自 Codex 清单。分页会话内的搜索用 `thread/searchOccurrences` 取得原生消息位置，沿旧页游标加载尚未显示的轮次并滚动至聊天节点。
 
-Search Everywhere 在独立页与聚合页通过可选的 `ownsSession`、`userInputs` 注册项查询用户原话。以当前控制器解析展示 ID，按归档状态分组。Codex 的 `POST /api/codex/search-inputs` 复用侧栏的候选参数，按原生游标续查。分页历史用 `thread/searchOccurrences` 和 `thread/items/read` 核实消息类型，旧历史依次检查轮次中的 `userMessage`。异步提问只匹配用户答复。返回值只含命中的会话 ID、片段、后续游标和部分失败标记。
+Search Everywhere 在独立页与聚合页通过可选的 `ownsSession`、`userInputs` 注册项查询用户原话。以当前控制器解析展示 ID，按归档状态分组。未协商索引流时，Codex 的 `POST /api/codex/search-inputs` 复用侧栏的候选参数，按原生游标续查。分页历史用 `thread/searchOccurrences` 和 `thread/items/read` 核实消息类型，旧历史依次检查轮次中的 `userMessage`。异步提问只匹配用户答复。返回值只含命中的会话 ID、片段、后续游标和部分失败标记。
+
+配套 Host 可选注入 `searchEverywhereInputIndex`。Search Everywhere 统一管理 Profile 内的 SQLite、内存匹配与后台队列。Codex 搜索与 ACP 的 `action` 请求通过 `stream: true` 协商 SSE，按批返回会话 ID 与片段，结束帧标记是否有读取失败。普通与归档的 ID 分开传输并在同一条索引流内查询。未安装索引服务、旧客户端或旧 ACP 服务仍可使用原 JSON 查询。
+
+Codex 仅从实际 App Server 清单取候选，按端点、账户及历史目录区分索引。来源目录和历史活动通知触发后台同步。Worker 在本机状态库核实路径、来源、归档状态和历史格式后，按回退后的文件 ID 读取同一快照里的投影进度和用户条目。旧历史复用完整轮次分页，压缩与未压缩的文件身份都能用于校验。没有可靠本机投影时，使用 App Server 逐页提取，缓存只在当前连接有效。活动输入不作为完整历史持久化，待发队列不参与查询。
 
 ACP 在原有 `search` 操作中按 `userInputs` 和 `sessionIds` 限定当前目录范围。按原生角色合并消息分片，复用已加载记录、只读历史与带角色的文本缓存。普通侧栏检索的混合摘要不能证明用户输入命中。仅支持加载会话的 Agent 只查询现有记录，不为搜索启动写会话。查询不改变当前导航或侧栏筛选。
+
+ACP 独立服务在握手中声明 `inputIndex` 能力，通过内部 `/input-index` 读取目录版本、指定批次的文本并复核命中。该路径不注册到 Web。来源按 Agent 配置隔离，连接更换后重新核实，不用时间戳单独判断缓存有效。原生通知、删除和回退使旧版本失效。只有已取得全量清单的连接可以清理整个来源的过期记录。
 
 归档会话单独加载。侧栏置顶和归档筛选使用 Codex 原生分组与状态，拖动排序由 DSH 视图保存。
 

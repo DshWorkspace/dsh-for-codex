@@ -13,7 +13,7 @@ const operations = [
 ]
 
 /** 插件只持有一个 Profile 的客户端。连接失效后，下一个请求重新握手，绝不重放原请求。 */
-export async function openAcpClient(profile, settings, owner, attachments, warn) {
+export async function openAcpClient(profile, settings, owner, attachments, warn, inputs) {
   let connection
   let opening
   let draining = []
@@ -96,7 +96,17 @@ export async function openAcpClient(profile, settings, owner, attachments, warn)
       }
     }
     const signal = lifetime(request.signal)
+    const action = input.body
+    if (path === '/api/acp/action' && action?.action === 'search' && action.userInputs === true && action.stream === true
+      && typeof action.query === 'string' && action.query.trim() && Array.isArray(action.sessionIds)) {
+      const index = inputs?.(session, action.agentId)
+      if (index) return index.response(action, signal)
+    }
     const stream = serviceStream(session, path, input, signal)
+    if (inputs && (path === '/api/acp/sessions' || ['rewind', 'delete'].includes(action?.action))) {
+      const id = action?.agentId ?? new URL(request.url).searchParams.get('agentId')
+      stream.once('end', () => { if (!session.closed) inputs(session, id)?.warm() })
+    }
     // 服务意外退出可只产生 close，没有响应头或 error。
     const closed = new AbortController()
     stream.once('close', () => closed.abort())

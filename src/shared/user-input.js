@@ -1,3 +1,4 @@
+import { questionReplies } from './question-replies.js'
 import { fileAttachmentOf, splitFileAttachmentInput } from './file-attachments.js'
 import { displayThreadReferenceText } from './thread-references.js'
 
@@ -12,6 +13,12 @@ function textOfParts(parts) {
 /** 将该条原生用户消息中的文本段装入同一个编辑框。附件和引用由原生消息单独保存。 */
 export function userInputText(content) {
   return textOfParts(content.flatMap(splitFileAttachmentInput))
+}
+
+/** 只取用户原话。问答的题目属于助手，多条答复也不能拼接成一次命中。 */
+export function inputTexts(item) {
+  if (item.type !== 'userMessage') return []
+  return questionReplies(item.content)?.map(reply => reply.answer) ?? [userInputText(item.content)]
 }
 
 /** 只从同一条消息截取首次命中。查询词由调用方统一转小写，片段沿用侧栏长度。 */

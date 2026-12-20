@@ -75,7 +75,7 @@ function* historyChangeFrames({ turn, items, onlyIfLoaded }, lastPage, watchingS
 
 /** 每个会话独立跟随原生历史，当前查看者还共享运行中的交互与助手文字。 */
 export function createWatchRoute(socketPath, ownerSignal, questions, backgroundTerminals, readDraftPlanMode, steers, readPreferences,
-  watchTitleHistory, models, imageViews, watchCompact) {
+  watchTitleHistory, models, imageViews, watchCompact, inputs) {
   const watchNativeUnread = createNativeUnreadMonitor()
   const watchCatalogActivity = createCatalogActivityMonitor()
   const weeklyCalibration = createWeeklyCalibration(ownerSignal)
@@ -457,7 +457,10 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
                 void readCatalogUpdates()
                 if (observeAccountQuota) updateAccountQuota = observeAccountRateLimits(connection.request, send, signal)
                 watchNativeUnread(sqliteHome, send, signal)
-                watchCatalogActivity(sqliteHome, send, signal)
+                watchCatalogActivity(sqliteHome, frame => {
+                  send(frame)
+                  inputs?.()?.activity(frame.entries.map(([id]) => id))
+                }, signal)
                 if (observeBackgroundTerminals) backgroundTerminals?.watch(send, signal)
                 await connection.closed
                 return

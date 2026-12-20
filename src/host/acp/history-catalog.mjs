@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { acpMessageText } from '../../shared/acp-messages.js'
 import { turnMessages } from './history-read.mjs'
 import { AcpHostError } from './errors.mjs'
@@ -56,23 +57,34 @@ const searchCaches = new WeakMap()
 const maxCharacters = 8 * 1024 * 1024
 const searchBatch = 6
 
+function cacheFor(transport) {
+  let cache = searchCaches.get(transport)
+  if (!cache) searchCaches.set(transport, cache = {
+    entries: new Map(), size: 0, generation: 0, epoch: randomUUID(), revisions: new Map(),
+  })
+  return cache
+}
+
 // 原生通知可以先于目录刷新到达，时间戳也可能未变。正在读取的旧结果不能回填缓存。
 export function invalidateHistorySearch(transport, id) {
   const cache = searchCaches.get(transport)
   if (!cache) return
   cache.generation++
   if (id == null) {
+    cache.epoch = randomUUID()
+    cache.revisions.clear()
     cache.entries.clear()
     cache.size = 0
-  } else if (cache.entries.has(id)) {
+  } else {
+    cache.revisions.set(id, cache.generation)
+    if (!cache.entries.has(id)) return
     cache.size -= cache.entries.get(id).size
     cache.entries.delete(id)
   }
 }
 
 async function savedMessages(transport, info, record, signal, readLog) {
-  let cache = searchCaches.get(transport)
-  if (!cache) searchCaches.set(transport, cache = { entries: new Map(), size: 0, generation: 0 })
+  const cache = cacheFor(transport)
   const { generation } = cache
   const revision = record?.revision
   const key = info.sessionId
@@ -100,7 +112,7 @@ async function savedMessages(transport, info, record, signal, readLog) {
     messages = snapshot?.messages?.flatMap(({ text, role }) => typeof text === 'string' ? [{ text, role }] : [])
   }
   signal.throwIfAborted()
-  if (!messages) return []
+  if (!messages) throw new AcpHostError('无法获取会话正文。', 503)
   const size = messages.reduce((sum, value) => sum + value.text.length, 0)
   if (cacheable && cache.generation === generation && size <= maxCharacters && cache.entries.get(key) === previous
     && revision === record?.revision) {
@@ -114,6 +126,42 @@ async function savedMessages(transport, info, record, signal, readLog) {
     }
   }
   return messages
+}
+
+/** 仅内部 IPC 使用。版本随原生连接、目录通知和已加载会话变化，不把时间戳当作跨连接版本。 */
+export function inputRows(transport, caps, catalog, records, ids) {
+  const cache = cacheFor(transport)
+  const rows = []
+  for (const id of ids ?? new Set([...catalog.keys(), ...records.keys()])) {
+    const record = records.get(id)
+    const info = catalog.get(id)
+    if (!info && !record?.created && !record?.running) continue
+    const loaded = Boolean(record?.transport || record?.running || !info ||
+      !(transport.read || caps.sessionRead || caps.grok || caps.antigravity || caps.air?.includes('sessionTranscriptText')))
+    const source = info ?? record.info
+    const version = JSON.stringify([cache.epoch, cache.revisions.get(id), source.cwd, source.updatedAt,
+      loaded, loaded && record?.revision])
+    rows.push({ id, version, durable: !loaded && !info.running, loaded })
+  }
+  return rows
+}
+
+/** 已加载和只读历史沿用侧栏的角色解析。查询不会为只有 load 能力的 Agent 打开会话。 */
+export async function readIndexedInputs(transport, caps, catalog, records, expected, signal, readLog) {
+  const current = id => inputRows(transport, caps, catalog, records, [id])[0]
+  const results = await Promise.allSettled(expected.map(async ({ id, version }) => {
+    const row = current(id)
+    if (row?.version !== version) return
+    const record = records.get(id)
+    const snapshot = row.loaded ? record?.snapshot : undefined
+    if (snapshot?.historyWasPartial) return
+    const messages = row.loaded ? loadedMessages(snapshot?.log)
+      : await savedMessages(transport, catalog.get(id), record, signal, readLog)
+    if (current(id)?.version !== version) return
+    return messages.filter(message => message.role === 'user').map(message => message.text)
+  }))
+  signal.throwIfAborted()
+  return results.map(result => result.value)
 }
 
 /** 先查询原生全文索引，未被索引的在途轮次和仅有 list/load 的来源再搜索已加载记录。 */

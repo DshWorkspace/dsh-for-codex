@@ -1,3 +1,4 @@
+import { installCodexInputs } from './codex-input-index.mjs'
 import { installDelegation } from './codex-delegation.mjs'
 import { join } from 'node:path'
 import { createHistoryRoutes } from './history.mjs'
@@ -56,8 +57,9 @@ export async function installCodexHost(ctx, signal, profile, standalone, registe
     // 与首发共享草稿的提交顺序，两个动作可以用同一选择创建并复用 Git 检出。
     resolveDraftWorktree: (draftId, cwd, selection, signal) => submit(draftId, () => resolveWorktreeCwd(cwd, selection, signal)),
   }))
+  const inputs = installCodexInputs(ctx, process.env.DSH_CODEX_SOCKET, codexAvailable)
   for (const route of createHistoryRoutes(undefined, signal, cacheDirectory, ctx.attachments, submit,
-    (draftId, threadId) => terminalOwners.associate(draftId, threadId), createDshTitleProvider(ctx), models, codexAvailable)) {
+    (draftId, threadId) => terminalOwners.associate(draftId, threadId), createDshTitleProvider(ctx), models, codexAvailable, inputs)) {
     register(route)
   }
   const [{ formatCodexMarkdown }, { formatSessionMarkdown }, sessionMedia] = await Promise.all([

@@ -1,5 +1,5 @@
 import { AcpHostError } from './errors.mjs'
-import { catalogInfo, listHistory, searchHistory } from './history-catalog.mjs'
+import { catalogInfo, listHistory, searchHistory, invalidateHistorySearch, inputRows, readIndexedInputs } from './history-catalog.mjs'
 import { readGrokHistory, readTranscript, readHistoryOptions, replayEntry } from './history-read.mjs'
 import { compactTerminalOutputs } from '../../shared/acp-history.js'
 import { readAntigravityHistory, terminalOwnsSession, watchAntigravity } from './antigravity-history.mjs'
@@ -17,6 +17,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
   const pending = new Map()
   const writing = new Set()
   const subscriptions = new WeakMap()
+  const listed = new WeakSet()
   const options = new WeakMap()
   const observers = new WeakMap()
   const users = new WeakMap()
@@ -167,8 +168,12 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     transport.signal.throwIfAborted()
     const ids = new Set(rows.map(row => row.sessionId))
     if ((await transport.ready).sessionCapabilities?.list) {
+      if (cwd === undefined) listed.add(transport)
       for (const [id, item] of before) {
-        if ((cwd === undefined || item.cwd === cwd) && !ids.has(id) && discovered.get(id) === item) discovered.delete(id)
+        if ((cwd === undefined || item.cwd === cwd) && !ids.has(id) && discovered.get(id) === item) {
+          invalidateHistorySearch(transport, id)
+          discovered.delete(id)
+        }
       }
     }
     const current = []
@@ -179,6 +184,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
       if (previous !== latest) {
         if (latest) current.push(latest)
       } else {
+        if (!row.updatedAt || row.running) invalidateHistorySearch(transport, row.sessionId)
         remember(row)
         current.push(row)
       }
@@ -190,8 +196,14 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     if (method === '_session/list/changes') {
       const active = subscriptions.get(transport)
       if (!active || ![...active.values()].some(item => item.id === params.subscriptionId)) return true
-      for (const row of params.sessions ?? []) remember(catalogInfo(row))
-      for (const id of params.removed ?? []) discovered.delete(id)
+      for (const row of params.sessions ?? []) {
+        invalidateHistorySearch(transport, row.sessionId)
+        remember(catalogInfo(row))
+      }
+      for (const id of params.removed ?? []) {
+        invalidateHistorySearch(transport, id)
+        discovered.delete(id)
+      }
       return true
     }
     if (method !== 'session/update') return false
@@ -465,18 +477,30 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     if (!record.transport && records.get(record.info.sessionId) === record) record.applyOptions(transport, response)
   }
 
+  // 复用引用与导出的只读入口。只有 list/load 的来源不能为搜索启动写会话。
+  function inputReader(caps, signal) {
+    if (caps.sessionRead || caps.grok || caps.antigravity) return async info => {
+      const record = session(info.sessionId, info.cwd)
+      await read(record, signal, true)
+      return record.snapshot.log
+    }
+  }
+
+  async function inputs(transport, { rows, ids, catalog }, signal) {
+    const caps = await waitForRead(transport.ready, signal)
+    const result = rows
+      ? await readIndexedInputs(transport, caps, discovered, records, rows, signal, inputReader(caps, signal))
+      : inputRows(transport, caps, discovered, records, ids)
+    transport.signal.throwIfAborted()
+    return catalog ? { rows: result, complete: listed.has(transport) } : result
+  }
+
   async function action(body, signal, prepare) {
     if (!actions.has(body.action)) throw new AcpHostError('未知的会话操作。', 400)
     if (body.action === 'search') {
       const transport = connect()
       const caps = await waitForRead(transport.ready, signal)
-      // 复用引用与导出的只读入口。只有 list/load 的来源不能为搜索启动写会话。
-      const readLog = body.userInputs === true && (caps.sessionRead || caps.grok || caps.antigravity)
-        ? async info => {
-          const record = session(info.sessionId, info.cwd)
-          await read(record, signal, true)
-          return record.snapshot.log
-        } : undefined
+      const readLog = body.userInputs === true && inputReader(caps, signal)
       const result = await searchHistory(transport, discovered, records, body, signal, readLog)
       transport.signal.throwIfAborted()
       if (!body.userInputs) for (const { info } of result.items) discovered.set(info.sessionId, info)
@@ -501,6 +525,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         await checkWriter(transport, record)
         const result = await mutateHistory(transport, record, body, signal, prepare)
         transport.signal.throwIfAborted()
+        if (result.deleted || body.action === 'rewind') invalidateHistorySearch(transport, sessionId)
         if (result.deleted) {
           recent.delete(record)
           observers.get(record)?.controller.abort()
@@ -523,5 +548,5 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     })
   }
 
-  return { list, read, watch, notify, use, action, releaseWhenIdle, handles: action => actions.has(action) }
+  return { list, read, watch, notify, use, action, inputs, releaseWhenIdle, handles: action => actions.has(action) }
 }

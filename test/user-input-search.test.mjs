@@ -103,3 +103,54 @@ test('ACP 的普通侧栏搜索缓存无角色时，用户输入查询仍通过�
   assert.deepEqual((await search(f, 'known user')).items, [{ sessionId, snippet: 'known user' }])
   assert.deepEqual(f.calls.map(([method]) => method), ['_session/batch_get', '_session/read'])
 })
+
+test('ACP 索引只提取根会话原话，同时间戳失效、移除和重连不得复用旧版本', async t => {
+  const { invalidateHistorySearch } = await import('../src/host/acp/history-catalog.mjs')
+  let text = 'first'
+  const f = fixture({ sessionRead: true }, (method, params, notify) => {
+    assert.equal(method, '_session/read')
+    notify(chunk('user', text, 'one'))
+    notify(chunk('agent', 'reply', 'two'))
+    notify({ ...chunk('user', 'nested', 'three'), childSessionId: 'child' })
+    return {}
+  })
+  const inputs = request => f.history.inputs(f.transport, request, t.signal)
+  const rows = await inputs({})
+  assert.equal(rows.length, 1)
+  assert.deepEqual(await inputs({ rows }), [['first']])
+  text = 'second'
+  invalidateHistorySearch(f.transport, sessionId)
+  assert.deepEqual(await inputs({ rows }), [undefined])
+  const updated = await inputs({})
+  assert.deepEqual(await inputs({ rows: updated }), [['second']])
+  assert.notEqual((await f.history.inputs({ ...f.transport }, {}, t.signal))[0].version, updated[0].version)
+  f.discovered.clear()
+  assert.deepEqual(await inputs({ ids: [sessionId] }), [])
+  assert.deepEqual(await inputs({ rows: updated }), [undefined])
+})
+
+test('ACP 仅 load 的 Agent 不启动会话，不把临时正文写入持久层', async t => {
+  const f = fixture({ loadSession: true }, assert.fail)
+  const list = () => f.history.inputs(f.transport, {}, t.signal)
+  const rows = await list()
+  assert.equal(rows[0].durable, false)
+  assert.deepEqual(await f.history.inputs(f.transport, { rows }, t.signal), [[]])
+  f.record.applyHistory(f.transport, [{ kind: 'prompt', content: [{ type: 'text', text: '已加载' }] }])
+  assert.deepEqual(await f.history.inputs(f.transport, { rows }, t.signal), [undefined])
+  assert.deepEqual(await f.history.inputs(f.transport, { rows: await list() }, t.signal), [['已加载']])
+  assert.equal(f.calls.length, 0)
+})
+
+test('按原生游标提取 Codex 旧历史与远程分页记录，不拼接问答或遗漏插话', async () => {
+  const { readInputTexts } = await import('../src/host/user-input-search.mjs')
+  const reply = user(encodeQuestionReplies([{ questionItemId: 'id', question: '题目', answer: '答复' }]))
+  for (const historyMode of ['legacy', 'paginated']) {
+    const paginated = historyMode === 'paginated'
+    const rpc = async (method, { cursor }) => {
+      assert.equal(method, paginated ? 'thread/items/list' : 'thread/turns/list')
+      const items = cursor ? [reply] : [user('开头'), agent, user('后来')]
+      return page(paginated ? items.map(item => ({ item })) : [{ items }], cursor ? null : 'older')
+    }
+    assert.deepEqual(await readInputTexts(rpc, { id: 'id', historyMode }), ['开头', '后来', '答复'])
+  }
+})

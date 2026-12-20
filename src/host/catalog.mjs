@@ -128,7 +128,7 @@ async function loadCatalog(socketPath, signal, complete) {
 }
 
 /** 缓存同一进程使用的原生列表快照，完整扫描只在需要时补齐旧历史。 */
-export function createCatalogReader(socketPath, signal, cacheDirectory) {
+export function createCatalogReader(socketPath, signal, cacheDirectory, inputs) {
   let snapshot
   let refreshedAt = null
   let source
@@ -174,6 +174,7 @@ export function createCatalogReader(socketPath, signal, cacheDirectory) {
         refreshedAt = Date.now()
       }
       // 新会话发送之前只由 App Server 持有。清单缓存仅记录原生历史中的线程。
+      if (complete) inputs?.()?.warm(result.threads, false)
       if (complete && cacheDirectory) {
         const cachePath = catalogCachePath(cacheDirectory, socketPath || await findCodexSocket(signal))
         await saveCatalogCache(cachePath, { ...result, threads: persisted }, signal)

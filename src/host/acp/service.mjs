@@ -91,7 +91,7 @@ async function serve(profile, location) {
         peer.close()
       }
       peer.compatible = !retiring && input.protocol === protocol
-      return respond(stream, { identity, protocol, id: location.id, retiring })
+      return respond(stream, { identity, protocol, id: location.id, retiring, inputIndex: true })
     }
     if (!peer.compatible || retiring) throw new AcpHostError('ACP 服务协议不兼容。', 503)
     if (path === '/configure') {
@@ -111,6 +111,7 @@ async function serve(profile, location) {
         stream.once('close', () => observers.delete(stream))
         stream.write(JSON.stringify(draining) + '\n')
         return
+      case '/input-index': return respond(stream, await runtime.inputs(input, signal))
       case '/workspace': return respond(stream, runtime.workspace(input.agentId, input.sessionId))
       case '/file': return respond(stream, runtime.lookupFile(input.agentId, input.sessionId, input.attachmentId, input.name))
       case '/schedule/validate':

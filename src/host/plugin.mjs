@@ -1,3 +1,4 @@
+import { installAcpInputs } from './acp/input-index.mjs'
 import { codexSchedulePath } from '../shared/schedule-for-codex.js'
 import pkg from '../../package.json' with { type: 'json' }
 import { installDualWebEntry, installStandaloneAcpEntry } from './dual-web-entry.mjs'
@@ -58,7 +59,8 @@ export async function apply(ctx, { sharedWeb = false, acpAgents = [] } = {}) {
     return mode === 'aggregate' || acpModeAgentId(mode) !== undefined
   }
   if (settings) {
-    acpRuntime = await openAcpClient(profile, settings, owner.signal, ctx.attachments, message => ctx.logger.warn(message))
+    acpRuntime = await openAcpClient(profile, settings, owner.signal, ctx.attachments, message => ctx.logger.warn(message),
+      installAcpInputs(ctx, settings, acpAvailable))
     ctx.effect(() => ctx.connection.fetch.register(settings.route))
     for (const route of acpRuntime.routes) registerRoute({
       ...route, fetch: request => acpAvailable() ? route.fetch(request) : new Response(null, { status: 404 }),

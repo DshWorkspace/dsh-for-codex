@@ -291,6 +291,11 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
   }
 
   return { setConfiguration, session, changes, create, list, watch, write, history, quota: quota.read,
+    inputs(request, signal) {
+      assertEnabled()
+      if (!current || outdated()) throw new AcpHostError('ACP 来源连接已变化。', 503)
+      return history.inputs(current.transport, request, signal)
+    },
     info: id => startup && (records.get(id)?.created || discovered.has(id)) ? records.get(id)?.info ?? discovered.get(id) : undefined,
     snapshot: id => startup && (records.get(id)?.created || discovered.has(id)) ? records.get(id)?.snapshot : undefined,
     // 暂停的队列仍需等待下一次显式操作，但不能阻挡原有的启动参数切换。
@@ -470,6 +475,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
     }),
   ]
   return { routes, drainingAgents, workspace, snapshot, setAgents,
+    inputs: (request, signal) => agent(request.agentId).inputs(request, signal),
     get active() { return Array.from(runtimes.values()).some(runtime => runtime.active) },
     lookupFile: (id, sessionId, attachmentId, name) => findAcpFile(snapshot(id, sessionId), id, sessionId, attachmentId, name),
     schedule: createAcpSchedule({ agent, ownerSignal, files }),

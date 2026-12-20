@@ -1,31 +1,47 @@
 import { iterateCodexPages } from './app-server.mjs'
 import { readThreadTurns } from './live-history.mjs'
-import { inputSnippet, userInputText } from '../shared/user-input.js'
-import { questionReplies } from '../shared/question-replies.js'
+import { inputSnippet, inputTexts } from '../shared/user-input.js'
 
-/** 匹配同一条用户消息的显示文本。异步问答的题目来自助手，只有答复属于用户输入。 */
 function matchItem(item, term) {
-  if (item.type !== 'userMessage') return
-  const replies = questionReplies(item.content)
-  if (!replies) return inputSnippet(userInputText(item.content), term)
-  for (const { answer } of replies) {
-    const hit = inputSnippet(answer, term)
+  for (const text of inputTexts(item)) {
+    const hit = inputSnippet(text, term)
     if (hit) return hit
   }
+}
+
+/** 旧会话按完整轮次倒序查找，同一轮保持原生顺序。 */
+async function* legacyItems(rpc, threadId) {
+  const pages = iterateCodexPages(cursor => readThreadTurns(rpc, {
+    threadId, cursor, itemsView: 'full', limit: 25, sortDirection: 'desc',
+  }))
+  for await (const { data } of pages) {
+    for (const { items } of data) yield* items
+  }
+}
+
+/** 非本机投影和活动会话只经所属 App Server 获取，轮首摘要会遗漏插话。 */
+export async function readInputTexts(rpc, { id: threadId, historyMode }) {
+  const texts = []
+  if (historyMode === 'paginated') {
+    const pages = iterateCodexPages(cursor => rpc('thread/items/list', {
+      threadId, cursor, limit: 100, sortDirection: 'desc',
+    }))
+    for await (const { data } of pages) {
+      for (const { item } of data) texts.push(...inputTexts(item))
+    }
+  } else {
+    for await (const item of legacyItems(rpc, threadId)) texts.push(...inputTexts(item))
+  }
+  return texts
 }
 
 /** 会话搜索和命中位置均不带角色。按轮次合并条目读取，不能根据 ID 前缀或摘要推断角色。 */
 async function matchThread(rpc, { id: threadId, historyMode }, searchTerm) {
   const term = searchTerm.toLowerCase()
   if (historyMode === 'legacy') {
-    const pages = iterateCodexPages(cursor => readThreadTurns(rpc, {
-      threadId, cursor, itemsView: 'full', limit: 25, sortDirection: 'desc',
-    }))
-    for await (const { data } of pages) {
-      for (const { items } of data) for (const item of items) {
-        const hit = matchItem(item, term)
-        if (hit) return hit
-      }
+    for await (const item of legacyItems(rpc, threadId)) {
+      const hit = matchItem(item, term)
+      if (hit) return hit
     }
     return
   }
