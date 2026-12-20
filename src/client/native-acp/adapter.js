@@ -125,7 +125,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     return true
   }
 
-  function remember(sessionId, info, observed) {
+  function remember(sessionId, info, observed, completedInBackground = false) {
     const previous = infos.get(sessionId)
     const next = { ...previous, ...info, ...observed }
     if (info && !Object.hasOwn(info, 'title')) delete next.title
@@ -149,9 +149,12 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
         return false
       }
     }
-    if (previous && !next.blank && !next.running && (previous.running || nextTime > previousTime)
-      && !Object.hasOwn(receipts.getSnapshot(), sessionId)) {
-      receipts.set({ ...receipts.getSnapshot(), [sessionId]: previous.running ? 0 : previousTime })
+    if (previous && !next.blank && !next.running && (previous.running || nextTime > previousTime)) {
+      const reads = receipts.getSnapshot()
+      // 终端可能仅更新空闲摘要，消息时间仍等于离开时的已读回执。保留手动未读标记。
+      if (!Object.hasOwn(reads, sessionId) || (completedInBackground && reads[sessionId] === Date.parse(next.updatedAt))) {
+        receipts.set({ ...reads, [sessionId]: previous.running ? 0 : previousTime })
+      }
     }
     infos.set(sessionId, next)
     if (next.firstPromptId) {
@@ -228,13 +231,18 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       const fiber = ctx.plugin(() => {})
       const session = createAcpSession(fiber.ctx.extend({ [scopeId]: token }), signal, agent.id, info, (latest, observed) => {
         if (bindings.get(id)?.token !== token || !infos.has(id)) return
-        const { log, turns, ...state } = observed
+        const { log, turns, status, ...state } = observed
+        // 切走后只跟随终端当前轮次。断线和重连时的加载帧都不能证明本轮结束。
+        const background = status !== undefined && !observer.getSnapshot().connectionCount
+        if (background && status !== 'running' && status !== 'idle') return
         if (log) {
           updateHistory(log, turns)
           if (turns.length) state.hasPrompts = true
         }
         if (latest?.running) state.running = true
-        if (remember(id, latest, state)) publish()
+        const completed = background && status === 'idle'
+        if (completed) record.disconnect()
+        if (remember(id, latest, state, completed)) publish()
       }, open, requestId => {
         if (infos.get(id)?.firstPromptId) return
         const submitted = submittedDrafts.getSnapshot()
@@ -258,7 +266,10 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     const lifetime = options.signal ? AbortSignal.any([options.signal, signal]) : signal
     const reference = retainSession(observer, record.binding, connection ? record.ready : undefined,
       { ...options, signal: lifetime }, info => {
-        if (!info.connectionCount) record.disconnect()
+        // agy 的标准目录没有外部终端运行状态。最近视图沿用已有订阅，直到本轮结束。
+        const { running, acpCapabilities, acpManagement } = record.binding.session.getSnapshot()
+        const following = info.retainedBy.recentViews && running && acpCapabilities?.antigravity && acpManagement?.attached === false
+        if (!info.connectionCount && !following) record.disconnect()
         if (!info.referenceCount) {
           bindings.delete(id)
           void record.fiber.dispose()

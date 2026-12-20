@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict'
+import { appendFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { setTimeout as pause } from 'node:timers/promises'
 import { build } from 'esbuild'
 import { AcpSession } from '../src/host/acp/session.mjs'
+import { sessionStream } from '../src/host/acp/session-stream.mjs'
+import { input, sessionId, step, terminal } from './support/acp-history.mjs'
 
 const cwd = '/fixture/acp'
 const rawId = 'same-native-id'
@@ -67,6 +72,7 @@ async function fixture(t, singleSource = false, agentCapabilities = capabilities
 
   let ready = Promise.withResolvers()
   const calls = []
+  const watches = []
   let rejectNextPrompt
   t.mock.method(globalThis, 'fetch', async (input, options = {}) => {
     const url = new URL(input)
@@ -77,6 +83,7 @@ async function fixture(t, singleSource = false, agentCapabilities = capabilities
       return Response.json({ sessions: [info], capabilities: agentCapabilities })
     }
     if (url.pathname === '/web/api/acp/watch') {
+      watches.push(options.signal)
       const body = new ReadableStream({ start: ready.resolve })
       return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
     }
@@ -139,7 +146,7 @@ async function fixture(t, singleSource = false, agentCapabilities = capabilities
     rejectNextPrompt = failed.resolve
     return failed.promise
   }
-  return { source, aggregate, nativeWorkspaces, conversation, calls, emit, closeWatch, failPrompt, installAcpModelPicker }
+  return { source, aggregate, nativeWorkspaces, conversation, calls, watches, emit, closeWatch, failPrompt, installAcpModelPicker }
 }
 
 test('自定义 ACP 来源在握手宣告额度后才请求，普通刷新不重复读，撤销能力后清空', async t => {
@@ -415,6 +422,81 @@ test('ACP 编辑重发从提交到原生消息接手持续显示气泡，失败�
   await emit([{ kind: 'prompt', time: 1002, requestId, content: [{ type: 'text', text }] }], 'running', { capabilities: caps })
   assert.equal(user().data.source.rpcId, requestId)
   assert.deepEqual(pending(), [])
+})
+
+for (const summaryOnly of [false, true]) {
+  test(`agy 终端切走后${summaryOnly ? '只更新空闲摘要' : '写入最终回复'}，侧栏结束运行并提示未读`, { timeout: 5000 }, async t => {
+    const f = await terminal(t)
+    const caps = await f.transport.ready
+    const { source, aggregate } = await fixture(t, summaryOnly, caps)
+    using db = new DatabaseSync(join(f.transport.antigravityHome, 'conversation_summaries.db'))
+    db.exec('PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, step_count INTEGER, status TEXT)')
+    await writeFile(f.file, input(0, '开始'))
+    const streams = []
+    t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+      if (url.pathname.endsWith('/sessions')) return Response.json({ sessions: [f.record.info], capabilities: caps })
+      assert.equal(url.pathname, '/web/api/acp/watch')
+      streams.push(signal)
+      await f.history.watch(f.record, signal)
+      return sessionStream(f.record, signal, () => {}, true)
+    })
+    await source.sessions.refresh()
+    const { sessions } = aggregate
+    const id = source.id + ':' + sessionId
+    const row = () => sessions.list.getSnapshot().byId[id]
+    const view = sessions.retain(id, { source: 'mainView' })
+    await view.ready
+    assert.equal(row().running, true)
+    source.sessions.mark(sessionId, false)
+    // DSH 先保留最近视图，再释放主视图。目录本身不提供终端运行状态。
+    const recent = sessions.retain(id, { source: 'recentViews' })
+    view.release()
+    await source.sessions.refresh()
+    assert.equal(row().running, true)
+    assert.deepEqual(source.sessions.unreadIds(), [])
+    assert.equal(streams[0].aborted, false)
+    const stopped = Promise.withResolvers()
+    streams[0].addEventListener('abort', stopped.resolve, { once: true })
+    if (summaryOnly) db.prepare('INSERT INTO conversation_summaries VALUES (?, 1, ?)').run(sessionId, 'CASCADE_RUN_STATUS_IDLE')
+    else await appendFile(f.file, step(1, 'PLANNER_RESPONSE', '完成'))
+    await stopped.promise
+    assert.equal(row().running, false)
+    assert.deepEqual(source.sessions.unreadIds(), [sessionId])
+    assert.equal(streams.length, 1)
+    assert.deepEqual(f.calls, [])
+    source.sessions.mark(sessionId, false)
+    assert.deepEqual(source.sessions.unreadIds(), [])
+    recent.release()
+    assert.equal(sessions.binding(id), undefined)
+  })
+}
+
+test('agy 终端在后台重连时不提前结算，切回共用订阅，最后一个视图退出即释放', async t => {
+  const caps = { ...capabilities, antigravity: true }
+  const { source: { sessions }, emit, watches } = await fixture(t, true, caps)
+  const terminal = { capabilities: caps, acpManagement: { attached: false, tasks: [] } }
+  const log = [update('user_message_chunk', '工作', true)]
+  const view = sessions.retain(rawId, { source: 'mainView' })
+  await emit(log, 'running', terminal)
+  const recent = sessions.retain(rawId, { source: 'recentViews' })
+  view.release()
+  for (const status of ['unavailable', 'opening', 'running']) {
+    await emit(log, status, terminal)
+    assert.equal(sessions.list.getSnapshot().byId[rawId].running, true)
+    assert.deepEqual(sessions.unreadIds(), [])
+  }
+  const reopened = sessions.retain(rawId, { source: 'mainView' })
+  recent.release()
+  await emit([...log, update('agent_message_chunk', '完成', true)], 'idle', terminal)
+  assert.equal(sessions.list.getSnapshot().byId[rawId].running, false)
+  assert.equal(watches.length, 1)
+  assert.equal(watches[0].aborted, false)
+  await emit(log, 'running', terminal)
+  const last = sessions.retain(rawId, { source: 'recentViews' })
+  reopened.release()
+  last.release()
+  assert.equal(watches[0].aborted, true)
+  assert.equal(sessions.binding(rawId), undefined)
 })
 
 test('运行中的文字分片不反复刷新聚合目录，改名和结束即时公布最新活动', async t => {

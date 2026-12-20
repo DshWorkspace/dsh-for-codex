@@ -183,7 +183,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
       next.lastAgentError = error ? acpFailure(error).message : null
     })
     const snapshotState = state.getSnapshot()
-    publish(snapshot.info, { running: snapshotState.running, blank: snapshotState.blank, log, turns })
+    publish(snapshot.info, { status, running: snapshotState.running, blank: snapshotState.blank, log, turns })
     eventSource.replace(entries, false)
     if (!from || context.getSnapshot().calls !== projected.acpCalls || status !== 'running'
       || log.slice(from).some(entry => !['agent_message_chunk', 'agent_thought_chunk'].includes(entry.update?.sessionUpdate))) {
