@@ -14,7 +14,7 @@ import { runningSummary } from './antigravity-subagents.mjs'
 import { antigravityAnswers, antigravityQuestions } from './antigravity-questions.mjs'
 
 /** 只解析本机 agy 的数据目录。CLI 自身的日志目录 cli_dir_name 不影响会话库。 */
-export function antigravityHome({ command, args = [], env = {} }) {
+export function antigravityPaths({ command, args = [], env = {} }) {
   if (acpAgentBrand(command) !== 'antigravity' || args[0] !== 'acp') return
   const home = (process.platform === 'win32' ? env.USERPROFILE : env.HOME) || homedir()
   let gemini = join(home, '.gemini')
@@ -27,7 +27,11 @@ export function antigravityHome({ command, args = [], env = {} }) {
     if (flag[1].startsWith('app')) app = value
     else if (isAbsolute(value)) gemini = value
   }
-  return join(gemini, app)
+  return { gemini, app, home: join(gemini, app) }
+}
+
+export function antigravityHome(config) {
+  return antigravityPaths(config)?.home
 }
 
 // 进程退出后锁文件仍存在。只检查已存在的文件，不创建、删除或长期占用锁。

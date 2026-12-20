@@ -265,6 +265,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           if (!content.length) continue
           if (usedStep) row.nextStep(item.time)
           row.assistant(item.time, id, content, { kind: 'model', provider, model: item.model ?? '' }, {
+            ...(waiting && active && { acpWaitingQuestion: true }),
             ...(capabilities?.antigravity && item.answerPosition != null && { acpPosition: item.answerPosition }),
             ...(item.plan && { acpPlan: item.blocks[0].text }),
           })

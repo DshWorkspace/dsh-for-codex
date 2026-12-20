@@ -133,11 +133,15 @@
 
 - **Grok** 使用 `grok`，在 DSH Host 运行用户的环境中安装并登录 Grok Build。新版 Grok 预设默认使用 Agent Host。 [Grok ACP 入口](https://docs.x.ai/build/cli/headless-scripting#acp)
 - **Claude Code** 使用 `claude-agent-acp`，在 Host 上安装适配器并按其说明配置认证。 [Claude Agent ACP 安装说明](https://github.com/agentclientprotocol/claude-agent-acp#standalone-executables)
-- **Antigravity** 使用 `agy acp`。在 DSH Host 上安装 Antigravity CLI 1.5.0 或更新版本。尚未登录时，以 Host 运行用户执行 `agy acp --login`。 [Antigravity ACP 说明](https://antigravity.google/docs/cli/acp/)
+- **Antigravity** 新增预设默认在本机使用官方 Web UI，需 Antigravity CLI 1.6.0 或更新版本。以 Host 运行用户执行 `agy login` 登录。原有来源继续使用 [ACP](https://antigravity.google/docs/ide/extensions/acp/)（1.5.0 起），可在「编辑」里打开「本机使用 Antigravity Web UI」，按提示刷新。
 
 启动参数使用 JSON 字符串数组。若命令不在 Host 的 `PATH` 中，请填写绝对路径。可选的环境变量由 Host 在启动 Agent 时传入。已保存的值在网页中遮蔽。
 
 添加后按网页提示刷新。共存实例打开聚合页，极简实例打开默认页面，再从「新建会话」选择 Agent，或在侧栏打开已有会话。发送文本、查看工具进度、回应审批和取消均在会话内完成。已有会话的列出、历史重放、续聊和会话选项取决于 Agent 支持的 ACP 能力。 [ACP 会话协议](https://agentclientprotocol.com/protocol/v1/session-setup)
+
+使用本机 Web UI 时，请从运行 Host 的电脑用 `localhost` 或 `127.0.0.1` 打开 DSH。工作区、侧栏和标题栏仍在 DSH，首条消息、模型、工具、问答、审批和停止由官方聊天区处理。首次使用时按官方提示选择隐私偏好。官方输入框使用 agy 自己的设置，未发送的文字不会在不同来源之间搬移，切换页面或刷新前请自行保留。下文的 ACP 输入栏、默认值、MCP 和回复操作适用于 ACP 界面。
+
+远程浏览器和后台投递沿用 ACP。同一会话被其他入口占用时，只能查看。关闭正在工作的官方页面不会取消任务，重新打开原会话即可继续处理。要换到其他入口发送，先让原任务结束并离开原页面，等几秒再连接。不要分享官方 Web UI 的启动地址。
 
 Grok、Claude Code、Antigravity 和提供额度接口的自定义 ACP 来源共用输入栏的额度圆环。可用读数取决于 Host 上实际登录的账户及 Agent 支持的额度接口。只返回部分周期时显示已有额度，全部缺失时隐藏圆环。刷新暂时失败且上次读数仍有效时，详情会注明上次读取时间。
 

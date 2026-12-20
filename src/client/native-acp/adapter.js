@@ -1,4 +1,7 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
+import { hubParent } from '../../shared/acp-presets.js'
+import { isLocalSessionId } from '../../shared/local-session.js'
 import { isAbsoluteWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
 import { acpDefaults } from './defaults.js'
 import { acpFailure, acpSubagentAddress, createAcpSession } from './session.js'
@@ -15,6 +18,7 @@ import { retentionFor, retainSession } from '../native-dsh/session-retention.js'
 
 /** ACP 来源使用 Agent 原生 ID，聚合控制器负责添加浏览器展示前缀。 */
 export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
+  const web = agent.connection === 'web-ui' && hubParent(globalThis.location)
   const infos = new Map()
   const bindings = new Map()
   const retention = new Map()
@@ -102,6 +106,8 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       const title = (parentId && infos.get(parentId)?.childLabels?.[id]) || info.title
       const row = byId[id] = {
         id, cwd, ...(worktree && { worktree }), ...(model && { model }), ...(title && { title }), displayTitle: title || directoryTitle(cwd),
+        ...(info.hubActive && { hubActive: true }),
+        ...(info.waiting && running && { webWaiting: info.openQuestion ? 'question' : 'approval' }),
         updatedAt: Date.parse(updatedAt) || 0, blank: Boolean(blank), running: Boolean(running),
         retainedBy: retention.get(id)?.getSnapshot().retainedBy ?? {},
       }
@@ -148,6 +154,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     const previous = infos.get(sessionId)
     const next = { ...previous, ...info, ...observed }
     if (info && !Object.hasOwn(info, 'title')) delete next.title
+    if (!next.running) delete next.waiting
     // 目录请求和实时快照可能乱序到达，保留已经显示的较新时间。
     const previousTime = Date.parse(previous?.updatedAt)
     const nextTime = Date.parse(next.updatedAt)
@@ -213,13 +220,15 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     return refreshWork ??= (async () => {
       try {
         const before = new Map(infos)
-        const result = await acpRequest('sessions', { agentId: agent.id }, signal)
+        const result = await acpRequest('sessions', { agentId: agent.id, ...(web && { web: '1' }) }, signal)
         signal.throwIfAborted()
         capabilities.set(result.capabilities)
         const ids = new Set()
         for (const info of result.sessions) {
           ids.add(info.sessionId)
-          if (infos.get(info.sessionId) === before.get(info.sessionId)) remember(info.sessionId, info)
+          if (infos.get(info.sessionId) === before.get(info.sessionId)) remember(info.sessionId, {
+            ...info, hubActive: info.hubActive === true,
+          })
         }
         if (result.capabilities?.sessionCapabilities?.list) {
           for (const [id, info] of before) {
@@ -271,7 +280,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
         const pending = submitted.find(item => item.sessionId === id)
         if ((!info.blank && !pending) || pending?.requestId === requestId) return
         submittedDrafts.set([...submitted.filter(item => item !== pending), { sessionId: id, requestId }])
-      })
+      }, web)
       const updateHistory = attachAcpHistory(session.binding, capabilities, (op, fields) => action(id, op, fields),
         () => setArchived(id, false))
       session.binding.session.rename = async title => {
@@ -318,6 +327,13 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       && JSON.stringify(infos.get(id).additionalDirectories ?? []) === JSON.stringify(roots)
     const existing = blank(sessionId) ? sessionId : list.getSnapshot().ids.find(blank)
     if (existing) return existing
+    if (web) {
+      // 只有官方输入框实际发送时才由 Hub 分配会话 ID。草稿不写入 agy 目录。
+      const id = 'web-new-' + randomUUID()
+      remember(id, { sessionId: id, cwd: directory, blank: true, webDraft: true, updatedAt: new Date().toISOString() })
+      publish()
+      return id
+    }
     let work = creating.get(key)
     if (!work) {
       const defaults = acpDefaults(agent.id).selections.getSnapshot()
@@ -418,16 +434,42 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
           await refresh()
         }, () => {})
     }
-    if (agent.connection !== 'agent-host') {
+    if (agent.connection !== 'agent-host' && !web) {
       const timer = setInterval(update, 30000)
       signal.addEventListener('abort', () => clearInterval(timer), { once: true })
     }
   }
   if (nativeWorkspaces) ctx.effect(() => nativeWorkspaces.list.subscribe(publish))
   return {
-    id: agent.id, name: agent.name, brand: agent.brand, kind: 'acp', sessions, workspaces, capabilities,
+    id: agent.id, name: agent.name, brand: agent.brand, connection: agent.connection, kind: 'acp', sessions, workspaces, capabilities,
+    web: web && {
+      info: id => infos.get(id),
+      changed(rows) {
+        let changed = false
+        for (const { cascadeId, summary } of rows) {
+          const info = infos.get(cascadeId)
+          const waiting = Boolean(summary?.waitingSteps?.length)
+          if (info && !info.parentId && Boolean(info.waiting) !== waiting) {
+            infos.set(cascadeId, { ...info, waiting })
+            changed = true
+          }
+        }
+        if (changed) publish()
+      },
+      // 服务已按本机摘要核对归属。先让导航取得正式会话，再释放旧草稿。
+      adopt(previous, info, select) {
+        remember(info.sessionId, info)
+        if (isLocalSessionId(previous)) registerDirectory(info.cwd)
+        publish()
+        select(info.sessionId)
+        if (isLocalSessionId(previous)) {
+          infos.delete(previous)
+          publish()
+        }
+      },
+    },
     modelOptions: acpDefaults(agent.id).options,
-    accountQuota: createAcpAccountQuota(agent, signal, capabilities),
+    accountQuota: web ? undefined : createAcpAccountQuota(agent, signal, capabilities),
     start: () => refresh().catch(() => {}),
     async loadSession(id, requestSignal) {
       requestSignal?.throwIfAborted()

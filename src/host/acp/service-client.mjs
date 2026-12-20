@@ -5,11 +5,12 @@ import { json, readJsonBody } from '../json-route.mjs'
 import { connectAcpService, serviceCall, serviceStream } from './service-launch.mjs'
 import { AcpHostError, publicAcpError } from './errors.mjs'
 import { createAcpFiles } from './files.mjs'
+import { hubParent } from '../../shared/acp-presets.js'
 
 // 逐个注册现有网页入口。请求 URL、请求头和请求体都不能选择内部 IPC 操作。
 const operations = [
   ['agents', 'GET'], ['quota', 'GET'], ['sessions', 'GET'], ['watch', 'GET'], ['action', 'POST'],
-  ['session-references', 'POST'], ['session-export', 'GET'],
+  ['session-references', 'POST'], ['session-export', 'GET'], ['hub', 'POST'],
 ]
 
 /** 插件只持有一个 Profile 的客户端。连接失效后，下一个请求重新握手，绝不重放原请求。 */
@@ -81,6 +82,14 @@ export async function openAcpClient(profile, settings, owner, attachments, warn,
     call('/file', { agentId, sessionId, attachmentId, name }))
 
   async function forward(path, request) {
+    // DSH 的精确路由只允许 owner。Hub 入口还要求同源的回环页面，不能按请求体指定目标。
+    if (path === '/api/acp/hub') {
+      const origin = request.headers.get('origin')
+      const page = origin && URL.canParse(origin) && new URL(origin)
+      if (!page || page.origin !== origin || !hubParent(page) || page.host !== request.headers.get('host')) {
+        return json({ error: 'Antigravity Web UI 仅供本机浏览器使用。' }, 403)
+      }
+    }
     const session = await connected()
     if (!session) return path === '/api/acp/agents' ? json({ agents: [] }) : new Response(null, { status: 404 })
     const input = { search: new URL(request.url).search }

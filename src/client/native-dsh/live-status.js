@@ -46,20 +46,26 @@ export function describeLiveStatus({ mode = 'history', reconnecting, status, las
   return { mode: undefined, activity: status?.type === 'active' ? undefined : turnOutcome }
 }
 
-/** 向 DSH 发布 Codex 的等待标记。Codex 保留实际请求，释放标记无需替用户处理。 */
+function codexPending(threads, aggregate) {
+  const pending = new Map()
+  for (const { id, status } of threads) {
+    if (status?.type !== 'active') continue
+    // 沿用 DSH 问答优先于审批的顺序。Codex 全局状态只提供类型，不提供可回复的请求。
+    const displayId = aggregate ? codexDisplaySessionId(id) : id
+    if (status.activeFlags?.includes('waitingOnUserInput')) pending.set(displayId, 'question')
+    else if (status.activeFlags?.includes('waitingOnApproval')) pending.set(displayId, 'approval')
+  }
+  return pending
+}
+
+/** 外部来源保留实际请求。这里只发布等待标记，释放时不替用户作答。 */
 export function publishPendingStatus(catalog, publish, aggregate = false) {
   const published = new Map()
   let sequence = 0
 
   function sync() {
-    const pending = new Map()
-    for (const { id, status } of catalog.getSnapshot().threads) {
-      if (status?.type !== 'active') continue
-      // 沿用 DSH 问答优先于审批的顺序。Codex 全局状态只提供类型，不提供可回复的请求。
-      const displayId = aggregate ? codexDisplaySessionId(id) : id
-      if (status.activeFlags?.includes('waitingOnUserInput')) pending.set(displayId, 'question')
-      else if (status.activeFlags?.includes('waitingOnApproval')) pending.set(displayId, 'approval')
-    }
+    const snapshot = catalog.getSnapshot()
+    const pending = snapshot.pendingInteractions ?? codexPending(snapshot.threads, aggregate)
     for (const [id, { kind, remove }] of published) {
       if (pending.get(id) === kind) continue
       remove()
@@ -67,7 +73,7 @@ export function publishPendingStatus(catalog, publish, aggregate = false) {
     }
     for (const [sessionId, kind] of pending) {
       if (published.has(sessionId)) continue
-      const remove = publish({ sessionId, kind, key: `codex-status:${++sequence}` }, async () => {})
+      const remove = publish({ sessionId, kind, key: `external-status:${sessionId}:${++sequence}` }, async () => {})
       published.set(sessionId, { kind, remove })
     }
   }

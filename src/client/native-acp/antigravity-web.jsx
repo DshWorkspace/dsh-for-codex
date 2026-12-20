@@ -1,0 +1,152 @@
+import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { WEB_BROWSER_SANDBOX } from '@deepseek-ai/dsh-client-ui-sidebar-browser/src/client/view/IframePresentation.ts'
+import browser from '@deepseek-ai/dsh-client-ui-sidebar-browser/src/client/view/Browser.module.css'
+import conversation from '@deepseek-ai/dsh-client-ui-conversation/src/client/skeleton/ConversationRoot.module.css'
+import { adaptSlot } from '../native-dsh/slot-adapter.js'
+import { openAntigravityFrame } from './antigravity-bridge.js'
+
+const locale = 'acp.antigravity.web'
+const labels = {
+  zh: { loading: '正在打开 Antigravity…', retry: '重新连接', occupied: '此会话正在其他入口使用，当前仅供查看。',
+    failed: '无法连接 Antigravity Web UI。请核对本机登录和 agy 版本，或在 ACP Agents 中切回 ACP。' },
+  en: { loading: 'Opening Antigravity…', retry: 'Reconnect', occupied: 'Another client owns this conversation. Read-only.',
+    failed: 'Cannot reach Antigravity Web UI. Check sign-in and the local agy version, or switch to ACP in ACP Agents.' },
+}
+const HeaderOnly = createContext(false)
+
+function HubFrame({ scope, visit, t, busy }) {
+  const frame = useRef(null)
+  const [error, setError] = useState()
+  const [loading, setLoading] = useState(true)
+  const [attempt, retry] = useState(0)
+  const { sessions } = visit.source
+  const row = useSyncExternalStore(sessions.list.subscribe, () => sessions.list.getSnapshot().byId[visit.raw])
+  useEffect(() => {
+    // 官方视图可能先结束渲染，稍后才收到标题和最后活动时间。同一轮的新时间仍属于已读。
+    if (loading || error || !row || row.blank || row.running) return
+    const id = requestAnimationFrame(() => {
+      if (scope.uiWorkspace.selection.getSnapshot().sessionId !== visit.id
+        || document.visibilityState !== 'visible' || !document.hasFocus()) return
+      const read = sessions.receipts.getSnapshot()[row.id]
+      if (read !== null && read !== row.updatedAt) sessions.mark(row.id, false)
+    })
+    return () => cancelAnimationFrame(id)
+  }, [row, loading, error, sessions, scope, visit])
+  useEffect(() => {
+    const { source } = visit
+    const owner = new AbortController()
+    const navigation = scope.uiWorkspace
+    const selected = () => !owner.signal.aborted && navigation.selection.getSnapshot().sessionId === visit.id
+    const timer = setTimeout(() => failed(), 60000)
+    function failed(message, status) {
+      if (!selected()) return
+      owner.abort()
+      if (status === 409) busy(visit.id)
+      else setError(message || t('failed'))
+    }
+    function select(id) {
+      if (!selected()) return
+      visit.id = source.sessionId(id)
+      navigation.openSession(visit.id)
+    }
+    const theme = scope.get('theme')?.getTheme().active.colorScheme ?? 'light'
+    const callbacks = {
+      failed,
+      ready() { clearTimeout(timer); setLoading(false) },
+      adopt(info) {
+        if (!selected()) return
+        source.web.adopt(visit.raw, info, select)
+        visit.raw = info.sessionId
+      },
+      async draft() {
+        if (!selected()) return
+        const id = await source.sessions.create({ cwd: visit.info.cwd })
+        if (selected()) { visit.raw = id; select(id) }
+      },
+      changed(rows) {
+        if (selected()) source.web.changed(rows)
+      },
+    }
+    void openAntigravityFrame(frame.current, source, source.web.info(visit.raw) ?? visit.info, theme, callbacks, owner.signal)
+      .catch(() => failed())
+    return () => { clearTimeout(timer); owner.abort() }
+  }, [visit, attempt])
+
+  return <div className={browser.content}>
+    {!error && <iframe ref={frame} title="Antigravity" className={browser.frame}
+      sandbox={WEB_BROWSER_SANDBOX} referrerPolicy="no-referrer" />}
+    {(error || loading) && <div role={error ? 'alert' : 'status'} className={browser.restore}>
+      <span className={browser.restoreLabel}>Antigravity</span>
+      <p className={browser.restoreTitle}>{error ?? t('loading')}</p>
+      {error && <Button variant="outline" onClick={() => {
+        setError(undefined)
+        setLoading(true)
+        retry(value => value + 1)
+      }}>{t('retry')}</Button>}
+    </div>}
+  </div>
+}
+
+// 会话作用域在草稿变成正式会话时会重建。把 iframe 留在同一主面板，让 DSH 单独换标题栏。
+function Main({ scope, combined, t, children }) {
+  const selection = scope.uiWorkspace.selection
+  const { sessionId } = useSyncExternalStore(selection.subscribe, selection.getSnapshot)
+  const target = sessionId && combined.sessions.acpSession(sessionId)
+  const source = target?.source
+  const info = source?.web && source.web.info(target.raw)
+  const active = info && !info.parentId
+  const [blocked, setBlocked] = useState()
+  const [visit, setVisit] = useState()
+  if (visit?.id !== (active ? sessionId : undefined)) {
+    setBlocked(undefined)
+    setVisit(active ? { id: sessionId, raw: target.raw, source, info } : undefined)
+    return null
+  }
+  if (!visit) return children
+  if (blocked) return <>
+    <ReadOnly scope={scope} id={blocked} reason={t('occupied')} />
+    <Button size="sm" variant="toolbar" onClick={() => setBlocked(undefined)}>{t('retry')}</Button>
+    {children}
+  </>
+  return <div className={conversation.root} data-antigravity-session={sessionId}>
+    <HeaderOnly.Provider value={true}>{children}</HeaderOnly.Provider>
+    <HubFrame key={source.sessionId(visit.info.sessionId)} {...{ scope, visit, t }} busy={setBlocked} />
+  </div>
+}
+
+function ReadOnly({ scope, id, reason }) {
+  useEffect(() => {
+    const blocks = scope.conversation.blocks
+    const block = { reason }
+    blocks.set(id, block)
+    return () => {
+      if (blocks.storeFor(id).getSnapshot() === block) blocks.set(id, undefined)
+    }
+  }, [scope, id, reason])
+  return null
+}
+
+/** 聚合页与独立页共用 DSH 的导航、标题和只读历史。只有本机选中的 agy 根会话挂载官方页面。 */
+export function installAntigravityWeb(ctx, combined, agents) {
+  if (!agents.some(source => source.web || source.connection === 'web-ui')) return
+  ctx.effect(() => ctx.locale.register(locale, labels))
+  const t = ctx.locale.bind(locale)
+  ctx.inject(['uiWorkspace', 'conversation'], scope => {
+    adaptSlot(scope, 'main.conversation', () => true, (inject, Native) => ({
+      inject, component: function Conversation(props) {
+        const header = useContext(HeaderOnly)
+        const held = props.useSessions(list => list.byId[props.sessionId]?.hubActive)
+        if (header) return props.renderSlot('conversation.header', {})
+        return <>
+          {held && <ReadOnly scope={scope} id={props.sessionId} reason={t('occupied')} />}
+          <Native {...props} />
+        </>
+      },
+    }), { optionalInject: true })
+    if (!agents.some(source => source.web)) return
+    adaptSlot(scope, 'main', entry => entry.options.key === 'conversation', (inject, Native) => ({
+      inject, component: props => <Main {...{ scope, combined, t }}><Native {...props} /></Main>,
+    }), { optionalInject: true })
+  })
+}

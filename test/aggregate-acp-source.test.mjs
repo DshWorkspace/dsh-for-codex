@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import { setTimeout as pause } from 'node:timers/promises'
 import { build } from 'esbuild'
 import { AcpSession } from '../src/host/acp/session.mjs'
+import { antigravityQuestions } from '../src/host/acp/antigravity-questions.mjs'
 import { sessionStream } from '../src/host/acp/session-stream.mjs'
 import { input, sessionId, step, terminal } from './support/acp-history.mjs'
 
@@ -58,7 +59,7 @@ async function sourceModule() {
   return import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].text + '\n//# sourceURL=acp-assembly-test.mjs').toString('base64')}`)
 }
 
-async function fixture(t, singleSource = false, agentCapabilities = capabilities) {
+async function fixture(t, singleSource = false, agentCapabilities = capabilities, agent = { id: 'grok', name: 'Grok' }) {
   const { createAcpAdapter, createHarnessControllers, installAcpModelPicker, Context, UiConversation, ConversationController, ComposerBlockRegistry,
     registerMessageConversationNode, registerAssistantConversationNode, registerTurnTailConversationNode,
     registerChatConversationView } = await sourceModule()
@@ -107,7 +108,6 @@ async function fixture(t, singleSource = false, agentCapabilities = capabilities
     } }),
     scopeOf() {}, searchResultLimit: 0,
   } }
-  const agent = { id: 'grok', name: 'Grok' }
   const source = createAcpAdapter(root, lifecycle.signal, agent, singleSource ? undefined : nativeWorkspaces, (kind, query, signal) => {
     assert.equal(kind, 'acp')
     const url = new URL('api/acp/watch', globalThis.document.baseURI)
@@ -147,6 +147,58 @@ async function fixture(t, singleSource = false, agentCapabilities = capabilities
     return failed.promise
   }
   return { source, aggregate, nativeWorkspaces, conversation, calls, watches, emit, closeWatch, failPrompt, installAcpModelPicker }
+}
+
+for (const local of [true, false]) {
+  test(`Antigravity Web UI 来源在${local ? '本机原位交接首发' : '远程保留 ACP 新建'}，身份始终按来源隔离`, async t => {
+    const previous = globalThis.location
+    globalThis.location = new URL(local ? 'http://localhost:3190/' : 'https://dsh.example/')
+    t.after(() => { globalThis.location = previous })
+    const { source, aggregate, calls, emit } = await fixture(t, true, { antigravity: true, sessionCapabilities: { list: {} } },
+      { id: 'my-agy', name: 'My Agent', brand: 'antigravity', connection: 'web-ui' })
+    const draft = await source.sessions.create({ cwd })
+    const display = 'my-agy:' + draft
+    assert.equal(aggregate.sessions.list.getSnapshot().byId[display].blank, true)
+    if (!local) {
+      assert.equal(draft, 'new-raw')
+      assert.equal(calls.at(-1)[1].action, 'new')
+      assert.equal(source.web, false)
+      return
+    }
+    assert.match(draft, /^web-new-/)
+    const ref = aggregate.sessions.retain(display, { source: 'mainView' })
+    await ref.ready
+    assert.equal(ref.binding.session.getSnapshot().openState, 'open')
+    assert.equal((await ref.binding.session.prompt([{ type: 'text', text: '网页首发不走 ACP' }])).ok, false)
+    assert.deepEqual(calls, [['/web/api/acp/sessions', { agentId: 'my-agy', web: '1' }]])
+    let next
+    source.web.adopt(draft, { ...info, sessionId: 'first', running: true }, id => {
+      next = aggregate.sessions.list.getSnapshot().byId['my-agy:' + id]
+      assert.ok(aggregate.sessions.list.getSnapshot().byId[display])
+    })
+    ref.release()
+    assert.equal(next.running, true)
+    assert.equal(next.cwd, cwd)
+    assert.equal(aggregate.sessions.list.getSnapshot().byId[display], undefined)
+    source.web.changed([{ cascadeId: 'unknown', summary: { waitingSteps: [1] } },
+      { cascadeId: 'first', summary: { waitingSteps: [1] } }])
+    const { byId } = aggregate.sessions.list.getSnapshot()
+    assert.equal(byId['my-agy:unknown'], undefined)
+    assert.equal(byId['my-agy:first'].webWaiting, 'approval')
+    assert.ok(source.workspaces.list.getSnapshot().items.find(row => row.path === cwd)?.registered)
+    const first = aggregate.sessions.retain('my-agy:first', { source: 'mainView' })
+    t.after(() => first.release())
+    const questions = [{ question: '选择分支', options: ['A', 'B'] }]
+    const question = { ...tool('tool_call', { title: 'ask_question', status: 'pending', rawInput: { questions } }),
+      questions: antigravityQuestions({ questions }), replay: true }
+    const state = { info: { ...info, sessionId: 'first' }, capabilities: { antigravity: true } }
+    await emit([update('user_message_chunk', '开始', true), question], 'running', state)
+    await first.ready
+    assert.equal(first.binding.session.getSnapshot().openState, 'open')
+    assert.equal(aggregate.sessions.list.getSnapshot().byId['my-agy:first'].webWaiting, 'question')
+    await emit([update('user_message_chunk', '开始', true), question, done('cancelled')], 'idle', state)
+    assert.equal(aggregate.sessions.list.getSnapshot().byId['my-agy:first'].webWaiting, undefined)
+  })
 }
 
 test('自定义 ACP 来源在握手宣告额度后才请求，普通刷新不重复读，撤销能力后清空', async t => {

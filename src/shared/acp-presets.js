@@ -1,8 +1,14 @@
 export const acpAgentPresets = [
   { id: 'grok', name: 'Grok', connection: 'agent-host', command: 'grok', args: ['--no-auto-update', 'agent', '--no-leader', 'stdio'], help: 'grokHelp' },
   { id: 'claude', name: 'Claude Code', command: 'claude-agent-acp', args: [], help: 'claudeHelp' },
-  { id: 'antigravity', name: 'Antigravity', command: 'agy', args: ['acp'], help: 'antigravityHelp' },
+  { id: 'antigravity', name: 'Antigravity', connection: 'web-ui', command: 'agy', args: ['acp'], help: 'antigravityHelp' },
 ]
+
+// 与 Hub 允许的父页面一致。远程浏览器的 loopback 并不指向 DSH Host。
+export function hubParent(location) {
+  return (location?.protocol === 'http:' || location?.protocol === 'https:')
+    && (location.hostname === 'localhost' || location.hostname === '127.0.0.1')
+}
 
 /** ACP 允许按组返回选择项。默认值校验与菜单共用展开后的原生值。 */
 export function optionChoices(option) {

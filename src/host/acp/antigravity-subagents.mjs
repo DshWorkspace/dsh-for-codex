@@ -67,15 +67,16 @@ export async function antigravitySessions(home, rows, records, cwd, previous) {
 }
 
 /** 每个 agy 连接共用一次目录监听。普通正文引起的时间戳变化不触发全量 ACP 分页。 */
-export function watchAntigravitySubagents(home, signal, notify) {
+export function watchAntigravitySubagents(home, signal, notify, includeRoots = false) {
   const path = join(home, 'conversation_summaries.db')
   const membership = () => children(home)?.map(row =>
     [row.conversation_id, row.parent_conversation_id, row.agent_name, runningSummary(row)])
-  let previous = membership()
+  let previous = !includeRoots && membership()
   let timer
   watchNativeFiles([path, path + '-wal'], () => {
     timer ??= setTimeout(() => {
       timer = undefined
+      if (includeRoots) return notify()
       const current = membership()
       if (!current || isDeepStrictEqual(current, previous)) return
       previous = current

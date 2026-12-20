@@ -15,6 +15,7 @@ const clientLicenses = await Promise.all([
   '@deepseek-ai/dsh-client-ui-conversation', '@deepseek-ai/dsh-client-ui-session-status',
   '@deepseek-ai/dsh-client-ui-message-feedback', '@deepseek-ai/dsh-client-ui-tool', '@deepseek-ai/dsh-client-ui-trajectory',
   '@deepseek-ai/dsh-client-ui-workspace', '@deepseek-ai/dsh-experimental-client-ui-stats',
+  '@deepseek-ai/dsh-client-ui-sidebar-browser',
 ].map(async name => {
   const notice = await readFile(new URL('./LICENSE', import.meta.resolve(`${name}/package.json`)), 'utf8')
   return `/*! ${name}\n${notice.trimEnd()}\n*/`

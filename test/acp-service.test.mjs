@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { appendFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -59,6 +60,52 @@ async function fixture(t, capabilities) {
   }
   return { profile, ...agent, open, pid, location, gate: () => writeFile(file + '.gate', '') }
 }
+
+test('Hub 入口只接受同源回环请求，Host 重启后复用待交互进程且入口不进入目录', {
+  ...options, skip: process.platform === 'win32',
+}, async t => {
+  const f = await fixture(t)
+  const { dir } = f.profile
+  const home = join(dir, '.gemini', 'antigravity-cli')
+  await mkdir(home, { recursive: true })
+  using db = new DatabaseSync(join(home, 'conversation_summaries.db'))
+  db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, '
+    + 'status TEXT, not_fully_idle INT, killed INT, last_modified_time TEXT, parent_conversation_id TEXT, preview TEXT)')
+  db.prepare("INSERT INTO conversation_summaries VALUES (?, 'Hub', ?, 'CASCADE_RUN_STATUS_RUNNING', 1, 0, ?, '', '')")
+    .run(sessionId, JSON.stringify([pathToFileURL(dir).href]), new Date().toISOString())
+  const command = join(dir, 'agy')
+  await writeFile(command, `#!/usr/bin/env node
+    const port = process.argv.find(arg => arg.startsWith('--hub-port=')).split('=')[1]
+    console.log('http://localhost:' + port + '/#private-' + process.pid)
+    setInterval(() => {}, 1000)
+  `, { mode: 0o700 })
+  const config = [{ id: agentId, name: 'AGY', command, args: ['acp'], env: { HOME: dir }, connection: 'web-ui' }]
+  const first = await f.open(config)
+  const open = (host, origin, authority = 'localhost:3500') => host.fetch('hub', {}, {
+    method: 'POST', headers: { host: authority, origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ agentId, sessionId, cwd: dir }),
+  })
+  for (const origin of ['http://dsh.test', 'null', 'http://localhost:3600']) {
+    assert.equal((await open(first, origin)).status, 403)
+  }
+  assert.equal((await open(first, 'http://dsh.test', 'dsh.test')).status, 403)
+  async function entry(host) {
+    const res = await open(host, 'http://localhost:3500')
+    assert.equal(res.status, 200)
+    const stream = res.body.pipeThrough(new TextDecoderStream()).getReader()
+    t.after(() => stream.cancel().catch(() => {}))
+    return JSON.parse((await stream.read()).value)
+  }
+  const initial = await entry(first)
+  assert.match(initial.url, /#private-/)
+  first.close()
+  await delay(5700)
+  const next = await f.open(config)
+  assert.deepEqual(await entry(next), initial)
+  const catalog = await next.json('sessions', { agentId, web: '1' })
+  assert.equal(catalog.sessions[0].hubActive, true)
+  assert.ok(!JSON.stringify(catalog).includes('private-'))
+})
 
 test('工具执行时退出整个 Host，离线输出、审批、排队与去重留在原连接', options, async t => {
   const f = await fixture(t)

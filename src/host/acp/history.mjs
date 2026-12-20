@@ -13,7 +13,7 @@ const recentLimit = 16
 const idleDelays = [5000, 10000, 20000, 40000]
 
 /** 每个来源独立保管游标、目录及待提交的重放。只读查阅不启动会话写进程。 */
-export function createAcpHistory({ records, discovered, session, connect, write, ownerSignal }) {
+export function createAcpHistory({ records, discovered, session, connect, write, ownerSignal, hubs }) {
   const snapshots = new WeakMap()
   const pending = new Map()
   const writing = new Set()
@@ -44,9 +44,14 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     if (record.info.parentId) throw new AcpHostError('Antigravity 子会话仅支持查看历史。', 409)
     if (!transport.antigravityHome) return
     const home = localHistory(transport, record, await transport.ready)
+    if (hubs?.owns(transport.antigravityHome, record.info.sessionId)) {
+      throw new AcpHostError('Antigravity Web UI 正在使用此会话，请在原页面操作。', 409)
+    }
     if (home && await terminalOwnsSession(home, record.info.sessionId, record.transport === transport && record.busy)) {
       throw new AcpHostError('终端正在使用此 Antigravity 会话，或共享服务仍有未完成的任务。请在终端处理后退出该会话再继续。', 409)
     }
+    // 只有取得写入权才需要启动远程 ACP。等待握手期间 users 或 writing 仍持有原会话。
+    if (transport.activate) await transport.activate()
   }
 
   // 只回收能从原生来源重新读取的正文。读游标对应完整前缀，必须随日志一起淘汰。
@@ -95,7 +100,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     if (!transport) return keepRecent(record)
     if (transport.signal.aborted || !(capabilities.sessionRead || capabilities.loadSession || capabilities.v2)
       || !capabilities.sessionCapabilities?.close
-      || observers.has(record) || users.has(record) || writing.has(record) || releases.has(record)
+      || observers.get(record)?.writers || users.has(record) || writing.has(record) || releases.has(record)
       || closing.has(record) || records.get(record.info.sessionId) !== record) return
 
     let timer, checking = false
@@ -283,6 +288,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     transport.signal.throwIfAborted()
     record.capabilities = capabilities
     const home = localHistory(transport, record, capabilities)
+    if (transport.catalog && !home) throw new AcpHostError('找不到此 Antigravity 会话。', 404)
     if (home && record.transport === transport && !readOnly) {
       const previous = snapshots.get(record)
       const next = await readAntigravityHistory(home, record.info.sessionId, previous, signal, transcriptChanged).catch(() => previous)
@@ -326,7 +332,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
           if (record.info.parentId && !next?.stepCount) throw new AcpHostError('此 Antigravity 子会话暂无可读取的历史。', 404)
           if (!next) {
             // 刚启动的终端可能还没有写出第一行。此时 load 会在另一个进程缓存空会话。
-            if (await terminalOwnsSession(home, sessionId)) next = { log: [] }
+            if (transport.catalog || await terminalOwnsSession(home, sessionId)) next = { log: [] }
             else if (!readOnly) {
               combined.throwIfAborted()
               return waitForRead(record.open(transport), signal)
@@ -417,20 +423,26 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     }
   }
 
-  async function watch(record, signal = ownerSignal) {
+  async function watch(record, signal = ownerSignal, web = false) {
     signal.throwIfAborted()
     const transport = connect()
     // 在第一次等待前登记观察者及其退出处理，快速切走也能把旧正文交回近期缓存。
     recent.delete(record)
-    releases.get(record)?.()
+    if (!web) releases.get(record)?.()
     let observer = observers.get(record)
     if (!observer || observer.transport !== transport) {
-      observer = { count: 0, controller: new AbortController(), transport }
+      observer = { count: 0, writers: 0, controller: new AbortController(), transport }
       observers.set(record, observer)
     }
     observer.count++
+    // Web UI 只订阅历史。它不能因为继续观察而使已经离开的远程 ACP 一直占有写入连接。
+    if (!web) observer.writers++
     signal.addEventListener('abort', () => {
-      if (--observer.count) return
+      if (!web) observer.writers--
+      if (--observer.count) {
+        if (!web && !observer.writers) releaseWhenIdle(record)
+        return
+      }
       observer.controller.abort()
       if (observers.get(record) === observer) {
         observers.delete(record)
@@ -571,5 +583,11 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     })
   }
 
-  return { list, read, watch, notify, use, action, inputs, releaseWhenIdle, handles: action => actions.has(action) }
+  return { list, read, watch, notify, use, action, inputs, remember, releaseWhenIdle, handles: action => actions.has(action),
+    // 写操作和 Hub 打开都先同步登记，再跨异步边界。只读观察者不占用写入权。
+    writing: id => {
+      const record = records.get(id)
+      return writing.has(id) || Boolean(record && (users.has(record) || closing.has(record)
+        || record.transport || record.busy || record.hasQueue))
+    } }
 }

@@ -1,0 +1,206 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { PassThrough } from 'node:stream'
+import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
+import { acpRequests } from './support/acp-agent.mjs'
+import { input, step } from './support/acp-history.mjs'
+import { acpAgentPresets, hubParent } from '../src/shared/acp-presets.js'
+import { acpAgentMetadata, readAcpAgents } from '../src/host/acp-configuration.mjs'
+import { createAcpRuntime } from '../src/host/acp/routes.mjs'
+import { installAntigravityBridge } from '../src/client/native-acp/antigravity-bridge.js'
+import { acpSourcesChanged } from '../src/client/native-acp/settings-state.js'
+
+const preset = acpAgentPresets.find(agent => agent.id === 'antigravity')
+
+test('agy 预设本机默认官方聊天，旧配置不迁移，切换后要求重新装配，普通域名不访问 Hub', () => {
+  assert.equal(preset.connection, 'web-ui')
+  const legacy = { id: 'old', name: 'Home', command: '/local/agy', args: ['acp'], enabled: true }
+  const active = acpAgentMetadata(readAcpAgents([legacy], assert.fail))
+  assert.equal(active[0].connection, undefined)
+  const enabled = { ...legacy, connection: preset.connection }
+  assert.equal(acpSourcesChanged(active, [enabled]), true)
+  assert.equal(acpSourcesChanged(acpAgentMetadata([enabled]), [enabled]), false)
+  assert.deepEqual(readAcpAgents([{ ...enabled, command: 'grok' }], () => {}), [])
+  for (const host of ['localhost:3190', '127.0.0.1:3190']) assert.ok(hubParent(new URL('http://' + host)))
+  for (const url of ['https://dsh.test', 'http://localhost.example', 'http://192.168.1.2', 'file:///tmp']) {
+    assert.equal(hubParent(new URL(url)), false)
+  }
+})
+
+test('宿主只接受当前 iframe 与回环来源的扩展消息，不能调用编辑器或越权打开文件', t => {
+  const previous = globalThis.window
+  const events = globalThis.window = new EventTarget()
+  t.after(() => { globalThis.window = previous })
+  const owner = new AbortController()
+  const replies = [], paths = []
+  const origin = 'http://localhost:59123'
+  const child = { postMessage(data, target) { assert.equal(target, origin); replies.push(data) } }
+  const open = installAntigravityBridge({ contentWindow: child }, origin, {}, { navigate: path => paths.push(path) }, owner.signal)
+  function send(overrides, message) {
+    const data = { type: 'postmessage-rpc', channel: 'agy-ext-extension-api', source: 'antigravity-iframe',
+      requestId: 1, rpcPath: '/gemini_coder.agent_ui_toolkit.iframe.ExtensionApi/OnDidChangeUrl',
+      payload: { path: '/c/session-one' }, ...message }
+    events.dispatchEvent(Object.assign(new Event('message'), { origin, source: child, data, ...overrides }))
+  }
+  send({ source: {} })
+  send({ origin: 'http://localhost:59124' })
+  send({}, { channel: 'agy-ext-antigravity-api' })
+  assert.equal(replies.length, 0)
+  send()
+  assert.deepEqual(paths, ['/c/session-one'])
+  send({}, { rpcPath: '/gemini_coder.agent_ui_toolkit.iframe.ExtensionApi/OpenFile' })
+  assert.equal(replies.at(-1).error, true)
+  open('session-one')
+  assert.deepEqual(replies.at(-1).payload, { cascadeId: 'session-one' })
+  owner.abort()
+  send()
+  assert.equal(replies.length, 3)
+})
+
+async function fixture(t) {
+  await mkdir('.runtime', { recursive: true })
+  const root = await mkdtemp(join(process.cwd(), '.runtime/agy-web-'))
+  const cwd = join(root, '测试 #1')
+  const home = join(root, '.gemini', 'antigravity-cli')
+  await mkdir(join(home, 'conversations'), { recursive: true })
+  await mkdir(cwd)
+  const db = new DatabaseSync(join(home, 'conversation_summaries.db'))
+  db.exec(`CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT,
+    parent_conversation_id TEXT, status TEXT, not_fully_idle INT, killed INT, last_modified_time TEXT, step_count INT, preview TEXT)`)
+  const owner = new AbortController()
+  const launches = []
+  const config = { ...preset, id: 'fixture', env: { HOME: root } }
+  const runtime = createAcpRuntime([config], owner.signal, {
+    spawn(options) {
+      assert.equal(options.argv[1], '--hub')
+      const port = options.argv.find(arg => arg.startsWith('--hub-port=')).split('=')[1]
+      const stdout = new PassThrough()
+      const done = Promise.withResolvers()
+      options.signal.addEventListener('abort', () => { stdout.end(); done.resolve({}) })
+      launches.push(options)
+      stdout.write('old http://127.0.0.1:1/#wrong\n')
+      stdout.write('Only local http://localhost:' + port + '/#test-')
+      stdout.write('startup\n')
+      return { stdout, done: done.promise }
+    },
+  })
+  const requests = acpRequests(t, runtime.routes, owner)
+  t.after(async () => {
+    owner.abort()
+    db.close()
+    await rm(root, { recursive: true, force: true })
+  })
+  const post = (sessionId, fields, signal) => requests.fetch('hub', {}, { method: 'POST', signal,
+    body: JSON.stringify({ agentId: 'fixture', sessionId, cwd, ...fields }) })
+  async function open(sessionId) {
+    const controller = new AbortController()
+    const response = await post(sessionId, {}, controller.signal)
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('Cache-Control'), 'no-store')
+    const reader = response.body.getReader()
+    const data = JSON.parse(new TextDecoder().decode((await reader.read()).value))
+    return { ...data, close: () => controller.abort() }
+  }
+  function add(id, parent = '', path = cwd) {
+    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, 'CASCADE_RUN_STATUS_IDLE', 0, 0, ?, 2, '短预览')")
+      .run(id, '测试标题', JSON.stringify([pathToFileURL(path).href]), parent, new Date().toISOString())
+  }
+  return { ...requests, post, open, db, launches, runtime, config, add, cwd, home }
+}
+
+test('Web 目录与历史不启动 ACP，首发按实际工作区登记，目录不泄露启动地址', async t => {
+  const f = await fixture(t)
+  const list = () => f.json('sessions', { agentId: 'fixture', web: '1' })
+  assert.deepEqual((await list()).sessions, [])
+  assert.equal(f.launches.length, 0)
+  const draft = 'web-new-' + randomUUID()
+  const view = await f.open(draft)
+  assert.match(view.url, /#test-startup$/)
+  assert.equal(view.workspaceUri, pathToFileURL(f.cwd).href)
+  assert.equal(f.launches[0].cwd, f.cwd)
+  const claim = f.post('created', { view: view.view })
+  await delay(50)
+  f.add('created')
+  f.add('child', 'created')
+  f.add('other', '', process.cwd())
+  f.db.exec("UPDATE conversation_summaries SET title='' WHERE conversation_id='other'")
+  assert.equal((await f.post('other', { view: view.view })).status, 409)
+  assert.equal((await f.post('child', {})).status, 404)
+  assert.equal((await f.post('not-found', {})).status, 404)
+  assert.equal((await f.post('created', { view: 'unknown' })).status, 409)
+  const attached = await claim
+  assert.equal((await attached.json()).session.sessionId, 'created')
+  const result = await list()
+  const info = result.sessions.find(row => row.sessionId === 'created')
+  assert.equal(info.cwd, f.cwd)
+  assert.equal(info.title, '测试标题')
+  assert.equal(result.sessions.find(row => row.sessionId === 'other').title, '短预览')
+  assert.equal(info.hubActive, true)
+  const denied = await f.action({ action: 'options', sessionId: 'created', cwd: f.cwd }, 409)
+  assert.match(denied.error, /Web UI/)
+  assert.equal(result.sessions.find(row => row.sessionId === 'child').parentId, 'created')
+  assert.doesNotMatch(JSON.stringify(result), /test-startup/)
+  const logs = join(f.home, 'brain', 'created', '.system_generated', 'logs')
+  await mkdir(logs, { recursive: true })
+  await writeFile(join(logs, 'transcript_full.jsonl'), input(0, 'Hello') + step(1, 'PLANNER_RESPONSE', 'world'))
+  const read = await f.watch('created', 'fixture', undefined, false, f.cwd)
+  const snapshot = await read(row => row.status === 'idle')
+  assert.equal(snapshot.log.at(-1).update.content.text, 'world')
+  const second = await f.open('created')
+  assert.equal(second.url, view.url)
+  assert.equal(f.launches.length, 1)
+  view.close()
+  second.close()
+})
+
+test('同一会话并发只启动一次，关页等待审批时保留 Hub，收尾后回收', { timeout: 18000 }, async t => {
+  const f = await fixture(t)
+  f.add('pending')
+  const [one, two] = await Promise.all([f.open('pending'), f.open('pending')])
+  assert.equal(one.view, two.view)
+  assert.equal(f.launches.length, 1)
+  f.db.exec('UPDATE conversation_summaries SET not_fully_idle=1')
+  one.close()
+  two.close()
+  await delay(5400)
+  assert.equal(f.launches[0].signal.aborted, false)
+  const rejection = await f.action({ action: 'prompt', requestId: 'conflicting',
+    sessionId: 'pending', cwd: f.cwd, content: [{ type: 'text', text: '不要投递' }] }, 409)
+  assert.match(rejection.error, /Web UI/)
+  f.runtime.setAgents([])
+  assert.equal(f.runtime.drainingAgents()[0].connection, 'web-ui')
+  const draining = await f.json('sessions', { agentId: 'fixture', web: '1' })
+  assert.deepEqual(draining.sessions.map(row => row.sessionId), ['pending'])
+  assert.equal((await f.post('web-new-' + randomUUID())).status, 404)
+  const again = await f.open('pending')
+  assert.equal(again.view, one.view)
+  assert.equal(f.runtime.active, true)
+  again.close()
+  f.db.exec('UPDATE conversation_summaries SET not_fully_idle=0')
+  await delay(5400)
+  assert.equal(f.launches[0].signal.aborted, true)
+  assert.equal(f.runtime.active, false)
+  assert.deepEqual(f.runtime.drainingAgents(), [])
+})
+
+test('刚首发就切走，归属核对仍等原生摘要，重连不另开 Hub', async t => {
+  const f = await fixture(t)
+  const initial = await f.open('web-new-' + randomUUID())
+  const request = new AbortController()
+  const pending = f.post('posted', { view: initial.view }, request.signal)
+  await delay(40)
+  initial.close()
+  request.abort()
+  f.add('posted')
+  assert.equal((await pending).status, 200)
+  assert.equal(f.runtime.workspace('fixture', 'posted'), f.cwd)
+  const again = await f.open('posted')
+  assert.equal(initial.url, again.url)
+  assert.equal(f.launches.length, 1)
+  again.close()
+})

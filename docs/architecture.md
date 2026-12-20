@@ -78,6 +78,14 @@ Web 模式菜单和地址使用同一个入口解析。单个 ACP 模式按配�
 
 Grok Agent Host 的 `turnSettled.stopReason` 和历史每轮的 `Run.interruptReason` 分别识别步数上限。结算沿用 `cancelled`，过程标题和读屏提示显示「已停止（达到最大步数）」。普通取消沿用原生提示。Read 支持内联文本与原生文本引用，行号范围和正文相符时生成原生代码卡。Glob 使用原生路径卡展示目录匹配结果、总数和截断状态。截断时保留可导出的已返回路径，聊天卡片不重复显示同一份路径正文。
 
+### Antigravity Web UI
+
+[官方聊天区接入](superpowers/specs/2026-12-21-antigravity-web-ui-design.md)沿用同一个来源和会话 ID。新建 Antigravity 预设将 `connection` 设为 `web-ui`。旧配置不变。仅 `localhost` 和 `127.0.0.1` 的 DSH 页面使用官方聊天，其他页面仍使用 ACP。精确的 POST 入口由 DSH 限定为 Host 所有者，并在转发前核对回环 Origin 与 Host。包含启动凭据的地址只随当前视图的响应交付，不写入会话目录或偏好。
+
+独立服务按需启动 `agy --hub`。本机目录从只读的 `conversation_summaries.db` 取得根会话，沿用父子关系、历史订阅和输入检索。打开本地聊天不会为其执行 `agy acp`。远程和后台写入按需启动 ACP，使用 `--process-per-session` 避免在交接后复用旧轮次。Hub 与 ACP 共享占用检查。待审批时最后一页离开可能释放 agy 的文件锁，服务继续保留进程和写入权，等原生摘要、步骤与历史确认空闲再回收。
+
+官方 iframe 使用 DSH Browser 的沙箱和样式。主面板持有 iframe，DSH 会话作用域保留标题栏。浏览器只从当前窗口和目标 origin 接收扩展消息。首发前草稿沿用临时会话 ID，收到正式 ID 后先让 Host 核对工作目录和原生归属，再交接导航。首启引导跳回首页时通过官方窗口消息重新打开原会话。宿主不模拟键鼠发送，不自动回答，不直接调用内部 Language Server。该窗口消息接口来自已测试版本的官方扩展，变更时需重新验证。
+
 ### ACP 来源
 
 ACP 的发送进度由 DSH 输入栏负责。空闲会话等待 Host 受理时保持空闲，受理回执或运行快照到达后才进入运行状态。向已在运行的轮次追加消息时仍可停止原轮次。

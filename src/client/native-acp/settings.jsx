@@ -13,6 +13,8 @@ const labels = {
   zh: {
     ...permissionLabels.zh,
     native: '使用 Grok Agent Host（关闭时使用 ACP）',
+    webUi: '本机使用 Antigravity Web UI',
+    webHelp: '需要支持 --hub 的 agy。本机官方界面使用 agy 的设置，以下 ACP 参数、默认值和 MCP 仅用于远程和后台。',
     title: 'ACP Agents', loading: '正在读取 ACP Agent 设置…', empty: '尚未配置 ACP Agent。', retry: '重试',
     add: '添加 Agent', adding: '正在添加…', custom: '自定义', edit: '编辑', done: '完成', cancel: '取消', remove: '移除 Agent',
     removeTitle: '移除 {name}？', removeHelp: '此操作会从当前实例移除该来源。会话仍保存在 Agent 中。',
@@ -20,7 +22,7 @@ const labels = {
     commandHelp: '输入可执行程序名称或路径。', argsHelp: '使用 JSON 字符串数组，例如 ["--acp"]。',
     grokHelp: '在 DSH Host 上安装并登录 Grok Build。命令可填写绝对路径。',
     claudeHelp: '在 DSH Host 上安装 Claude Agent ACP 适配器并配置认证。命令可填写绝对路径。',
-    antigravityHelp: '在 DSH Host 上安装 Antigravity CLI 1.5.0 或更新版本。尚未登录时运行 agy acp --login。',
+    antigravityHelp: '在 Host 上安装 Antigravity CLI（Web UI 需 1.6.0 或更新版本，ACP 需 1.5.0 或更新版本），用 agy login 登录。',
     agentDefault: '跟随 Agent', newSessionDefaults: '此浏览器中的新会话默认值', optionUnavailable: '所选默认值当前不可用',
     mcpServers: 'MCP 服务（可选）', invalidServers: '请输入包含服务名称的 JSON 数组。',
     serversHelp: '仅填写可信的 stdio、HTTP 或 SSE 服务。使用 ACP JSON 数组，Agent 只接收支持的类型。',
@@ -32,6 +34,8 @@ const labels = {
     submission: '请等待当前的提交完成。', draft: '刷新会放弃只保存在当前页面的编辑、模型选择或附件。是否继续？',
   },
   en: {
+    webUi: 'Use Antigravity Web UI locally',
+    webHelp: 'Requires agy with --hub. The local UI uses agy settings. ACP arguments, defaults and MCP apply to remote and background work.',
     ...permissionLabels.en,
     native: 'Use Grok Agent Host (ACP when off)',
     title: 'ACP Agents', loading: 'Reading ACP Agent settings…', empty: 'No ACP Agents are configured.', retry: 'Retry',
@@ -41,7 +45,7 @@ const labels = {
     commandHelp: 'Enter an executable name or path.', argsHelp: 'Use a JSON array of strings, for example ["--acp"].',
     grokHelp: 'Install and sign in to Grok Build on the DSH host. You can enter an absolute path.',
     claudeHelp: 'Install and configure authentication for Claude Agent ACP on the DSH host. You can enter an absolute path.',
-    antigravityHelp: 'Install Antigravity CLI 1.5.0 or later on the DSH host. If needed, sign in with agy acp --login.',
+    antigravityHelp: 'Install Antigravity CLI on the Host (1.6.0+ for Web UI, 1.5.0+ for ACP) and sign in with agy login.',
     agentDefault: 'Agent default', newSessionDefaults: 'Defaults for new sessions in this browser', optionUnavailable: 'Selected default unavailable',
     mcpServers: 'MCP servers (optional)', invalidServers: 'Enter a JSON array of named servers.',
     serversHelp: 'Use an ACP JSON array of trusted stdio, HTTP or SSE servers. Only supported transports are sent.',
@@ -148,14 +152,20 @@ function EnvironmentEditor({ keys, apply, disabled, t }) {
   </>
 }
 
-function GrokConnection({ checked, disabled, t, onChange }) {
-  return <div className={css.rowHead}>
-    <span className={css.fieldLabel}>{t('native')}</span>
-    <Switch label={t('native')} {...{ checked, disabled, onChange }} />
-  </div>
+function AgentConnection({ kind, checked, disabled, t, onChange }) {
+  const label = t(kind === 'web-ui' ? 'webUi' : 'native')
+  return <>
+    <div className={css.rowHead}>
+      <span className={css.fieldLabel}>{label}</span>
+      <Switch label={label} {...{ checked, disabled, onChange }} />
+    </div>
+    {kind === 'web-ui' && checked && <span className={css.fieldLabel}>{t('webHelp')}</span>}
+  </>
 }
 
 function AgentRow({ agent, mutate, disabled, t }) {
+  const connection = agent.connection === 'agent-host' ? agent.connection
+    : acpAgentPresets.find(row => row.id === acpAgentBrand(agent.command))?.connection
   const editorId = useId()
   const [open, setOpen] = useState(false)
   const [toggling, setToggling] = useState(false)
@@ -191,9 +201,8 @@ function AgentRow({ agent, mutate, disabled, t }) {
           apply={name => update({ name })} />
         <AutoField label={t('command')} value={agent.command} hint={t('commandHelp')} invalid={t('required')}
           disabled={disabled} apply={command => update({ command })} />
-        {(agent.connection || acpAgentBrand(agent.command) === 'grok') &&
-          <GrokConnection checked={agent.connection === 'agent-host'} {...{ disabled, t }}
-            onChange={native => void update({ connection: native ? 'agent-host' : 'acp' })} />}
+        {connection && <AgentConnection kind={connection} checked={agent.connection === connection} {...{ disabled, t }}
+          onChange={native => void update({ connection: native ? connection : 'acp' })} />}
         {agent.connection !== 'agent-host' && <AutoField label={t('arguments')} value={JSON.stringify(agent.args)} parse={parseAcpArguments} hint={t('argsHelp')}
           invalid={t('invalidArguments')} disabled={disabled} apply={args => update({ args })} />}
         <AcpDefaults agent={agent} t={t} />
@@ -226,7 +235,7 @@ function AddAgentMenu({ choose, disabled, t }) {
 function AddAgent({ preset, mutate, close, disabled, t }) {
   const [name, setName] = useState(preset?.name ?? '')
   const [command, setCommand] = useState(preset?.command ?? '')
-  const [native, setNative] = useState(preset?.connection === 'agent-host')
+  const [native, setNative] = useState(Boolean(preset?.connection))
   const [argsText, setArgsText] = useState(preset ? JSON.stringify(preset.args) : '')
   const [serversText, setServersText] = useState('')
   const [enabled, setEnabled] = useState(true)
@@ -245,7 +254,7 @@ function AddAgent({ preset, mutate, close, disabled, t }) {
     event.preventDefault()
     if (unavailable || invalid) return
     setAdding(true)
-    const added = await mutate({ action: 'add', name: name.trim(), command: command.trim(), args, enabled, ...(native && { connection: 'agent-host' }),
+    const added = await mutate({ action: 'add', name: name.trim(), command: command.trim(), args, enabled, ...(native && { connection: preset.connection }),
       ...(mcpServers?.length && { mcpServers }),
       ...(env.length && { env: Object.fromEntries(env.map((entry, index) => [keys[index], entry.value])) }) })
     if (added) close()
@@ -257,8 +266,8 @@ function AddAgent({ preset, mutate, close, disabled, t }) {
     <TextField label={t('name')} value={name} disabled={unavailable} required onChange={event => setName(event.target.value)} />
     <TextField label={t('command')} value={command} hint={t(preset?.help ?? 'commandHelp')} disabled={unavailable} required
       onChange={event => setCommand(event.target.value)} />
-    {preset?.id === 'grok' && <GrokConnection checked={native} disabled={unavailable} t={t} onChange={setNative} />}
-    {!native && <TextField label={t('arguments')} value={argsText} hint={t('argsHelp')} invalid={!args ? t('invalidArguments') : undefined}
+    {preset?.connection && <AgentConnection kind={preset.connection} checked={native} disabled={unavailable} t={t} onChange={setNative} />}
+    {(!native || preset?.connection === 'web-ui') && <TextField label={t('arguments')} value={argsText} hint={t('argsHelp')} invalid={!args ? t('invalidArguments') : undefined}
       disabled={unavailable} onChange={event => setArgsText(event.target.value)} />}
     <McpServersField value={serversText} disabled={unavailable} t={t} onChange={event => setServersText(event.target.value)} />
     <div className={css.rowHead}>

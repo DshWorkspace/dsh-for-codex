@@ -1,7 +1,7 @@
 import { watchSubscription } from '../web-subscriptions.js'
 import { compactTerminalOutputs } from '../../shared/acp-history.js'
 
-function acpUrl(path, parameters) {
+export function acpUrl(path, parameters) {
   const url = new URL(`api/acp/${path}`, document.baseURI)
   url.search = new URLSearchParams(parameters)
   return url
@@ -10,7 +10,7 @@ function acpUrl(path, parameters) {
 /** 同一页面的目录和操作共享 DSH 的认证与文档根路径。 */
 export async function acpRequest(path, parameters, signal, action) {
   const response = await fetch(acpUrl(path, parameters), {
-    cache: 'no-store', signal,
+    cache: 'no-store', signal, ...(path === 'hub' && action?.view && { keepalive: true }),
     ...(action && { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(action) }),
   })
   const data = await response.json().catch(() => null)

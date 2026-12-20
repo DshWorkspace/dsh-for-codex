@@ -20,6 +20,7 @@ export function catalogInfo(row) {
 }
 
 export async function listHistory(transport, cwd, signal) {
+  if (transport.catalog) return transport.catalog(cwd)
   const { sessionCapabilities, air, v2 } = await transport.ready
   if (!v2 && !sessionCapabilities?.list) return []
   const list = { limit: 200, archived: 'all', includeWorktrees: true }

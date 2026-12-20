@@ -33,6 +33,7 @@ export function acpSourcesChanged(activeSources, agents) {
     const source = sources.get(id)
     const native = connection === 'agent-host'
     return source?.name !== name || (source?.connection === 'agent-host') !== native
+      || (source?.connection === 'web-ui') !== (connection === 'web-ui')
       || source?.brand !== (native ? 'grok' : acpAgentBrand(command))
   })
 }

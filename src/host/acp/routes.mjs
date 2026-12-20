@@ -10,6 +10,9 @@ import { openGrokTransport } from './grok/transport.mjs'
 import { AcpSession } from './session.mjs'
 import { AcpHostError, publicAcpError } from './errors.mjs'
 import { openAcpTransport } from './transport.mjs'
+import { antigravityHome } from './antigravity-history.mjs'
+import { createAntigravityHubs } from './antigravity-hub.mjs'
+import { openAntigravityWeb } from './antigravity-web.mjs'
 
 import { watchAntigravitySubagents } from './antigravity-subagents.mjs'
 import { sessionStream, watchAcpDirectory } from './session-stream.mjs'
@@ -36,7 +39,7 @@ function directory(value) {
   return value
 }
 
-function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
+function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) {
   const records = new Map()
   const discovered = new Map()
   const changes = new EventTarget()
@@ -46,7 +49,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
   let startup
   let current
   let pendingWrites = 0
-  const history = createAcpHistory({ records, discovered, session, connect, write, ownerSignal })
+  const history = createAcpHistory({ records, discovered, session, connect, write, ownerSignal, hubs })
   const quota = createSubscriptionQuota(subprocess, ownerSignal, async signal => {
     // 旧轮次可以留在旧进程完成，但其账户数据不能交给新配置。
     if (outdated()) throw new AcpHostError('Agent 启动配置正在切换。', 503)
@@ -87,7 +90,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
       current = undefined
       transport.close(new AcpHostError(startup ? 'ACP Agent 启动配置已更新。' : '此 ACP Agent 已停用。', 503))
     }
-    if (!configuration && !current && pendingWrites === 0) remove()
+    if (!configuration && !current && pendingWrites === 0 && !hubs.active(source?.id)) remove()
     changes.dispatchEvent(new Event('change'))
     changed?.()
   }
@@ -99,7 +102,8 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
       source = acpAgentSource(next)
       const { command, args = [], env = {}, connection, mcpServers } = next
       startup = { command, args, env, ...(mcpServers && { mcpServers }),
-        ...(connection === 'agent-host' && { connection, profileId, sourceId: next.id }) }
+        ...(connection === 'agent-host' && { connection, profileId, sourceId: next.id }),
+        ...(connection === 'web-ui' && { connection }) }
     }
     quota.configure(source?.brand || (current?.quota && !outdated()) ? startup : undefined)
     if (outdated()) for (const record of records.values()) record.pauseQueue()
@@ -155,11 +159,12 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
         invalidateHistorySearch(transport, id)
         directoryChanged()
       })
-      : openAcpTransport(subprocess, startup, ownerSignal, notify, permission)
+      : (startup.connection === 'web-ui' ? openAntigravityWeb : openAcpTransport)(
+        subprocess, startup, ownerSignal, notify, permission)
     current = { transport, startup, creating: 0, updates: creating }
     if (transport.antigravityHome) void transport.ready.then(caps => {
       if (caps.antigravity && !transport.signal.aborted) {
-        watchAntigravitySubagents(transport.antigravityHome, transport.signal, directoryChanged)
+        watchAntigravitySubagents(transport.antigravityHome, transport.signal, directoryChanged, Boolean(transport.catalog))
       }
     }, () => {})
     // 自定义来源只在当前连接声明支持时启用额度。未声明时沿用无额度、无重试的响应。
@@ -202,15 +207,16 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
   }
 
   function listDraining(cwd) {
-    const running = runningSessions()
-    if (!running.length && !pendingWrites) assertEnabled()
-    return { sessions: running.map(record => record.info).filter(info => cwd === undefined || info.cwd === cwd),
+    const running = [...runningSessions().map(record => record.info), ...hubs.draining(source?.id)]
+    if (!running.length && !pendingWrites && !hubs.active(source?.id)) assertEnabled()
+    return { sessions: running.filter(info => cwd === undefined || info.cwd === cwd),
       capabilities: {} }
   }
 
-  async function list(cwd, signal) {
+  async function list(cwd, signal, localWeb = false) {
     if (!startup) return listDraining(cwd)
     const transport = connect()
+    if (!localWeb && transport.activate) await transport.activate()
     const capabilities = await waitForRead(transport.ready, signal)
     if (!startup) return listDraining(cwd)
     const sessions = new Map()
@@ -224,7 +230,9 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
         sessions.set(sessionId, record.info)
       }
     }
-    return { sessions: Array.from(sessions.values()), capabilities }
+    const rowsForClient = Array.from(sessions.values(), row => hubs.owns(transport.antigravityHome, row.sessionId)
+      ? { ...row, hubActive: true } : row)
+    return { sessions: rowsForClient, capabilities }
   }
 
   async function write(signal, operation) {
@@ -246,6 +254,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
 
   function create(cwd, signal, additionalDirectories, defaults) {
     return write(signal, async transport => {
+      if (transport.activate) await transport.activate()
       const capabilities = await transport.ready
       signal.throwIfAborted()
       // 一旦发送 session/new，即使浏览器断开也保留 Agent 创建成功的原生会话。
@@ -281,13 +290,13 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
     })
   }
 
-  function watch(record, signal) {
+  function watch(record, signal, web) {
     if (!startup) {
       if (!record.busy && !record.hasBackgroundTasks) assertEnabled()
       return
     }
     try {
-      void history.watch(record, signal).catch(error => {
+      void history.watch(record, signal, web && startup.connection === 'web-ui').catch(error => {
         if (!signal.aborted && record.snapshot.status === 'opening') record.disconnect(error)
       })
     } catch (error) {
@@ -297,6 +306,16 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
   }
 
   return { setConfiguration, session, changes, create, list, watch, write, history, quota: quota.read,
+    get home() { return current?.transport.antigravityHome ?? (startup && antigravityHome(startup)) },
+    openHub(id, cwd, signal) {
+      if (!startup) return hubs.resume(source?.id, id, cwd, signal)
+      if (outdated()) throw new AcpHostError('来源仍在处理上一次配置的任务。', 409)
+      return hubs.open(configuration, id, cwd, signal)
+    },
+    hubChanged() {
+      changes.dispatchEvent(new Event('directory'))
+      reconcileTransport()
+    },
     inputs(request, signal) {
       assertEnabled()
       if (!current || outdated()) throw new AcpHostError('ACP 来源连接已变化。', 503)
@@ -305,14 +324,21 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
     info: id => startup && (records.get(id)?.created || discovered.has(id)) ? records.get(id)?.info ?? discovered.get(id) : undefined,
     snapshot: id => startup && (records.get(id)?.created || discovered.has(id)) ? records.get(id)?.snapshot : undefined,
     // 暂停的队列仍需等待下一次显式操作，但不能阻挡原有的启动参数切换。
-    get active() { return busy() || Array.from(records.values()).some(record => record.hasQueue) },
-    get drainingSource() { return !startup && busy() ? source : undefined },
+    get active() { return busy() || hubs.active(source?.id) || Array.from(records.values()).some(record => record.hasQueue) },
+    get drainingSource() { return !startup && (busy() || hubs.active(source?.id)) ? source : undefined },
   }
 }
 
 /** 通过 DSH 同源路由公布 Agent 名称及原生操作。订阅提供 Host 保存的完整列表和解除订阅函数。 */
 export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgents, referenceTools, changed, profileId) {
   const runtimes = new Map()
+  const hubs = createAntigravityHubs(subprocess, ownerSignal,
+    (home, id) => Array.from(runtimes.values()).some(source => source.home === home && source.history.writing(id)),
+    hub => {
+      for (const [id, source] of runtimes) {
+        if (id === hub.source || source.home === hub.home) source.hubChanged()
+      }
+    })
   let summaries = []
   function setAgents(configurations) {
     if (ownerSignal.aborted) return
@@ -321,7 +347,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
       if (!next.has(id)) runtime.setConfiguration(undefined)
     }
     for (const [id, configuration] of next) {
-      const runtime = runtimes.get(id) ?? createAgent(ownerSignal, subprocess, () => runtimes.delete(id), changed, profileId)
+      const runtime = runtimes.get(id) ?? createAgent(ownerSignal, subprocess, () => runtimes.delete(id), changed, profileId, hubs)
       runtimes.set(id, runtime)
       runtime.setConfiguration(configuration)
     }
@@ -380,7 +406,18 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
     route('sessions', 'GET', async (request, signal) => {
       const query = new URL(request.url).searchParams
       const cwd = query.get('cwd')
-      return json(await agent(query.get('agentId')).list(cwd === null ? undefined : directory(cwd), signal))
+      return json(await agent(query.get('agentId')).list(cwd === null ? undefined : directory(cwd), signal, query.get('web') === '1'))
+    }),
+    route('hub', 'POST', async (request, signal) => {
+      const { agentId, sessionId, cwd, view } = await readJsonBody(request) ?? {}
+      const source = agent(agentId)
+      required(sessionId, '缺少 Antigravity 会话 ID。')
+      if (view !== undefined) {
+        const session = await hubs.track(agentId, view, sessionId)
+        source.history.remember(session)
+        return json({ session })
+      }
+      return source.openHub(sessionId, directory(cwd), signal)
     }),
     route('watch', 'GET', (request, signal) => {
       const query = new URL(request.url).searchParams
@@ -388,7 +425,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
       if (query.get('catalog') === '1') return watchAcpDirectory(source.changes, signal)
       const record = source.session(required(query.get('sessionId'), '缺少 ACP 会话 ID。'), query.get('cwd') ?? undefined)
       const watch = new AbortController()
-      source.watch(record, AbortSignal.any([signal, watch.signal]))
+      source.watch(record, AbortSignal.any([signal, watch.signal]), query.get('web') === '1')
       return sessionStream(record, signal, () => watch.abort(), query.get('delta') === '1', query.get('anchors') === '1')
     }),
     route('action', 'POST', async (request, signal, verifiedFiles) => {

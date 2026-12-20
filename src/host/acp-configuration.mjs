@@ -13,11 +13,12 @@ export function readAcpAgents(configured, warn) {
   return configured.flatMap((agent, index) => {
     const { id, name, command, args = [], env = {}, enabled, connection } = agent ?? {}
     const mcpServers = readMcpServers(agent?.mcpServers)
-    if ((connection !== undefined && !['acp', 'agent-host'].includes(connection)) || !mcpServers
+    if ((connection !== undefined && !['acp', 'agent-host', 'web-ui'].includes(connection)) || !mcpServers
       || typeof id !== 'string' || !sourceId.test(id) || ids.has(id)
       || typeof name !== 'string' || !name.trim()
       || typeof command !== 'string' || !command.trim()
       || !Array.isArray(args) || args.some(value => typeof value !== 'string')
+      || (connection === 'web-ui' && (acpAgentBrand(command) !== 'antigravity' || args[0] !== 'acp'))
       || !env || typeof env !== 'object' || Array.isArray(env)
       || Object.values(env).some(value => typeof value !== 'string')
       || (enabled !== undefined && typeof enabled !== 'boolean')) {
@@ -34,7 +35,7 @@ export function readAcpAgents(configured, warn) {
 export function acpAgentSource({ id, name, command, connection }) {
   const native = connection === 'agent-host'
   const brand = native ? 'grok' : acpAgentBrand(command)
-  return { id, name, ...(native && { connection }), ...(brand && { brand }) }
+  return { id, name, ...((native || connection === 'web-ui') && { connection }), ...(brand && { brand }) }
 }
 
 export function acpAgentMetadata(agents) {

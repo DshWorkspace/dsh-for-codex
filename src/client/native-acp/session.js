@@ -49,7 +49,7 @@ export function acpSubagentAddress(info) {
 }
 
 /** 将单个原生 ACP 会话暴露为 DSH 绑定。绑定释放仅关闭浏览器观察。 */
-export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open, onSubmit) {
+export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open, onSubmit, web = false) {
   const { sessionId, cwd, blank } = info
   const identity = { agentId, sessionId, cwd }
   const eventSource = new MutableSessionEventSource()
@@ -131,12 +131,15 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     questionRequests.clear()
     const active = []
     const settled = []
+    let openQuestion = false
     for (const { event: { data } } of entries) {
       if (data.acpPlan) plans.set(data.message.id, data.acpPlan)
+      if (data.acpWaitingQuestion) openQuestion = true
       if (!data.acpQuestion) continue
       const { toolCallId, questions, answers } = data.acpQuestion
       if (answers) settled.push({ callId: data.callId, answers })
       else {
+        openQuestion = true
         // 终端观察和 ACP 回放都可能有未完成的工具，只有实时反向请求才提供应答身份。
         const request = permissions?.find(item => item.questionToolCallId === toolCallId)
         if (!request) continue
@@ -191,6 +194,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     })
     const snapshotState = state.getSnapshot()
     publish(snapshot.info, { status, running: snapshotState.running, blank: snapshotState.blank, log, turns,
+      ...(web && { openQuestion }),
       ...(snapshot.capabilities?.antigravity && { childLabels: snapshot.agyToolLabels?.jobs }) })
     eventSource.replace(entries, false)
     if (!from || context.getSnapshot().calls !== projected.acpCalls || status !== 'running'
@@ -213,8 +217,13 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
 
   function connect() {
     if (watch || ownerSignal.aborted) return
+    if (info.webDraft) {
+      state.update(next => { next.openState = 'open' })
+      ready.resolve(binding)
+      return
+    }
     watch = new AbortController()
-    watchAcpSession(open, identity, AbortSignal.any([watch.signal, ownerSignal]), receive, disconnected)
+    watchAcpSession(open, web ? { ...identity, web: '1' } : identity, AbortSignal.any([watch.signal, ownerSignal]), receive, disconnected)
   }
 
   function disconnect() {
@@ -314,7 +323,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
       } }
     },
     async prompt(content, mode, signal, requestId = randomUUID()) {
-      if (address) return unsupported()
+      if (address || web) return unsupported()
       const blocks = content.map(part => part.type === 'image'
         ? { type: 'image', data: part.data, mimeType: part.mimeType ?? part.mediaType } : part)
       const key = JSON.stringify(blocks)

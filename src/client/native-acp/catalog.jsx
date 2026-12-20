@@ -2,7 +2,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { installReadingAcknowledgements } from '@deepseek-ai/dsh-client-ui-session-status/src/client/acknowledge.ts'
 import { acpHistorySupport } from '../../shared/acp-history.js'
 import { harnessSessionId } from '../native-dsh/harness-controllers.js'
-import { installUnreadStatus } from '../native-dsh/live-status.js'
+import { installUnreadStatus, publishPendingStatus } from '../native-dsh/live-status.js'
 import { replaceMethod } from '../native-dsh/replace-method.js'
 import { installArchiveView } from '../native-dsh/archive-view.jsx'
 import { renderArchiveOrder } from '../native-dsh/archive-order.js'
@@ -12,6 +12,7 @@ import { installMessageSearch } from '../native-dsh/message-search.jsx'
 import { installTurnFork } from '../native-dsh/turn-fork.jsx'
 import { installTurnRevert } from '../native-dsh/turn-revert.jsx'
 import { adaptSlot } from '../native-dsh/slot-adapter.js'
+import { installAntigravityWeb } from './antigravity-web.jsx'
 
 function installCatalogAccess(ctx, combined) {
   const access = ctx.remoteAccess
@@ -50,11 +51,14 @@ function installReading(ctx, combined, agents) {
   const sync = () => {
     const items = {}
     const unreadIds = []
+    const pending = new Map()
     for (const { id, sessions: source } of agents) {
       const unread = new Set(source.unreadIds())
       const receipts = source.receipts.getSnapshot()
       for (const nativeId of source.list.getSnapshot().ids) {
         const sessionId = harnessSessionId(id, nativeId)
+        const kind = source.list.getSnapshot().byId[nativeId]?.webWaiting
+        if (kind) pending.set(sessionId, kind)
         const manualUnread = receipts[nativeId] === null
         if (unread.has(nativeId)) unreadIds.push(sessionId)
         // 目录只报告最后更新时间。用已呈现轮次检查自然未读，历史初次查看也会登记基准。
@@ -65,22 +69,30 @@ function installReading(ctx, combined, agents) {
           readTurn: read || manualUnread ? last?.event.data.turn ?? 0 : -1 }
       }
     }
-    state.set({ ready: true, items, unreadIds })
+    state.set({ ready: true, items, unreadIds, pendingInteractions: pending })
   }
   const stops = agents.flatMap(({ sessions }) => [sessions.list.subscribe(sync), sessions.receipts.subscribe(sync)])
   sync()
   const restore = installUnreadStatus(status, state, false, id => Boolean(sessions.acpSession(id)))
+  const removePending = agents.some(agent => agent.web) && publishPendingStatus(state,
+    ctx.uiSession.registerPendingInteraction(() => 0))
   installReadingAcknowledgements(ctx, sessions, { state,
     async acknowledge(id) {
       const target = sessions.acpSession(id)
       if (target) target.source.sessions.mark(target.raw, false)
     },
   })
-  return () => { for (const stop of stops) stop(); restore(); mark() }
+  return () => {
+    for (const stop of stops) stop()
+    if (removePending) removePending()
+    restore()
+    mark()
+  }
 }
 
 /** 聚合页已由 Codex 安装共享入口。独立页面复用相同组件，不提供 Codex 线程路由。 */
 export function installAcpCatalog(ctx, combined, agents, standalone = false) {
+  installAntigravityWeb(ctx, combined, agents)
   ctx.inject(['remoteAccess'], scope => scope.effect(() => installCatalogAccess(scope, combined)))
   ctx.inject(['uiSession', 'uiSession.sessionStatus'], scope => {
     scope.effect(() => installReading(scope, combined, agents))

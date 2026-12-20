@@ -79,6 +79,8 @@ export function createAggregateDraftPicker(sources, { sessionIdentity, sessions,
           if (!rows[sessionId]?.blank || !rows[target]?.blank || sessionSource(target)?.id !== sourceId) {
             throw new Error(t('draftChanged'))
           }
+          // 官方 iframe 有自己的编辑器。不能把 DSH 草稿搬到用户看不到的输入栏。
+          if (sessionSource(target)?.web || sessionSource(sessionId)?.web) return
           const source = from.state.getSnapshot()
           const destination = input(target).state.getSnapshot()
           if (!editable(source) || !editable(destination)) throw new Error(t('draftBusy'))
