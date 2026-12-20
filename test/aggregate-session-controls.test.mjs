@@ -52,6 +52,7 @@ const hook = registerHooks({
   },
 })
 const { installModelPicker } = await import('../src/client/native-dsh/model-picker.js')
+const { installAcpModelPicker } = await import('../src/client/native-acp/model-picker.js')
 const { installPermissions } = await import('../src/client/native-dsh/permissions.js')
 const { installAcpPermissionPicker } = await import('../src/client/native-acp/permissions.jsx')
 const { installTurnViews } = await import('../src/client/native-dsh/turn-views.jsx')
@@ -561,6 +562,44 @@ test('混排权限读取和修改指向 Codex 原始线程，DSH 菜单及 Gener
     ['/api/codex/permissions', { threadId: rawId }],
     ['/api/codex/permission-action', { action: 'select', threadId: rawId, profileId: ':read-only' }],
   ])
+})
+
+test('Grok 新会话显示 Auto 并保留隐藏模型的当前值，不把它们加回可选目录', async t => {
+  const id = 'grok:same'
+  const acpConfigOptions = createSnapshotStore([])
+  const session = { acpConfigOptions, getSnapshot: () => ({ blank: true }), setConfigOption: assert.fail }
+  const picker = {
+    inject: key => ({ directory: ctx.modelDirectories.directoryFor(key).store, load() {} }),
+    component() {},
+  }
+  const { ctx, binding } = controls(t, { session, entries: { 'conversation.input.model': picker }, fetch: assert.fail })
+  ctx.sessions.binding = key => key === id ? binding : undefined
+  ctx.modelDirectories = { directoryFor: assert.fail }
+  installAcpModelPicker(ctx, key => key === id)
+  const directory = ctx.modelDirectories.directoryFor(id)
+  const render = acpCapabilities => {
+    const branch = picker.component({ ...picker.inject(id), useSession: read => read({ acpCapabilities }),
+      t: (key, args) => args?.model ? [key, args.model] : key })
+    return branch.type(branch.props).props.t
+  }
+  const model = { id: 'model', category: 'model', type: 'select', currentValue: 'default',
+    options: [{ value: 'grok-4.7', name: 'Grok 4.7' }] }
+  acpConfigOptions.set([model])
+  for (const caps of [{ agentHost: true }, { grok: true }]) {
+    const label = render(caps)
+    assert.equal(label('trigger.fallback'), 'Auto')
+    assert.deepEqual(label('trigger.selectAria'), ['trigger.aria', 'Auto'])
+    assert.equal(label('menu.model'), 'menu.model')
+  }
+  assert.equal(render({ claude: true })('trigger.fallback'), 'trigger.fallback')
+  assert.deepEqual(directory.store.getSnapshot().groups[0].models.map(item => item.id), ['grok-4.7'])
+  assert.equal((await directory.select({ provider: id, model: 'default' })).ok, false)
+  acpConfigOptions.set([{ ...model, currentValue: 'composer-2.5' }])
+  assert.equal(render({ grok: true })('trigger.fallback'), 'composer-2.5')
+  for (const currentValue of ['grok-4.7', undefined]) {
+    acpConfigOptions.set([{ ...model, currentValue }])
+    assert.equal(render({ agentHost: true })('trigger.fallback'), 'trigger.fallback')
+  }
 })
 
 test('ACP 权限菜单使用当前会话的选项和原生确认标识，切换写回 Agent 值', async t => {

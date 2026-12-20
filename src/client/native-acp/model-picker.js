@@ -56,8 +56,18 @@ function modelDirectory(session, id, t) {
 function AcpPicker({ Native, ...props }) {
   const state = useSyncExternalStore(props.directory.subscribe, props.directory.getSnapshot)
   const lazy = props.useSession(canLoadOptions)
+  const grok = props.useSession(({ acpCapabilities }) => acpCapabilities?.agentHost || acpCapabilities?.grok)
   if (!state.groups.some(group => group.models.length) && !lazy && state.status === 'ready') return null
-  return createElement(Native, props)
+  if (!grok || state.routable !== false || !state.current?.model) return createElement(Native, props)
+
+  // Grok 的 default 表示 Auto。DSH 只从可选目录取名称，隐藏的当前值只用于按钮文案。
+  const model = state.current.model === 'default' ? 'Auto' : state.current.model
+  function label(key, ...args) {
+    if (key === 'trigger.fallback') return model
+    if (key === 'trigger.selectAria') return props.t('trigger.aria', { model })
+    return props.t(key, ...args)
+  }
+  return createElement(Native, { ...props, t: label })
 }
 
 /** 输入栏、/model 和搜索共享绑定级目录。搜索插件的预热只读取快照，不触发 session/load。 */
