@@ -139,6 +139,16 @@ export function antigravityBaseline(home, sessionId) {
   }))
 }
 
+/** agy 1.6.1 在生成正文（8）和等待工具审批（9）时，步骤先于 transcript 落盘。
+ * 同次回复可能并行调用多个工具，只核对最近一次输入或模型回复以来的步骤。 */
+export function antigravityPendingStep(home, sessionId) {
+  return readSteps(home, sessionId, db => Boolean(db.prepare(`
+    SELECT 1 FROM steps
+    WHERE idx >= (SELECT max(idx) FROM steps WHERE step_type IN (?, ?))
+      AND status IN (8, 9) LIMIT 1
+  `).get(user, planner)))
+}
+
 /** 只核实本轮最后一步。重复内容按输入位置区分，已发送但尚未进入原生日志的插话阻止结算。 */
 export function antigravityOutcome(home, sessionId, baseline, inputs, includeReply = false) {
   if (!inputs.length || inputs.some(text => !text)) return

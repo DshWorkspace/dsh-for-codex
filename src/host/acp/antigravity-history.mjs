@@ -8,7 +8,7 @@ import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock'
 import { acpAgentBrand } from '../../shared/acp-presets.js'
 import { watchNativeFiles } from '../history-watch.mjs'
 import { replayEntry } from './history-read.mjs'
-import { antigravityDiagnostic, antigravityError, antigravityOutcome, antigravityTimings } from './antigravity-outcome.mjs'
+import { antigravityDiagnostic, antigravityError, antigravityOutcome, antigravityPendingStep, antigravityTimings } from './antigravity-outcome.mjs'
 import { antigravityLaunch, antigravityNotification, antigravityTasks } from './antigravity-tasks.mjs'
 import { antigravityAnswers, antigravityQuestions } from './antigravity-questions.mjs'
 
@@ -29,10 +29,9 @@ export function antigravityHome({ command, args = [], env = {} }) {
   return join(gemini, app)
 }
 
-/** 会话锁文件在退出后依然存在。只检查已存在的文件，不创建、删除或长期占用锁。 */
-export async function terminalOwnsSession(home, sessionId) {
-  if (!home || process.platform === 'win32') return false
-  const file = await open(join(home, 'presence', sessionId + '.lock'), 'r').catch(error => {
+// 进程退出后锁文件仍存在。只检查已存在的文件，不创建、删除或长期占用锁。
+async function lockHeld(path) {
+  const file = await open(path, 'r').catch(error => {
     if (error.code !== 'ENOENT') throw error
   })
   if (!file) return false
@@ -43,6 +42,16 @@ export async function terminalOwnsSession(home, sessionId) {
     if (error.code === 'EAGAIN' || error.code === 'EWOULDBLOCK') return true
     throw error
   } finally { await file.close() }
+}
+
+/** 最后一个终端分离会释放 presence 锁，但 agy server 仍能生成回复或等待审批。
+ * 共享目录也会记录 ACP 自己的在途轮次，不能因此阻止本连接的插话和队列操作。 */
+export async function terminalOwnsSession(home, sessionId, localTurn = false) {
+  if (!home || process.platform === 'win32') return false
+  if (await lockHeld(join(home, 'presence', sessionId + '.lock'))) return true
+  if (localTurn || !await lockHeld(join(home, 'daemon', 'cli-server.lock'))) return false
+  // 摘要可能落后，另一个终端打开 Agent View 还可能清空运行标记。
+  return runningSummary(sessionSummary(home, sessionId)) || Boolean(antigravityPendingStep(home, sessionId))
 }
 
 function transcripts(home, sessionId) {
@@ -59,10 +68,14 @@ function sessionSummary(home, sessionId) {
   }
 }
 
+function runningSummary(row) {
+  return Boolean(row?.not_fully_idle) || row?.status === 'CASCADE_RUN_STATUS_RUNNING'
+}
+
 // IDLE 只描述当前推理循环。旧版摘要表可能没有 not_fully_idle，缺少该列时仍核对步数。
 function idleSummary(row, stepCount, parent) {
   if (!row || (parent ? row.parent_conversation_id !== parent : row.step_count !== stepCount)) return
-  if (row.not_fully_idle || row.status === 'CASCADE_RUN_STATUS_RUNNING') return false
+  if (runningSummary(row)) return false
   if (row.status === 'CASCADE_RUN_STATUS_IDLE') return true
 }
 

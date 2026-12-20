@@ -36,8 +36,8 @@ export function createAcpHistory({ records, discovered, session, connect, write,
   async function checkWriter(transport, record) {
     if (!transport.antigravityHome) return
     const home = localHistory(transport, record, await transport.ready)
-    if (home && await terminalOwnsSession(home, record.info.sessionId)) {
-      throw new AcpHostError('终端正在使用此 Antigravity 会话，退出终端会话后才能在这里继续。', 409)
+    if (home && await terminalOwnsSession(home, record.info.sessionId, record.transport === transport && record.busy)) {
+      throw new AcpHostError('终端正在使用此 Antigravity 会话，或共享服务仍有未完成的任务。请在终端处理后退出该会话再继续。', 409)
     }
   }
 

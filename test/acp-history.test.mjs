@@ -715,6 +715,94 @@ test('agy 终端持锁时阻止写入，释放后再接入 ACP，延迟落盘不
   assert.deepEqual(f.calls.map(([method]) => method), ['session/load', 'session/prompt'])
 })
 
+async function sharedServer(t, f) {
+  const home = f.transport.antigravityHome
+  await mkdir(join(home, 'daemon'))
+  const lock = await open(join(home, 'daemon', 'cli-server.lock'), 'w')
+  t.after(() => lock.close())
+  await tryLockExclusive(lock.fd)
+  return lock
+}
+
+test('agy 共享服务分离后仍在等审批，空摘要和已释放的终端锁不能放行 ACP', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const f = await terminal(t, method => {
+    if (method === 'session/load') f.record.update(chunk('user', 'go'))
+    return {}
+  })
+  const home = f.transport.antigravityHome
+  await sharedServer(t, f)
+  await writeFile(f.lock, '')
+  using summary = new DatabaseSync(join(home, 'conversation_summaries.db'))
+  summary.exec('CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, step_count INTEGER, status TEXT, not_fully_idle INTEGER)')
+  summary.prepare('INSERT INTO conversation_summaries VALUES (?, 3, ?, 0)').run(sessionId, '')
+  await mkdir(join(home, 'conversations'))
+  using db = new DatabaseSync(join(home, 'conversations', sessionId + '.db'))
+  db.exec('CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER);'
+    + 'INSERT INTO steps VALUES (0, 14, 3), (1, 15, 3), (2, 132, 9)')
+  await writeFile(f.full, input(0, 'go') + step(1, 'PLANNER_RESPONSE', undefined, { tool_calls: [{ name: 'run_command' }] }))
+  const caps = await f.transport.ready
+  caps.sessionCapabilities.fork = {}
+  await f.history.read(f.record, t.signal)
+  assert.equal(f.record.snapshot.status, 'running')
+  assert.equal(f.record.snapshot.permissions.length, 0)
+  const connect = () => f.history.use(f.record, t.signal, () => {})
+  await assert.rejects(connect(), { status: 409 })
+  // 同批另一工具已结束，检查最后一行会漏掉前一项审批。
+  db.exec('INSERT INTO steps VALUES (3, 132, 3)')
+  await assert.rejects(f.act('fork'), { status: 409 })
+  assert.deepEqual(f.calls, [])
+  db.exec('UPDATE steps SET status = 7 WHERE idx = 2')
+  await connect()
+  assert.deepEqual(f.calls.map(([method]) => method), ['session/load'])
+})
+
+test('agy 共享服务生成时即使摘要被回写也不加载空会话，服务退出后旧步骤不再占用', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const f = await terminal(t)
+  const home = f.transport.antigravityHome
+  const lock = await sharedServer(t, f)
+  using summary = new DatabaseSync(join(home, 'conversation_summaries.db'))
+  summary.exec('CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, step_count INTEGER, status TEXT)')
+  summary.prepare('INSERT INTO conversation_summaries VALUES (?, 1, ?)').run(sessionId, 'CASCADE_RUN_STATUS_IDLE')
+  await mkdir(join(home, 'conversations'))
+  using db = new DatabaseSync(join(home, 'conversations', sessionId + '.db'))
+  db.exec('CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER);'
+    + 'INSERT INTO steps VALUES (0, 14, 3), (1, 15, 8)')
+  await f.history.read(f.record, t.signal)
+  assert.deepEqual(f.calls, [])
+  await assert.rejects(f.history.use(f.record, t.signal, () => {}), { status: 409 })
+  await lock.close()
+  await f.history.use(f.record, t.signal, () => {})
+  assert.deepEqual(f.calls.map(([method]) => method), ['session/load'])
+})
+
+test('agy 共享服务只保护对应会话的在途工作，不阻止本连接插话', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const result = Promise.withResolvers()
+  const f = await terminal(t, method => method === 'session/prompt' ? result.promise : {})
+  await sharedServer(t, f)
+  using db = new DatabaseSync(join(f.transport.antigravityHome, 'conversation_summaries.db'))
+  db.exec('CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER)')
+  const save = db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?)')
+  const send = (id, mode) => f.history.use(f.record, t.signal, () => f.record.prompt(id, prompt, mode))
+  save.run(sessionId, 'CASCADE_RUN_STATUS_RUNNING', 0)
+  await assert.rejects(send('blocked'), { status: 409 })
+  save.run(sessionId, 'CASCADE_RUN_STATUS_IDLE', 1)
+  await assert.rejects(send('background'), { status: 409 })
+  assert.deepEqual(f.calls, [])
+  save.run('other', 'CASCADE_RUN_STATUS_RUNNING', 1)
+  save.run(sessionId, 'CASCADE_RUN_STATUS_IDLE', 0)
+  await send('web')
+  save.run(sessionId, 'CASCADE_RUN_STATUS_RUNNING', 1)
+  await send('steer', 'steer')
+  assert.deepEqual(f.calls.map(([method]) => method), ['session/load', 'session/prompt', 'session/prompt'])
+  result.resolve({ stopReason: 'cancelled' })
+})
+
 test('agy 终端早于日志打开，首行出现后补齐，终端重新接手时继续观察', {
   skip: process.platform === 'win32', timeout: 4000,
 }, async t => {
