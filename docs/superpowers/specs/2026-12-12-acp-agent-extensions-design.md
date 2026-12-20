@@ -64,3 +64,27 @@
 - **Antigravity**。1.5.25 验证了初始化、能力字段、登录错误和不支持的接口。该版本在隔离配置下未登录，未跑真实模型轮次。[自定义端点](https://antigravity.google/docs/install/?tab=cli) 需要 Gemini 兼容接口，没有向它传入 DeepSeek 密钥。第二次 prompt 插话、模式和审批由行为测试覆盖。
 - **网页验证**。用极简实例的独立页和聚合页打开真实 Grok 和 Claude 历史，查看命令菜单、状态和模型列表。用隔离 SDK Agent 验证网页收发和多选表单。验证 ACP 默认值配置、MCP 设置和 Grok 反馈草稿，不提交任何真实反馈。普通共存版的跨来源转发用控制器和路由测试覆盖。
 - **边界**。可编辑的网页排队由 Host 负责，只有 Grok 广播的原生队列支持按原生条目标识操作。已落盘的消息和仅在 Host 内存中的待发项生命周期不同。Grok 按轮分页读取后补齐并发布完整快照。子会话内容随根会话展示，直接输入依赖 Agent 提供可路由地址。工作树切换在目标目录另开同来源会话。原生项目归属重写、Codex 专属标题模型和 Visualize 渲染没有在三家 ACP 中找到等价操作。未测试真实插件安装、账户授权、任务停止或文件回退。没有改写用户常用的 CLI 配置。
+
+## 2026-12-21 Antigravity CLI 1.6.1 共享服务实测
+
+在 Linux 上由官方 CLI 使用本机登录，隔离工作目录、会话库和服务目录。用 `agy server run` 启动测试服务，核对 `agy server status` 的进程、版本和登录状态。只操作新建的空会话，未发起模型轮次。
+
+### 两种连接的边界
+
+| 入口 | 实测行为 |
+| --- | --- |
+| `agy --server agentview`、`agy --server --conversation <id>` | [DSH 侧栏终端](2026-11-24-codex-sidebar-terminal-design.md)和独立终端可同时连到同一服务。经 Gateway 断开再连接能恢复屏幕，关闭 DSH 终端不影响另一端和服务。 |
+| `agy --server acp` | 没有共享服务也能握手。服务运行时用 DSH 的 ACP 传输新建会话，未观察到连接共享服务。另一次在握手和列出会话后停止测试服务，原连接仍能新建、接收更新和关闭会话。加 `--process-per-session` 也未观察到共享连接。 |
+| `agy acp --server`、`agy --server --hub` | 前者不接受该参数，后者明确拒绝同时启用。 |
+| `--server` 配合 `-p` 或双向 `stream-json` | CLI 提示仅支持本地交互式会话。只设 `--output-format stream-json` 仍进入交互终端。 |
+
+保留现有 `agy acp` 预设。把 `--server` 放在 `acp` 前面还会使 DSH 无法按首参数识别 Antigravity 本机历史目录。共享历史和共享执行应分别验证。
+
+### 会话与状态核对
+
+1. 用 ACP 新建、关闭空会话。通过共享终端按原 ID 打开。仅凭空会话未出现在 Agent View 列表中，无法判断能否按 ID 连接。
+2. 从 DSH 的终端执行本地 `/rename`。原生 `agy conversations list` 和新 ACP 连接的 `session/list` 均读到新标题。另一共享终端通过本次启动的 `--settings` 配置[状态行命令](https://antigravity.google/docs/cli/statusline/)，收到匹配的会话 ID、新标题和 `idle`。回调还包含模型、推理强度、上下文及账户信息，验证时只核对必要字段。状态行没有提供审批应答句柄。
+3. 核对 Linux 的 `presence/<id>.lock`。共享会话由服务进程持锁，即使没有在途轮次也会显示占用。最后一个连接该空闲会话的终端执行 `/detach` 后，服务仍在，锁文件仍在，锁已释放。此时普通 ACP 可按原 ID 执行 `session/load` 和 `session/close`。
+4. 反向验证占用冲突。先用 `--no-server --conversation <id>` 持有会话，再用 `--server --conversation <id>` 打开。共享客户端能进入输入界面，退出提示也给出相同 ID，锁仍由独立终端持有。在共享服务此前未打开过的第二条会话上也复现。不能根据能打开界面、ID 相同或服务在线就允许另一路写入。
+
+[官方共享服务说明](https://antigravity.google/blog/agent-view-in-antigravity-cli/)描述了终端和 Agent View 的接入。[ACP 文档](https://antigravity.google/docs/ide/extensions/acp/)及[维护者对外部审批的说明](https://github.com/google-antigravity/antigravity-cli/issues/2053#issuecomment-7276575602)没有提供让第三方客户端接管外部终端审批的接口。本次没有调用内部语言服务。未验证运行中分离、增量回复、审批、停止、后台唤醒及浏览器端交互。
