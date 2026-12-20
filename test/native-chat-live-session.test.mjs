@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
+import { resolveObjectURL } from 'node:buffer'
 import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { build, transformSync } from 'esbuild'
+import { patchedDshSource } from '../scripts/patched-dsh-source.mjs'
 import { createAssistantText } from '../src/host/assistant-text.mjs'
 import { projectCodexTurns } from '../src/client/native-chat/events.js'
 import { createAcpEventProjector } from '../src/client/native-acp/events.js'
@@ -28,6 +30,9 @@ const liveWatchModule = `data:text/javascript,${encodeURIComponent(`
   export let openLiveWatch
   export function mockOpenLiveWatch(watch) { openLiveWatch = watch }
 `)}`
+let loadPatchedImage
+const attachmentSource = await patchedDshSource('@deepseek-ai/dsh-client-ui-attachment', './dsh-message-image.patch')
+attachmentSource.setup({ onLoad: (_, load) => { loadPatchedImage = load } })
 const hook = registerHooks({
   resolve(specifier, context, next) {
     if (specifier === '@deepseek-ai/dsh-client-store') return { shortCircuit: true, url: storeModule }
@@ -37,7 +42,7 @@ const hook = registerHooks({
     const source = {
       '@deepseek-ai/dsh-client-ui-primitives': `export const Button = null, DisclosureRow = null, IconApiOutlineMedium = null,
         IconChevronDownOutlineRegular = null, IconQuestionOutlineRegular = null, IconRefreshOutlineRegular = null,
-        InspectButton = null, TextShimmer = null,
+        InspectButton = null, TextShimmer = null, DraggableImage = 'img', IconLoadingOutlineRegular = null, ImageLightbox = 'lightbox',
         InlineEditor = null, Modal = null, Tag = null, Toast = null, IconCheckOutlineRegular = null,
         IconChevronUpOutlineRegular = null, IconCloseOutlineRegular = null, FileTypeIcon = null, fileSizeText = null,
         IconEditOutlineRegular = null, IconQueueOutlineRegular = null, IconSendOutlineRegular = null,
@@ -45,7 +50,7 @@ const hook = registerHooks({
         IconSparkleRegular = null, IconSearchOutlineRegular = null, IconAgentsOutlineRegular = null, IconTerminalOutlineRegular = null,
         IconTrashOutlineRegular = null, Tooltip = null`,
       react: `export const createElement = (type, props, ...children) => ({ type, props, children }), cloneElement = null, isValidElement = null;
-        export const useState = value => [value, () => {}], useCallback = fn => fn, useEffect = null, useId = null, useLayoutEffect = null,
+        export const useState = value => [value, () => {}], useCallback = fn => fn, useEffect = () => {}, useId = null, useLayoutEffect = null,
           useMemo = read => read(), useRef = value => ({ current: value }), useSyncExternalStore = null`,
       'react/jsx-runtime': 'export const Fragment = Symbol(), jsx = (type, props) => ({ type, props }), jsxs = jsx',
       'react-dom': 'export const flushSync = publish => publish()',
@@ -57,7 +62,8 @@ const hook = registerHooks({
     if (url.endsWith('.module.css')) return { format: 'module', shortCircuit: true, source: 'export default {}' }
     const loader = /\.(jsx|tsx|ts)$/.exec(url)?.[1]
     if (!loader) return next(url, context)
-    const { code } = transformSync(readFileSync(new URL(url), 'utf8'), { loader, jsx: 'automatic' })
+    const source = loadPatchedImage({ path: fileURLToPath(url) })?.contents ?? readFileSync(new URL(url), 'utf8')
+    const { code } = transformSync(source, { loader, jsx: 'automatic' })
     return { format: 'module', shortCircuit: true, source: code }
   },
 })
@@ -71,6 +77,7 @@ const { installPermissions } = await import('../src/client/native-dsh/permission
 const { installWorkspaceLinks } = await import('../src/client/native-dsh/workspace-links.jsx')
 const { installWorkspacePreview } = await import('../src/client/native-dsh/workspace-preview.js')
 const { installComposer } = await import('../src/client/native-dsh/composer.jsx')
+const { installSubmissionPreview } = await import('../src/client/native-dsh/submission-preview.jsx')
 const { installNativeQuestions } = await import('../src/client/native-dsh/question-ui.jsx')
 const { AskQuestionRow } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/toolviews/ask-question-row.tsx')
 const { toolDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/tool.ts')
@@ -1280,6 +1287,57 @@ test('已接纳的插话随目标轮中断撤下，回落待发的消息交由�
   await emit({ type: 'queue', submissions: [{ id: 'kept', clientUserMessageId: waiting, input: content }] })
   assert.deepEqual(history.session.getSnapshot().pendingSubmissions, [])
   assert.equal(history.session.projections.faceOf('inbox').getSnapshot()['next-turn'][0].id, 'kept')
+})
+
+test('回执替换临时缩略图并释放草稿后，大图保留选中的图片直到手动关闭', async t => {
+  const native = () => null
+  const slot = { component: native }
+  let overlay
+  const ctx = {
+    fileDrag: { actions: {} }, locale: { bind: () => key => key },
+    effect: start => t.after(start()), on: () => () => {}, inject: (_, install) => install(ctx),
+    slots: {
+      entries: name => name === 'conversation.chat.user.images' ? [slot] : [],
+      inject: (_, install) => install(),
+      register(options, component) {
+        const { hooks, close } = options.inject()
+        overlay = () => component({ ...props, close, useSubmissionImage: read => read(hooks.submissionImage.getSnapshot()) })
+      },
+    },
+  }
+  const url = URL.createObjectURL(new Blob(['second'], { type: 'image/png' }))
+  t.after(() => URL.revokeObjectURL(url))
+  const props = { sessionId: 'codex', t: key => key, useContextMenu: () => ({ getTriggerProps: target => target.value }),
+    images: [{ preview: { url: 'data:image/png;base64,AA==' } }, { preview: { url, name: 'second.png' } }] }
+  installSubmissionPreview(ctx, id => id === 'codex')
+  assert.equal(slot.component({ ...props, sessionId: 'dsh' }).type, native)
+
+  // 经过构建补丁后的原生图库和缩略图按钮，确认点击由页面接手。
+  const render = element => element.type(element.props)
+  const gallery = render(render(slot.component(props)))
+  const button = index => render(gallery.props.children[index]).props.children[0]
+  const cancelled = button(1).props.onClick()
+  overlay().props.onClose()
+  await cancelled
+  assert.equal(overlay(), null, '异步读取完成后不能重新打开已关闭的大图')
+
+  const opening = button(1).props.onClick()
+  assert.equal(slot.component({ ...props, images: [{ attachment: { attachmentId: 'history' } }] }).type, native)
+  URL.revokeObjectURL(url)
+  await opening
+  const dialog = overlay()
+  assert.equal(dialog.type, 'lightbox')
+  assert.equal(dialog.props.alt, 'second.png')
+  assert.equal(dialog.props.contextMenuProps.url, dialog.props.src)
+  assert.equal(await resolveObjectURL(dialog.props.src).text(), 'second')
+  dialog.props.onClose()
+  assert.equal(overlay(), null)
+  assert.equal(resolveObjectURL(dialog.props.src), undefined)
+
+  await button(0).props.onClick()
+  assert.equal(overlay().props.src, props.images[0].preview.url)
+  overlay().props.onClose()
+  assert.equal(overlay(), null)
 })
 
 test('编辑重发跨越原生回退保留改稿和附件，只由同一次提交接手', async t => {

@@ -33,6 +33,7 @@ const client = await build({
   // DSH 时间模块从 rrule 的 CommonJS 入口读取默认导出。
   alias: { rrule: 'rrule/dist/es5/rrule.js' },
   plugins: [await dshTrajectorySource(), await patchedDshSource('@deepseek-ai/dsh-client-ui-conversation', './dsh-queue.patch'),
+    await patchedDshSource('@deepseek-ai/dsh-client-ui-attachment', './dsh-message-image.patch'),
     await patchedDshSource('@deepseek-ai/dsh-experimental-client-ui-stats', './dsh-stats.patch')],
   platform: 'browser',
   write: false,

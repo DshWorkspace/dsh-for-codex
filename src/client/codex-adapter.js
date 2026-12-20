@@ -11,6 +11,7 @@ import { installArchiveView } from './native-dsh/archive-view.jsx'
 import { installToolRows } from './native-dsh/tool-rows.jsx'
 import { installTurnChanges } from './native-dsh/turn-changes.jsx'
 import { installImageViews } from './native-dsh/image-view.jsx'
+import { installSubmissionPreview } from './native-dsh/submission-preview.jsx'
 import { installTurnFork } from './native-dsh/turn-fork.jsx'
 import { installForkFeedback } from './native-dsh/fork-feedback.jsx'
 import { installTurnRevert } from './native-dsh/turn-revert.jsx'
@@ -108,6 +109,7 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
       installToolRows(ctx, ownsWorkspace)
       installTurnChanges(ctx)
       installImageViews(ctx)
+      installSubmissionPreview(ctx, ownsWorkspace)
       installVisualizePreview(ctx, nativeThreadId)
       installSubagentActivity(ctx, catalog, displaySessionId)
       installTurnFork(ctx)

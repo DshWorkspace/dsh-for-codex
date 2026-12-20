@@ -1,0 +1,19 @@
+--- a/MessageImage.tsx
++++ b/MessageImage.tsx
+@@ -23,5 +23,6 @@
+     readonly preview: {
+       readonly url: string
++      readonly onOpen?: (url: string, label: string) => void
+       readonly name?: string
+       readonly width?: number
+       readonly height?: number
+@@ -142,5 +143,8 @@
+         aria-busy={loadingThumbnail || undefined}
+         {...contextMenuProps}
+-        onClick={() => { if (src !== null) setOpen(true) }}
++        onClick={() => {
++          if (preview?.onOpen) return preview.onOpen(preview.url, label)
++          if (src !== null) setOpen(true)
++        }}
+       >
+         {src === null

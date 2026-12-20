@@ -16,6 +16,7 @@ import { installPerformanceUsage } from './native-dsh/performance-usage.jsx'
 import { installReplyActions } from './native-dsh/reply-actions.jsx'
 import { installTurnViews } from './native-dsh/turn-views.jsx'
 import { installImageViews } from './native-dsh/image-view.jsx'
+import { installSubmissionPreview } from './native-dsh/submission-preview.jsx'
 import { installPlanDocuments } from './native-dsh/plan-document.jsx'
 import { installAcpControls } from './native-acp/controls.jsx'
 import { installNativeQuestions } from './native-dsh/question-ui.jsx'
@@ -124,6 +125,7 @@ function installAcpPage(ctx, signal, agent, open) {
   installToolRows(ctx, owns)
   installTurnChanges(ctx)
   installImageViews(ctx)
+  installSubmissionPreview(ctx, owns)
   installPlanDocuments(ctx, owns)
   installAcpCatalog(ctx, single, [source], true)
   installLiveStatus(ctx)
