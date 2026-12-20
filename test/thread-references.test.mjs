@@ -22,15 +22,11 @@ test('会话引用保留 Codex 线程 ID、可见标题和 UTF-8 文本范围', 
   assert.equal(encoded[1], parts[1])
 })
 
-test('线程级 MCP 接线沿用原版三项委派工具审批', async () => {
+test('线程级 MCP 默认自动批准工具调用，读取引用时也能使用原版工具', async () => {
   const config = codexTaskToolsConfig('/run/user/codex.sock')
   const server = config[`mcp_servers.${codexTaskToolsServerName}`]
   assert.equal(server.args.at(-1), '/run/user/codex.sock')
-  assert.deepEqual(server.tools, {
-    create_thread: { approval_mode: 'prompt' },
-    send_message_to_thread: { approval_mode: 'prompt' },
-    fork_thread: { approval_mode: 'prompt' },
-  })
+  assert.equal(server.default_tools_approval_mode, 'approve')
   const calls = []
   const request = async (method, params) => {
     calls.push([method, params])

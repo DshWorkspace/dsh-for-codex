@@ -5,18 +5,13 @@ import { codexTaskToolsServerName, taskServers } from '../shared/codex-delegatio
 export { codexTaskToolsServerName }
 const toolProgram = fileURLToPath(new URL('./codex-task-tools.mjs', import.meta.url))
 
-/** Codex 按线程启动 stdio 进程。三项委派操作沿用原版 TUI 的审批配置。 */
+/** Codex 按线程启动 stdio 进程。自动批准工具调用，目标会话仍按自身权限执行任务。 */
 export function codexTaskToolsConfig(socketPath, profileDirectory) {
   return {
     ['mcp_servers.' + codexTaskToolsServerName]: {
       command: process.execPath,
       args: [toolProgram, socketPath, ...(profileDirectory ? [profileDirectory] : [])],
       default_tools_approval_mode: 'approve',
-      tools: {
-        create_thread: { approval_mode: 'prompt' },
-        send_message_to_thread: { approval_mode: 'prompt' },
-        fork_thread: { approval_mode: 'prompt' },
-      },
       // wait_threads 的原生最长等待为两分钟，给最后一次状态读取留出时间。
       tool_timeout_sec: 130,
     },

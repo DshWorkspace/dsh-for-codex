@@ -422,7 +422,9 @@ Codex 会话按当前 Profile 的手选记录决定是否跟随默认值。模�
 
 Host 在新建、分叉和冷恢复持久会话时传入当前 Profile 的 `dsh_codex_tasks` 配置。任务工具连接本次 RPC 握手实际使用的 App Server 地址。原生线程卸载后不保留这项配置，且恢复时可能立即领取待发消息，因此 `resumeThread` 在确认线程仍未加载后，将工具与本轮模型、推理强度及权限设置一并传给 `thread/resume`。已加载的线程沿用现有运行时，浏览历史不触发恢复。
 
-未加载 dsh-orchestrator 的 Profile 沿用原有九项 Codex 任务工具。检测到同一 Host 的编排服务时，dsh_codex_tasks 在注册工具时扩展创建和续聊参数，提供关联目录、成员、委派详情和目标查询。已有的创建与发送审批配置保持不变。
+未加载 dsh-orchestrator 的 Profile 沿用原有九项 Codex 任务工具。检测到同一 Host 的编排服务时，dsh_codex_tasks 在注册工具时扩展创建和续聊参数，提供关联目录、成员、委派详情和目标查询。
+
+两种情况下，`create_thread`、`fork_thread` 和 `send_message_to_thread` 都使用 `dsh_codex_tasks` 的默认 `approve` 策略，调用时无需单独确认。目标会话执行任务时仍按自身的沙箱和审批策略处理权限请求。
 
 [接收会话的委派消息](superpowers/specs/2026-11-23-codex-thread-references-design.md#接收会话的委派消息)与 `read_thread` 共用委派解析。网页将已识别的轮首 `functionCallOutput` 投影为 DSH 的 `next-turn` 入队、领取和 `agent-message` 通知，轮中追加沿用 `relay`。Markdown 导出器会忽略 Agent 来信，因此导出仍保留原始工具记录。
 

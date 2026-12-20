@@ -24,6 +24,13 @@ const agentMessage = (id, text) => ({ type: 'agentMessage', id, phase: 'final_an
 const completed = (id, items = []) => ({ id, status: 'completed', items })
 const standalone = (t, handler, options) => taskMcp(t, handler, { caller, ...options })
 
+function assertDelegationToolsApproved(config) {
+  const server = config['mcp_servers.dsh_codex_tasks']
+  for (const name of ['create_thread', 'fork_thread', 'send_message_to_thread']) {
+    assert.equal(server.tools?.[name]?.approval_mode ?? server.default_tools_approval_mode, 'approve', name)
+  }
+}
+
 test('同一线程的不同 UUID 写法共享提交顺序，独立线程不受阻，失败后仍能继续', async () => {
   const submit = createThreadSubmissionQueue()
   const gate = Promise.withResolvers()
@@ -250,7 +257,7 @@ test('分支按调用轮次或其他会话的进行中轮次排除未完成历�
     { threadId: callerId, beforeTurnId: 'caller-turn', excludeTurns: true },
     { threadId: targetId, beforeTurnId: 'target-turn', excludeTurns: true },
   ])
-  for (const { config } of forks) assert.equal(config['mcp_servers.dsh_codex_tasks'].tools.fork_thread.approval_mode, 'prompt')
+  for (const { config } of forks) assertDelegationToolsApproved(config)
   assert.ok(mcp.calls.every(([method]) => method !== 'turn/start'))
 })
 
@@ -294,6 +301,7 @@ test('新建任务继承有效设置，跨会话输入使用工具输出权限�
   assert.deepEqual(await mcp.call('create_thread', { prompt: 'Check <case> & report', title: ' Child ' }), { threadId: 'new-task' })
   assert.deepEqual(await mcp.call('send_message_to_thread', { threadId: targetId, prompt: 'Follow up', model: 'new-model' }), { threadId: targetId })
   const [, start] = mcp.calls.find(([method]) => method === 'thread/start')
+  assertDelegationToolsApproved(start.config)
   assert.deepEqual({ ...start, config: true }, {
     cwd: '/project', projectId: 'project', modelProvider: 'openai', historyMode: 'paginated', ephemeral: false,
     model: 'parent-model', serviceTier: null, runtimeWorkspaceRoots: ['/project', '/other'],
@@ -307,7 +315,10 @@ test('新建任务继承有效设置，跨会话输入使用工具输出权限�
     `<codex_delegation>\n  <source_thread_id>${callerId}</source_thread_id>\n  <input>Check &lt;case&gt; &amp; report</input>\n</codex_delegation>`)
   assert.equal(turns[1].model, 'new-model')
   assert.equal(turns[1].toolOutput.name, 'send_message_to_thread')
-  assert.equal(mcp.calls.filter(([method]) => method === 'thread/resume').at(-1)[1].config['mcp_servers.dsh_codex_tasks'].tools.send_message_to_thread.approval_mode, 'prompt')
+  const [, resume] = mcp.calls.find(([method, params]) => method === 'thread/resume' && params.threadId === targetId)
+  assertDelegationToolsApproved(resume.config)
+  assert.equal(resume.approvalPolicy, undefined)
+  assert.equal(turns[1].approvalPolicy, undefined)
 })
 
 test('跨会话输入跳过已加载空会话的恢复，包括检查期间由其他客户端恢复的目标', { timeout: 8_000 }, async t => {
