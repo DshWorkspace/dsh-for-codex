@@ -65,6 +65,7 @@ const { installToolRows } = await import('../src/client/native-dsh/tool-rows.jsx
 const { installModelCalls } = await import('../src/client/native-dsh/model-calls.jsx')
 const { toolDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/tool.ts')
 const { ToolCallTree } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/ToolCallTree.tsx')
+const { WebRow } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/toolviews/web-row.tsx')
 const { searchCardModel } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/models/search-card-model.ts')
 const { installTurnViews } = await import('../src/client/native-dsh/turn-views.jsx')
 const { createStatsRows } = await import('../src/client/native-dsh/stats.js')
@@ -367,6 +368,32 @@ function toolNode(entries) {
   }
   return { location: { turn: { start: entries[0].event } }, data: { root: state.root } }
 }
+
+test('Codex 页内查找显示查找词和目标页，展开后可核对输入和原始结果', () => {
+  const search = { options: { key: 'web_search' }, component: WebRow }
+  installToolRows({
+    effect: install => install(), on: () => () => {}, locale: { bind: () => key => key },
+    slots: { entries: slot => slot === 'tool.call.toolview' ? [search] : [] },
+  }, id => id === 'codex')
+  const url = 'https://example.org/docs/cli/reference/'
+  const find = { type: 'findInPage', url, pattern: '--server' }
+  function render(action, expanded, sessionId = 'codex') {
+    const item = { id: 'web', type: 'webSearch', action, results: [{ ref_id: 'turn18view0', domain: 'example.org' }] }
+    const { data: { root } } = toolNode(projectCodexTurns([{ id: 'turn', status: 'completed', items: [item] }]))
+    return renderToStaticMarkup(createElement(search.component, {
+      block: root, toolName: root.call.name, phase: 'result', sessionId, t: key => conversation[key],
+      useDisclosure: () => ({ expanded }), useContextMenu: () => ({ getTriggerProps: () => undefined }),
+    }))
+  }
+  const summary = render(find, false)
+  assert.match(summary, /网页搜索/)
+  assert.ok(summary.includes('--server · ' + url), summary)
+  const details = render(find, true)
+  assert.match(details, /输入.*url.*example\.org\/docs\/cli\/reference\/.*pattern.*--server.*输出.*turn18view0/s)
+  assert.doesNotMatch(render(find, false, 'native'), /example\.org/)
+  const ordinary = { type: 'search', queries: ['one', 'two'] }
+  assert.equal(render(ordinary, true), render(ordinary, true, 'native'))
+})
 
 test('截断的 Grok Glob 在原生路径卡只显示一次，导出和原生会话仍可取得结果正文', () => {
   const tool = { options: { key: 'tool-call' }, inject: () => ({}), component: ToolCallTree }

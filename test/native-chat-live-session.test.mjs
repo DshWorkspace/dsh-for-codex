@@ -46,7 +46,7 @@ const hook = registerHooks({
         InlineEditor = null, Modal = null, Tag = null, Toast = null, IconCheckOutlineRegular = null,
         IconChevronUpOutlineRegular = null, IconCloseOutlineRegular = null, FileTypeIcon = null, fileSizeText = null,
         IconEditOutlineRegular = null, IconQueueOutlineRegular = null, IconSendOutlineRegular = null,
-        IconApiOutlineRegular = null, IconBrowseOutlineRegular = null, IconCodeOutlineRegular = null,
+        IconApiOutlineRegular = null, IconBrowseOutlineRegular = null, IconCodeOutlineRegular = null, IconGlobeOutlineRegular = null,
         IconSparkleRegular = null, IconSearchOutlineRegular = null, IconAgentsOutlineRegular = null, IconTerminalOutlineRegular = null,
         IconTrashOutlineRegular = null, Tooltip = null`,
       react: `export const createElement = (type, props, ...children) => ({ type, props, children }), cloneElement = null, isValidElement = null;

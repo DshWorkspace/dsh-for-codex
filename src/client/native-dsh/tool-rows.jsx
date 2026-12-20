@@ -1,14 +1,15 @@
 import { formatDuration } from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/StatsPills.tsx'
-import { IconSparkleRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IconGlobeOutlineRegular, IconSparkleRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { ToolRow } from '@deepseek-ai/dsh-client-ui-tool/src/client/tool/components/ToolRow.tsx'
 import { toolRowModel } from '@deepseek-ai/dsh-client-ui-tool/src/client/tool/models/tool-call-model.ts'
+import { firstLine } from '../native-chat/tool-cards.js'
 import { adaptSlot } from './slot-adapter.js'
 
 // DSH 默认从首个字符串或输出首行取摘要。只替换折叠内容，原参数和完整结果仍可检查。
-export function summaryRow(props, summary, Icon = IconSparkleRegular) {
+export function summaryRow(props, summary, Icon = IconSparkleRegular, titleKey) {
   const { toolName, block, cwd, home, t, useDisclosure, inspect } = props
   const model = toolRowModel(toolName, block, cwd, home)
-  return <ToolRow {...model} toolName={toolName} title={t(model.titleKey)} summary={summary}
+  return <ToolRow {...model} toolName={toolName} title={t(titleKey ?? model.titleKey)} summary={summary}
     errorSummary={block.meta?.codexToolError ?? model.errorSummary}
     icon={<Icon size={14} />} t={t} useDisclosure={useDisclosure} inspect={inspect} />
 }
@@ -34,6 +35,18 @@ export function installToolRows(ctx, ownsSession) {
       return <Native {...props} renderSlot={render} />
     },
   }))
+
+  // DSH 的 WebRow 只取一个摘要字段，展开也省略输入。页内查找需要同时保留查找词和目标页。
+  adaptSlot(ctx, 'tool.call.toolview', entry => entry.options.key === 'web_search', (inject, Native) => ({
+    inject,
+    component(props) {
+      const { args } = props.block
+      const pattern = firstLine(args.text('pattern'))
+      const url = firstLine(args.text('url'))
+      if (!pattern || !url || !ownsSession(props.sessionId)) return <Native {...props} />
+      return summaryRow(props, pattern + ' · ' + url, IconGlobeOutlineRegular, 'tool.title.webSearch')
+    },
+  }), { optionalInject: true })
 
   // Bash 插槽没有 inject。只给原生标题补充耗时，不修改命令参数、终端卡或退出码。
   adaptSlot(ctx, 'tool.call.toolview', entry => entry.options.key === 'bash', (inject, Native) => ({
