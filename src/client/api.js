@@ -55,6 +55,11 @@ export function writeThreadAction(parameters, signal) {
   return writeAction('thread-action', parameters, signal)
 }
 
+/** 查询范围可能包含完整目录，通过同源请求体发送，不把用户搜索内容和 ID 写入 URL。 */
+export function readInputMatches(parameters, signal) {
+  return writeAction('search-inputs', parameters, signal)
+}
+
 export function writeCommandAction(parameters, signal) {
   return writeAction('command-action', parameters, signal)
 }

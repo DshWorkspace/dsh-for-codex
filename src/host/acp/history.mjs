@@ -469,9 +469,17 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     if (!actions.has(body.action)) throw new AcpHostError('未知的会话操作。', 400)
     if (body.action === 'search') {
       const transport = connect()
-      const result = await searchHistory(transport, discovered, records, body, signal)
+      const caps = await waitForRead(transport.ready, signal)
+      // 复用引用与导出的只读入口。只有 list/load 的来源不能为搜索启动写会话。
+      const readLog = body.userInputs === true && (caps.sessionRead || caps.grok || caps.antigravity)
+        ? async info => {
+          const record = session(info.sessionId, info.cwd)
+          await read(record, signal, true)
+          return record.snapshot.log
+        } : undefined
+      const result = await searchHistory(transport, discovered, records, body, signal, readLog)
       transport.signal.throwIfAborted()
-      for (const { info } of result.items) discovered.set(info.sessionId, info)
+      if (!body.userInputs) for (const { info } of result.items) discovered.set(info.sessionId, info)
       return result
     }
     const { sessionId, cwd } = body

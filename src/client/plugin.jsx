@@ -1,4 +1,5 @@
 import { installAggregateSearch } from './native-dsh/aggregate-search.js'
+import { installInputSearch } from './native-dsh/input-search.js'
 import { installGitGraphClient } from './native-dsh/git-graph.js'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { FileUploadRuntime } from '@deepseek-ai/dsh-client-file-upload/src/client/runtime.ts'
@@ -73,7 +74,10 @@ function installAggregatePage(ctx, signal, mode, open, native) {
   const quotas = new Map(sources.filter(source => source.accountQuota && !source.retiring)
     .map(source => [source.id, source.accountQuota]))
   installAccountQuota(ctx, id => quotas.get(combined.sessionIdentity(id).sourceId))
-  for (const agent of agents) void agent.start().catch(() => {})
+  for (const agent of agents) {
+    installInputSearch(ctx, agent.id, combined.sessionIdentity)
+    void agent.start().catch(() => {})
+  }
   if (restore && selectedSource?.loadSession) {
     // 服务立即注册给启动图，只有导航恢复等待保存的外部会话。超时后可打开原生会话。
     const saved = AbortSignal.any([signal, AbortSignal.timeout(2_000)])
@@ -106,6 +110,7 @@ function installAcpPage(ctx, signal, agent, open) {
   const single = createHarnessControllers([source], undefined, source.id, { namespaceBase: true, workspaceOrder })
   const ready = createSnapshotStore(false)
   provideSessionSource(ctx, single)
+  installInputSearch(ctx, source.id, single.sessionIdentity)
   provideWorkspacePreferenceKeys(ctx, globalThis.__DSH_CODEX_WEB_MODE__, single)
   if (source.accountQuota) installAccountQuota(ctx, () => source.accountQuota)
   const owns = id => typeof id === 'string' && id.startsWith(source.id + ':')

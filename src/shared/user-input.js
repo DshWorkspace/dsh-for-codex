@@ -14,6 +14,14 @@ export function userInputText(content) {
   return textOfParts(content.flatMap(splitFileAttachmentInput))
 }
 
+/** 只从同一条消息截取首次命中。查询词由调用方统一转小写，片段沿用侧栏长度。 */
+export function inputSnippet(text, term) {
+  const at = text.toLowerCase().indexOf(term)
+  if (at < 0) return
+  const start = Math.max(0, at - 50)
+  return text.slice(start, start + term.length + 110)
+}
+
 /** 只解释首个完整命令词。传给 Host 的后续正文不再参与命令匹配。 */
 export function inputCommand(content) {
   const text = userInputText(content).trim()

@@ -47,6 +47,7 @@ import { installWorktrees } from './native-dsh/worktree.jsx'
 import { installSidebarBrand } from './native-dsh/branding.jsx'
 import { installTurnViews } from './native-dsh/turn-views.jsx'
 import { installCodexSchedule } from './native-dsh/schedule.js'
+import { installInputSearch } from './native-dsh/input-search.js'
 
 /** 为 DSH 提供 Codex 会话来源及按启动顺序挂载的专属控件。 */
 export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
@@ -82,6 +83,8 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
       installCodexSchedule(ctx, signal, open, aggregate && !standalone)
     },
     installControls(aggregateWorkspaces, sources = [{ id: 'codex', sessions, workspaces }], draftPicker) {
+      installInputSearch(ctx, 'codex', aggregateWorkspaces?.sessionIdentity ??
+        (nativeId => ({ sourceId: 'codex', nativeId })), catalog.showExec)
       installTurnViews(ctx, aggregate)
       const preview = installProjectWorkspaces(ctx, catalog, aggregate, aggregateWorkspaces, sources, draftPicker)
       if (!aggregate && preview) startupReady.set(true)

@@ -4,6 +4,9 @@ import { createConnection } from 'node:net'
 import { promisify } from 'node:util'
 import WebSocket from 'ws'
 import { waitForRead } from '../shared/wait-for-read.js'
+import { iterateCodexPages } from '../shared/pages.js'
+
+export { iterateCodexPages }
 
 const run = promisify(execFile)
 const maxFrameBytes = 16 * 1024 * 1024
@@ -203,18 +206,6 @@ export function readCodex(method, params, socketPath, signal) {
 /** App Server 的 SQLite 目录可独立于 Codex 的会话目录配置。 */
 export function codexSqliteHome(configResult, codexHome) {
   return configResult?.config?.sqlite_home || process.env.CODEX_SQLITE_HOME || codexHome
-}
-
-/** 按原生顺序逐页交付。消费者取下一页时才发下一次请求。 */
-export async function* iterateCodexPages(read, cursor) {
-  const cursors = new Set()
-  do {
-    const page = await read(cursor)
-    if (cursor != null) cursors.add(cursor)
-    cursor = page.nextCursor
-    if (cursor && cursors.has(cursor)) throw new Error('Codex 返回了重复的分页游标。')
-    yield page
-  } while (cursor)
 }
 
 /** 沿 Codex 返回的不透明游标收集完整结果，保留原生顺序。 */

@@ -1,5 +1,6 @@
 import { isAbsolute, join } from 'node:path'
-import { json } from './json-route.mjs'
+import { isJsonRequest, json, readJsonBody, requestSignal } from './json-route.mjs'
+import { searchUserInputs } from './user-input-search.mjs'
 import { CodexRpcError, readCodex, withCodexReader } from './app-server.mjs'
 import { catalogSourceKinds, createCatalogReader, readArchivedCatalog, readChildThreads, readProjectPage, readThreadSummary } from './catalog.mjs'
 import { createWatchRoute } from './live-watch.mjs'
@@ -44,6 +45,12 @@ function requiredParam(query, key, message) {
   const value = query.get(key)
   if (!value?.trim()) throw new CodexRpcError({ code: -32602, message })
   return value
+}
+
+/** 侧栏与用户输入搜索遵循同一套候选范围和排序。 */
+function threadSearchParams(searchTerm, limit, includeExec, archived, cursor) {
+  return { searchTerm, sortKey: 'updated_at', limit, cursor,
+    ...(includeExec && { sourceKinds: catalogSourceKinds }), ...(archived && { archived: true }) }
 }
 
 function unavailable(error) {
@@ -202,17 +209,30 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
       ...optionalParams(query, ['cwd', 'cursor', 'projectId']),
     }))),
     route('search', async (query, signal) => {
-      const page = await readCodex('thread/search', {
-        searchTerm: requiredParam(query, 'searchTerm', '缺少搜索内容。'),
-        sortKey: 'updated_at',
-        limit: 20,
-        ...(query.get('includeExec') === '1' && { sourceKinds: catalogSourceKinds }),
-        ...(query.get('archived') === '1' && { archived: true }),
-        ...optionalParams(query, ['cursor']),
-      }, socketPath, signal)
+      const params = threadSearchParams(requiredParam(query, 'searchTerm', '缺少搜索内容。'), 20,
+        query.get('includeExec') === '1', query.get('archived') === '1', query.get('cursor') ?? undefined)
+      const page = await readCodex('thread/search', params, socketPath, signal)
       const workspacePaths = await resolveWorkspacePaths(page.data.map(({ thread }) => thread.cwd))
       return { ...page, workspacePaths }
     }),
+    {
+      path: '/api/codex/search-inputs', methods: ['POST'], requestBody: 'buffered',
+      async fetch(request) {
+        if (!isJsonRequest(request)) return json({ error: '需要 JSON 查询。' }, 415)
+        const { query, sessionIds, archived, includeExec, cursor } = await readJsonBody(request) ?? {}
+        if (typeof query !== 'string' || !query.trim() || !Array.isArray(sessionIds)) {
+          return json({ error: '缺少搜索内容或会话范围。' }, 400)
+        }
+        const signal = requestSignal(request, ownerSignal)
+        const params = threadSearchParams(query.trim(), 100, includeExec, archived, cursor)
+        try {
+          return json(await withCodexReader(socketPath, signal,
+            rpc => searchUserInputs(rpc, params, new Set(sessionIds), signal), 60_000))
+        } catch {
+          return json({ error: '无法搜索 Codex 用户输入。' }, 503)
+        }
+      },
+    },
     route('search-occurrences', native('thread/searchOccurrences', query => ({
       threadId: requiredParam(query, 'threadId', '缺少 Codex 线程 ID。'),
       searchTerm: requiredParam(query, 'searchTerm', '缺少搜索内容。'),

@@ -3,6 +3,7 @@ import { turnMessages } from './history-read.mjs'
 import { AcpHostError } from './errors.mjs'
 import { grokRequest } from './extensions.mjs'
 import { acpSessionInfo } from './session.mjs'
+import { inputSnippet } from '../../shared/user-input.js'
 
 function airOf(row) {
   return row?._meta?.jetbrains?.air
@@ -45,7 +46,7 @@ function loadedMessages(log) {
   if (!log?.length) return []
   const messages = []
   for (const item of turnMessages(log)) {
-    if (item.kind !== 'tool') messages.push(acpMessageText(item.blocks))
+    if (item.kind !== 'tool') messages.push({ role: item.kind, text: acpMessageText(item.blocks) })
   }
   return messages
 }
@@ -69,7 +70,7 @@ export function invalidateHistorySearch(transport, id) {
   }
 }
 
-async function savedMessages(transport, info, record, signal) {
+async function savedMessages(transport, info, record, signal, readLog) {
   let cache = searchCaches.get(transport)
   if (!cache) searchCaches.set(transport, cache = { entries: new Map(), size: 0, generation: 0 })
   const { generation } = cache
@@ -77,7 +78,9 @@ async function savedMessages(transport, info, record, signal) {
   const key = info.sessionId
   const previous = cache.entries.get(key)
   const cacheable = info.updatedAt && !info.running && !record?.running
-  if (cacheable && previous && previous.updatedAt === info.updatedAt && previous.cwd === info.cwd && previous.revision === revision) {
+  // 普通搜索缓存的 AIR 文本快照可能没有角色。能读完整历史时不能以此排除用户命中。
+  if (cacheable && previous && previous.updatedAt === info.updatedAt && previous.cwd === info.cwd && previous.revision === revision
+    && (!readLog || previous.typed)) {
     cache.entries.delete(key)
     cache.entries.set(key, previous)
     return previous.messages
@@ -85,6 +88,8 @@ async function savedMessages(transport, info, record, signal) {
   let messages
   if (transport.read) {
     messages = loadedMessages(await transport.read(info, signal))
+  } else if (readLog) {
+    messages = loadedMessages(await readLog(info))
   } else {
     // AIR 的批量元数据可同时请求多个 ID，正文快照却要求只传一个 ID 及其原始 cwd。
     const result = await transport.agent.request('_session/batch_get', {
@@ -92,15 +97,15 @@ async function savedMessages(transport, info, record, signal) {
       _meta: { jetbrains: { air: { include: 'transcriptTextSnapshot', cwd: info.cwd } } },
     }, { cancellationSignal: signal })
     const snapshot = airOf(result.sessions.find(row => row.sessionId === info.sessionId))?.transcriptTextSnapshot
-    messages = snapshot?.messages?.flatMap(({ text }) => typeof text === 'string' ? [text] : [])
+    messages = snapshot?.messages?.flatMap(({ text, role }) => typeof text === 'string' ? [{ text, role }] : [])
   }
   signal.throwIfAborted()
   if (!messages) return []
-  const size = messages.reduce((sum, value) => sum + value.length, 0)
+  const size = messages.reduce((sum, value) => sum + value.text.length, 0)
   if (cacheable && cache.generation === generation && size <= maxCharacters && cache.entries.get(key) === previous
     && revision === record?.revision) {
     cache.entries.delete(key)
-    cache.entries.set(key, { messages, size, updatedAt: info.updatedAt, cwd: info.cwd, revision })
+    cache.entries.set(key, { messages, size, typed: Boolean(transport.read || readLog), updatedAt: info.updatedAt, cwd: info.cwd, revision })
     cache.size += size - (previous?.size ?? 0)
     while (cache.size > maxCharacters || cache.entries.size > 1024) {
       const [id, expired] = cache.entries.entries().next().value
@@ -112,18 +117,21 @@ async function savedMessages(transport, info, record, signal) {
 }
 
 /** 先查询原生全文索引，未被索引的在途轮次和仅有 list/load 的来源再搜索已加载记录。 */
-export async function searchHistory(transport, catalog, records, request, signal) {
+export async function searchHistory(transport, catalog, records, request, signal, readLog) {
   const { grok, air } = await transport.ready
   const query = typeof request.query === 'string' && request.query.trim()
   if (!query) throw new AcpHostError('请输入搜索词。', 400)
   const term = query.toLowerCase()
+  const inputs = request.userInputs === true
+  const scope = inputs ? new Set(request.sessionIds) : undefined
   const items = new Map()
   const limit = 20
   let offset = 0
   const local = new Set(Array.isArray(request.archived) ? request.archived : [])
   const matchesFilter = row => request.filter === 'show'
     || (row.archived ?? local.has(row.sessionId)) === (request.filter === 'only')
-  if (grok) {
+  // 原生全文返回的摘要不标角色。输入查询使用只读历史中已合并的消息。
+  if (grok && !inputs) {
     do {
       signal.throwIfAborted()
       const page = await grokRequest(transport, 'session/search', { query, includeContent: true, limit, offset }, signal)
@@ -137,40 +145,43 @@ export async function searchHistory(transport, catalog, records, request, signal
       offset = page.nextOffset
     } while (items.size < limit && offset <= 1000)
   }
-  const rows = new Map(catalog)
-  for (const [id, record] of records) {
-    if (rows.has(id) || record.created || record.running) rows.set(id, record.info)
-  }
-  const contains = text => text?.toLowerCase().includes(term)
+  // 输入搜索传来的 ID 只用于缩小范围。元数据始终来自 Host 目录和已知会话。
+  const ids = scope ?? new Set([...catalog.keys(), ...records.keys()])
+  const matchText = messages => messages.find(({ role, text }) =>
+    (!inputs || role === 'user') && text.toLowerCase().includes(term))?.text
   const missing = []
   function add(info, match) {
     const { sessionId } = info
-    const start = Math.max(0, match.toLowerCase().indexOf(term) - 50)
-    items.set(sessionId, { sessionId, snippet: match.slice(start, start + term.length + 110), info })
+    items.set(sessionId, { sessionId, snippet: inputSnippet(match, term), info })
   }
-  for (const [sessionId, info] of rows) {
+  for (const sessionId of ids) {
     signal.throwIfAborted()
     if (items.size > limit) break
+    const record = records.get(sessionId)
+    if (!catalog.has(sessionId) && !record?.created && !record?.running) continue
+    const info = record?.info ?? catalog.get(sessionId)
     if (items.has(sessionId) || !matchesFilter(info)) continue
-    const match = contains(info.title) ? info.title : loadedMessages(records.get(sessionId)?.snapshot.log).find(contains)
+    const match = !inputs && info.title?.toLowerCase().includes(term) ? info.title
+      : matchText(loadedMessages(record?.snapshot.log))
     if (match) add(info, match)
-    else if ((transport.read && !records.get(sessionId)?.nativeSession) || air?.includes('sessionTranscriptText')) missing.push(info)
+    else if ((transport.read && !record?.nativeSession) || readLog || air?.includes('sessionTranscriptText')) missing.push(info)
   }
   // AIR 每次只能读取一条会话。分批按目录顺序收集，已满足结果上限就不再启动下一批。
   let failure, completed = 0
   for (let i = 0; i < missing.length && items.size <= limit; i += searchBatch) {
     signal.throwIfAborted()
     const batch = missing.slice(i, i + searchBatch)
-    const results = await Promise.allSettled(batch.map(info => savedMessages(transport, info, records.get(info.sessionId), signal)))
+    const results = await Promise.allSettled(batch.map(info => savedMessages(transport, info, records.get(info.sessionId), signal, readLog)))
     signal.throwIfAborted()
     for (const [index, result] of results.entries()) {
       if (result.status === 'rejected') { failure ??= result.reason; continue }
       completed++
-      const match = result.value.find(contains)
+      const match = matchText(result.value)
       if (match) add(batch[index], match)
     }
   }
   if (failure && !completed && !items.size) throw failure
   signal.throwIfAborted()
+  if (inputs) return { items: [...items.values()].map(({ sessionId, snippet }) => ({ sessionId, snippet })), failed: Boolean(failure) }
   return { items: [...items.values()].slice(0, limit), hasMore: items.size > limit || Boolean(offset) }
 }
