@@ -1,13 +1,7 @@
 import assert from 'node:assert/strict'
-import { createServer } from 'node:http2'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { Context } from '@deepseek-ai/cordis'
-import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local'
-import { createAcpRuntime } from '../src/host/acp/routes.mjs'
 import { acpHistoryTurns } from '../src/shared/acp-history.js'
 import { acpProjections } from '../src/client/native-acp/projections.js'
 import { toolUpdate } from '../src/host/acp/grok/projection.mjs'
@@ -16,10 +10,10 @@ import { mutateHistory } from '../src/host/acp/history-actions.mjs'
 import { projectAcpEvents } from '../src/client/native-acp/events.js'
 import { attachGrok } from '../src/host/acp/grok/live.mjs'
 import { AcpSession } from '../src/host/acp/session.mjs'
-import { acpRequests, fixtureAgent, prompt } from './support/acp-agent.mjs'
+import { prompt } from './support/acp-agent.mjs'
+import { id, setup } from './support/grok-agent-host.mjs'
 
 const cwd = process.cwd()
-const id = 'existing'
 const agentId = 'fixture'
 
 // 三个独立的原生 Turn。a、b 分别有 1 秒和 3 秒的运行记录，s 是没有用户消息的 Shell。
@@ -66,128 +60,6 @@ test('Grok 末轮之后追加独立命令时，过期的回复分支不能变成
     action: 'fork', turn: 0, turnCount: 1, anchor: turn.fork,
   }, t.signal), { status: 409 })
 })
-
-// 真实 HTTP/2 和 Connect 帧。刻意拆开长度字段，并在同一个数据块放入同 eventId 的快照与运行通知。
-function frame(value) {
-  const data = Buffer.from(JSON.stringify(value))
-  const header = Buffer.alloc(5)
-  header.writeUInt32BE(data.length, 1)
-  return Buffer.concat([header, data])
-}
-
-async function setup(t, { managed = false, signedIn = !managed, catalog, checkpoints, queued, interactions } = {}) {
-  await mkdir('.runtime', { recursive: true })
-  const dir = await mkdtemp(join(cwd, '.runtime', 'native-'))
-  const socket = join(dir, 'grok.sock')
-  const owner = new AbortController()
-  const cli = fixtureAgent(join(dir, 'cli.jsonl'), 'grok')
-  const ctx = new Context()
-  const server = createServer()
-  const peers = new Set()
-  const requests = []
-  const watches = new Map()
-  let row = { sessionId: id, workspace: { workspacePaths: [cwd] }, runningTurnId: 'external' }
-  let queue = []
-  const events = method => watches.get(method)
-  const push = (method, value) => events(method).write(frame(value))
-  server.on('session', peer => {
-    peers.add(peer)
-    peer.once('close', () => peers.delete(peer))
-  })
-  server.on('stream', async (stream, headers) => {
-    const method = headers[':path'].split('/').at(-1)
-    const streaming = headers['content-type'] === 'application/connect+json'
-    const chunks = []
-    for await (const part of stream) chunks.push(part)
-    const params = JSON.parse(Buffer.concat(chunks).subarray(streaming ? 5 : 0))
-    requests.push({ method, params })
-    stream.respond({ ':status': 200, 'content-type': headers['content-type'] })
-    const reply = data => stream.end(JSON.stringify(data))
-    if (streaming) {
-      watches.set(method, stream)
-      if (method === 'AttachSession') {
-        if (managed) return push(method, { conversationState: {} })
-        const data = Buffer.concat([frame({ eventId: '3', conversationState: {} }),
-          frame({ eventId: '3', turnStarted: { turnId: 'external' } }),
-          frame({ eventId: '4', interactionUpdate: { userMessageAppended: { userMessage: { text: 'terminal', messageId: 'user-1' } } } }),
-          frame({ eventId: '5', interactionUpdate: { textDelta: { text: '第一段' } } })])
-        stream.write(data.subarray(0, 2))
-        stream.write(data.subarray(2))
-      } else if (method === 'WatchSessionInteractions') push(method, { snapshot: { interactions } })
-      else push(method, { snapshot: method === 'WatchSessions' ? { sessions: [row] } : {} })
-      return
-    }
-    switch (method) {
-      case 'GetDaemonInfo': return reply({ processPid: process.pid, apiSchemaRevision: '1', capabilities: ['agent_host_read_session.v1'] })
-      case 'RegisterAgentHostClient': return reply({})
-      case 'ListSessions': return reply({ sessions: catalog ?? [row] })
-      case 'ListModels':
-        // 订阅登录由 CLI 在第一次带工作目录的请求中交给 daemon，握手成功并不代表已登录。
-        if (!signedIn && !(await cli.messages()).some(entry => entry.method === 'list' && entry.cwd === cwd)) {
-          return reply({ code: 'failed_precondition', message: 'listing models needs an access token' })
-        }
-        return reply({ defaultModelId: 'default', models: [
-          { modelId: 'default', displayName: 'Auto' }, { modelId: 'composer-2.5' }, { modelId: 'claude' },
-          { modelId: 'grok-4.7', parameters: [{ id: 'reasoning_effort', displayName: 'Effort',
-            options: [{ value: 'low' }, { value: 'high' }] }],
-            variants: [{ isDefaultNonMax: true, parameters: [{ id: 'reasoning_effort', value: 'high' }] }] },
-          { modelId: 'grok-4.5' },
-        ] })
-      case 'SetSessionModel': return reply({})
-      case 'CreateSession':
-        row = { sessionId: params.sessionId, workspace: params.sessionOptions }
-        return reply({})
-      case 'PushAgentHostSessionPermissions': return reply({ accepted: true })
-      case 'SetSessionPermissionMode': return reply({})
-      case 'ListQueuedTurns': return reply({ turns: queued?.[params.sessionId] ?? queue, queueRevision: 2 })
-      case 'RespondToInteraction':
-        push('WatchSessionInteractions', { state: {} })
-        return reply({ status: 'AGENT_HOST_INTERACTION_RESPONSE_STATUS_ACCEPTED' })
-      case 'SendAction':
-        queue = [{ turnId: 'queued', action: params.action }]
-        row = { ...row, queueRevision: 2 }
-        push('WatchSessions', { updated: { session: row } })
-        return reply({ turnId: 'queued', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE' })
-      case 'InterruptTurn': return reply({ interrupted: true })
-      case 'ReadSession': return reply(checkpoints?.[params.sessionId] ?? { checkpoint: { conversationState: {} } })
-      case 'GetSessionBlobs': {
-        // 一轮只有一条用户输入，轮次和消息分别按原生引用取回。
-        const data = { 'dA==': 'CgMKAXU=', 'dQ==': 'CgFB' }
-        return reply({ blobs: params.blobIds.map(blobId => ({ blobId, data: data[blobId] })) })
-      }
-      default: return reply({ code: 'unimplemented', message: 'internal-error-not-for-web' })
-    }
-  })
-  const env = { GROK_HOME: dir }
-  if (!managed) {
-    env.GROK_AGENT_HOST_SOCKET = socket
-    server.listen(socket)
-    await once(server, 'listening')
-  }
-  t.after(async () => {
-    owner.abort()
-    await ctx.fiber.dispose()
-    server.close()
-    for (const peer of peers) peer.destroy()
-    await rm(dir, { recursive: true, force: true })
-  })
-  const runtime = createAcpRuntime([{ id: agentId, name: 'Grok', command: 'grok', connection: 'agent-host', env }],
-    owner.signal, { spawn(options) {
-      assert.ok(managed, '外部 daemon 不应启动 stdio')
-      const { command, args, env } = cli.configuration
-      const path = options.env.GROK_AGENT_HOST_SOCKET
-      assert.equal(dirname(path), dir)
-      server.listen(path)
-      return new LocalSubprocessRuntime(ctx).spawn({ ...options, argv: [command, ...args], env })
-    } })
-  const api = acpRequests(t, runtime.routes, owner)
-  if (signedIn) {
-    const list = await api.json('sessions', { agentId })
-    assert.equal(list.capabilities.agentHost, true)
-    assert.deepEqual(list.capabilities.models[0].options.map(item => item.value), ['grok-4.7', 'grok-4.5'])
-  }
-  return { ...api, push, requests, cli, schedule: runtime.schedule, watches }
-}
 
 test('原生空草稿没有观察者时释放明细流，再次打开保留身份和已选模式', { timeout: 12000 }, async t => {
   const { action, json, watch, watches, requests } = await setup(t, { managed: true })
@@ -526,54 +398,6 @@ test('Grok 原生队列投递去重，审批跟随另一端的撤销，过期队
   await next(state => !state.permissions.length)
   await action({ action: 'permission', sessionId: id, requestId: 'other', optionId: 'allow' }, 409)
   assert.equal(requests.filter(req => req.method === 'RespondToInteraction').length, 1)
-})
-
-test('Grok 网页审批展示目标，按原生查询回答允许、拒绝和取消', { timeout: 8000 }, async t => {
-  const search = { args: { searchTerm: 'test query', toolCallId: 'search' } }
-  const fetch = { args: { url: 'https://example.org/page', toolCallId: 'fetch' } }
-  const cases = [
-    [{ webSearchRequestQuery: search }, 'allow', { webSearchRequestResponse: { approved: {} } }],
-    [{ id: 1, webSearchRequestQuery: search }, 'deny', { id: 1, webSearchRequestResponse: { rejected: { decline: 1 } } }],
-    [{ id: 2, webSearchRequestQuery: search }, undefined, { id: 2, webSearchRequestResponse: { rejected: { decline: 2 } } }],
-    [{ id: 3, webSearchRequestQuery: { ...search, xSearch: true } }, 'allow', { id: 3, webSearchRequestResponse: { approved: {} } }],
-    [{ id: 4, webFetchRequestQuery: fetch }, 'allow', { id: 4, webFetchRequestResponse: { approved: {} } }],
-    [{ id: 5, webFetchRequestQuery: fetch }, undefined, { id: 5, webFetchRequestResponse: { rejected: {} } }],
-  ]
-  const pending = cases.map(([interactionQuery], i) => ({ interactionId: 'external:' + i, turnId: 'external', interactionQuery }))
-  const { watch, action, requests, push } = await setup(t, { interactions: [pending[0]] })
-  const next = await watch(id)
-  for (const [index, [interactionQuery, optionId, interactionResponse]] of cases.entries()) {
-    const { interactionId } = pending[index]
-    if (index) push('WatchSessionInteractions', { state: { interactions: [pending[index]] } })
-    const { permissions: [card] } = await next(state => state.permissions.length)
-    assert.equal(card.form, undefined)
-    assert.deepEqual(card.options.map(option => option.optionId), ['allow', 'deny'])
-    const web = interactionQuery.webSearchRequestQuery
-    assert.match(card.toolCall.title, web ? web.xSearch ? /XSearch/ : /WebSearch/ : /WebFetch/)
-    assert.equal(card.toolCall.toolCallId, web ? 'search' : 'fetch')
-    assert.deepEqual(card.toolCall.rawInput, web ? { query: 'test query' } : { url: fetch.args.url })
-    const reply = { action: 'permission', sessionId: id, requestId: card.requestId }
-    await action({ ...reply, optionId: 'unknown' }, 400)
-    await action({ ...reply, optionId })
-    await next(state => !state.permissions.length)
-    assert.deepEqual(requests.filter(req => req.method === 'RespondToInteraction').at(-1).params,
-      { sessionId: id, interactionId, interactionResponse })
-  }
-  assert.equal(requests.filter(req => req.method === 'RespondToInteraction').length, cases.length)
-})
-
-test('Grok 未识别的交互只提示原生处理，不接受网页代答', { timeout: 8000 }, async t => {
-  const unknown = { interactionId: 'other', interactionQuery: { futureRequestQuery: {} } }
-  const { watch, action, requests, push } = await setup(t, { interactions: [unknown] })
-  const next = await watch(id)
-  const { permissions: [card] } = await next(state => state.permissions.length)
-  assert.equal(card.form.serverName, 'Grok')
-  assert.equal(card.form.readOnly, true)
-  assert.match(card.form.message, /原生客户端/)
-  await action({ action: 'permission', sessionId: id, requestId: card.requestId, optionId: 'allow' }, 409)
-  assert.equal(requests.some(req => req.method === 'RespondToInteraction'), false)
-  push('WatchSessionInteractions', { state: {} })
-  await next(state => !state.permissions.length)
 })
 
 test('Grok 网页工具把原生查询词和网址交给现有网页工具卡', () => {

@@ -45,8 +45,10 @@ function McpServer({ server, threadId, login, startLogin, busy, t, toggle }) {
   const [toolsOpen, setToolsOpen] = useState(false)
   const tools = Object.values(server.tools ?? {})
   const { name, runtimeStatus, authStatus } = server
-  const canLogin = (!toggle || server.enabled === true)
+  const canLogin = server.canLogin ?? (
+    (!toggle || server.enabled === true)
     && (['notLoggedIn', 'oAuth'].includes(authStatus) || runtimeStatus === 'authenticationRequired')
+  )
   const waitingForOAuth = login?.state === 'pending'
   let status = `runtime.${runtimeStatus ?? 'unknown'}`
   let tone = runtimeTones[runtimeStatus] ?? 'neutral'

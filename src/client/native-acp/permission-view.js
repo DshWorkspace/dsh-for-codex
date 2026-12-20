@@ -4,7 +4,9 @@ export function observeAcpPermission(requests, sessionId, publish) {
   let remove
   function sync() {
     const pending = requests.getSnapshot()
-    const next = (pending.find(item => !item.form?.readOnly) ?? pending[0])?.requestId
+    // 先显示可完整处理的请求，只有原生端提示时优先提供影响范围最小的操作。
+    const next = (pending.find(item => !item.form?.readOnly) ?? pending.find(item => item.form.canDecline)
+      ?? pending.find(item => item.form.canStop) ?? pending[0])?.requestId
     if (next === key) return
     remove?.()
     key = next

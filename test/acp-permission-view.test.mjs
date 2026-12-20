@@ -37,6 +37,13 @@ test('只能在原生端处理的提示不遮挡可回答的审批', () => {
     subscribe(notify) { listener = notify; return () => {} },
   }, 'grok', interaction => { active = interaction.key })
   assert.equal(active, 'web')
+  pending = [notice, { requestId: 'stop', form: { readOnly: true, canStop: true } },
+    { requestId: 'decline', form: { readOnly: true, canDecline: true } }]
+  listener()
+  assert.equal(active, 'decline')
+  pending.pop()
+  listener()
+  assert.equal(active, 'stop')
   pending = [notice]
   listener()
   assert.equal(active, 'native')

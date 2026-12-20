@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { startMcpLogin } from './mcp-login.mjs'
 import { grokHistory } from './history.mjs'
 import { AcpHostError } from '../errors.mjs'
 
@@ -37,23 +38,42 @@ export async function manageGrokHost(record, input, signal) {
     return { accepted: true }
   }
   if (operation !== 'mcp') throw unavailable()
+  if (action === 'login' || action === 'login-status') {
+    const live = record.nativeSession
+    const attempts = live.mcpLogins ??= new Map()
+    if (action === 'login-status') {
+      const attempt = Array.from(attempts.values()).find(item => item.attemptId === input.attemptId)
+      return { state: attempt?.state ?? 'unknown' }
+    }
+    if (!name || typeof name !== 'string') throw unavailable()
+    const previous = attempts.get(name)
+    if (previous?.state === 'pending') return previous.first
+    const attempt = startMcpLogin(live, { name })
+    attempts.set(name, attempt)
+    try {
+      return await attempt.first
+    } catch (error) {
+      if (attempts.get(name) === attempt) attempts.delete(name)
+      throw error
+    }
+  }
   const list = await peer.call('Grok.ListMcpServers', { sessionId, refresh: action === 'reload' }, signal)
   const rows = list.servers ?? []
   const { servers = [] } = await peer.call('ListMcpServers', { workspacePaths: [record.info.cwd] }, signal)
   const config = row => servers.find(item => item.identifier === row.serverIdentifier)
-  if (['list', 'reload'].includes(action)) return { servers: rows.map(row => ({
-    name: row.name, runtimeStatus: row.ready ? 'connected' : row.starting ? 'starting' : row.needsSignIn ? 'authenticationRequired' : 'failed',
-    authStatus: row.needsSignIn ? 'notLoggedIn' : 'unknown', enabled: config(row) && !config(row).disabled,
-    tools: (row.ready?.tools ?? []).map(({ name, description, enabled }) => ({ name, description, enabled: Boolean(enabled) })),
-  })) }
+  if (['list', 'reload'].includes(action)) return { servers: rows.map(row => {
+    const server = config(row)
+    const login = record.nativeSession.mcpLogins?.get(row.name)
+    const authorized = row.ready && login?.signedIn && login.server?.serverIdentifier === row.serverIdentifier
+    return {
+      name: row.name, runtimeStatus: row.ready ? 'connected' : row.starting ? 'starting' : row.needsSignIn ? 'authenticationRequired' : 'failed',
+      authStatus: row.needsSignIn ? 'notLoggedIn' : authorized ? 'oAuth' : 'unknown', enabled: server && !server.disabled,
+      canLogin: Boolean(row.needsSignIn && row.serverIdentifier && !server?.disabled),
+      tools: (row.ready?.tools ?? []).map(({ name, description, enabled }) => ({ name, description, enabled: Boolean(enabled) })),
+    }
+  }) }
   const row = rows.find(item => item.name === name)
   if (!row) throw unavailable()
-  if (action === 'login' && row.needsSignIn) {
-    await peer.call('Grok.SignInMcpServer', { sessionId, serverName: name })
-    const updated = await peer.call('Grok.ListMcpServers', { sessionId, refresh: true }, signal)
-    if (!updated.servers?.some(item => item.name === name && item.ready)) throw new AcpHostError('请在 Grok 中核对授权。', 409)
-    return { state: 'success' }
-  }
   const server = config(row)
   if (!server || action !== 'toggle' || typeof enabled !== 'boolean') throw unavailable()
   if (tool != null && !row.ready?.tools?.some(entry => entry.name === tool)) throw unavailable()

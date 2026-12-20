@@ -419,9 +419,10 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
             })
           }
           break
-        case 'permission':
-          await record.settlePermission(required(requestId, '缺少 ACP 审批 ID。'), optionId ?? undefined, body.answer)
-          break
+        case 'permission': {
+          const result = await record.settlePermission(required(requestId, '缺少 ACP 审批 ID。'), optionId ?? undefined, body.answer)
+          return json(result ?? { accepted: true })
+        }
         case 'cancel':
           await record.cancel()
           break

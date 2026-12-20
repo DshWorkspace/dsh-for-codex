@@ -44,6 +44,7 @@ function registerSettings(scope, session) {
   const cache = { inventory: new Map(), detail: new Map(), apps: new Map() }
   async function read(page, params, signal) {
     if (page === 'mcp') return session.manage({ operation: 'mcp', action: 'list' }, signal)
+    if (page === 'mcp-login') return session.manage({ operation: 'mcp', action: 'login-status', attemptId: params.attemptId }, signal)
     if (page === 'plugin') {
       for (const { value } of cache.inventory.values()) {
         const { marketplaces } = value.installed ?? value.catalog

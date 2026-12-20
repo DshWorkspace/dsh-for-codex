@@ -11,11 +11,11 @@ export function cancelledInteraction(method) {
   return denied
 }
 
-// Grok 按问题原文收答案，表单字段则按位置编号，避免将任意问题文字作为网页表单键。
-function questionForm({ questions, mode }) {
+// Grok ACP 按原文收答案，Agent Host 按 ID 收答案。表单字段均按位置编号，允许题面重复。
+export function questionForm({ questions, mode }, useOptionIds = false) {
   const properties = {}
   questions.forEach(({ question, options = [], multiSelect, multi_select }, index) => {
-    const choices = options.map(({ label, description }) => ({ const: label, title: label, description }))
+    const choices = options.map(({ label, id, description }) => ({ const: useOptionIds ? id : label, title: label, description }))
     if (choices.length) properties['q' + index] = multiSelect || multi_select
       ? { title: question, type: 'array', items: { anyOf: choices } }
       : { title: question, type: 'string', oneOf: choices }

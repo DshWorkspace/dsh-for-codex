@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url'
 import { AcpHostError } from '../errors.mjs'
 import { grokHistory } from './history.mjs'
 import { userEntry, stepEntry, stopReason } from './projection.mjs'
-import { pendingInteractions } from './permissions.mjs'
+import { pendingInteractions } from './interactions.mjs'
 
 // 仅请求校验、权限和前置条件的明确拒绝允许原 ID 重试。连接错误和未知结果仍等回显核对。
 const rejectedActions = new Set(['invalid_argument', 'out_of_range', 'unauthenticated', 'permission_denied',
@@ -70,7 +70,7 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
   const params = { sessionId }
   const stream = peer.watch('AttachSession', { sessionId, clientInstanceId }, signal)
   const live = { signal, children: new Map(), peer, sessionId, clientInstanceId, queue: [], interactions: [], tasks: [],
-    close: () => controller.abort(), send, cancel, changeQueue, refreshQueue }
+    get turnId() { return turnId }, close: () => controller.abort(), send, cancel, changeQueue, refreshQueue }
   let turnId, turnUsage, startedAt, settledId, observedInput
   let queueRequest = 0
   let historyRevision
@@ -251,7 +251,7 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
       void watchTurnMetrics(peer, params, signal, live, record).catch(() => {})
       void consume(stream, receive)
       void consume(peer.watch('WatchSessionInteractions', params, signal), event => {
-        live.interactions = pendingInteractions(peer, sessionId, (event.snapshot ?? event.state).interactions ?? [])
+        live.interactions = pendingInteractions(live, (event.snapshot ?? event.state).interactions ?? [])
         record.nativeChanged()
       })
       void consume(peer.watch('WatchSessionBackgroundWork', params, signal), event => {

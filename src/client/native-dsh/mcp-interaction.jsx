@@ -8,12 +8,14 @@ export const mcpInteractionLabels = {
   zh: {
     title: 'MCP 请求', from: '来自 {server}', close: '关闭 MCP 请求', choose: '选择 MCP 请求',
     accept: '提交表单', continue: '已完成，继续', decline: '拒绝', cancel: '取消', open: '打开授权页面',
+    login: '登录并授权', stopTurn: '停止本轮',
     urlHint: '在授权页面完成操作后，返回此处继续。', unset: '未填写', yes: '是', no: '否', required: '必填',
     dateTime: '例如 2026-11-23T12:00:00+08:00',
   },
   en: {
     title: 'MCP requests', from: 'From {server}', close: 'Close MCP requests', choose: 'Select MCP request',
     accept: 'Submit form', continue: 'Done, continue', decline: 'Decline', cancel: 'Cancel', open: 'Open authorization page',
+    login: 'Sign in and authorize', stopTurn: 'Stop turn',
     urlHint: 'Complete the action on the authorization page, then return here to continue.', unset: 'Unset', yes: 'Yes', no: 'No',
     required: 'Required', dateTime: 'For example, 2026-11-23T12:00:00+08:00',
   },
@@ -64,6 +66,9 @@ export function McpRequestCard({ request, t, submit = writeMcpElicitation }) {
     return []
   })))
   const [opened, setOpened] = useState(false)
+  const [loginUrl, setLoginUrl] = useState()
+  const url = request.mode === 'url' ? request.url : loginUrl
+  const login = request.mode === 'login' && !url
   const sending = useRef(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -75,11 +80,21 @@ export function McpRequestCard({ request, t, submit = writeMcpElicitation }) {
     setBusy(true)
     setError('')
     try {
-      await submit({ key, threadId, requestId, action, ...(action === 'accept' && request.mode === 'form' && { content: values }) })
+      const result = await submit({ key, threadId, requestId, action, ...(action === 'accept' && request.mode === 'form' && { content: values }) })
+      // 登录 URL 只留在发起操作的卡片中。打开网页后仍需服务端确认授权。
+      if (action === 'login' && result?.authorizationUrl) {
+        setLoginUrl(result.authorizationUrl)
+        sending.current = false
+        setBusy(false)
+      }
       setValues({})
     } catch (failure) {
       sending.current = false
       setBusy(false)
+      if (loginUrl) {
+        setLoginUrl(undefined)
+        setOpened(false)
+      }
       setError(failure.message)
     }
   }
@@ -91,10 +106,10 @@ export function McpRequestCard({ request, t, submit = writeMcpElicitation }) {
     </header>
     {request.message && <div style={{ whiteSpace: 'pre-wrap' }}>{request.message}</div>}
     {request.error && <div role="alert">{request.error}</div>}
-    {request.mode === 'url' && <div>
+    {url && <div>
       <p>{t('urlHint')}</p>
-      <a href={request.url} target="_blank" rel="noopener noreferrer" onClick={() => setOpened(true)}>{t('open')}</a>
-      <div style={{ overflowWrap: 'anywhere' }}>{new URL(request.url).origin}</div>
+      <a href={url} target="_blank" rel="noopener noreferrer" onClick={() => setOpened(true)}>{t('open')}</a>
+      <div style={{ overflowWrap: 'anywhere' }}>{new URL(url).origin}</div>
     </div>}
     {request.fields?.map(field => <RequestField key={field.name} {...{ field, t }} disabled={busy}
       value={Object.hasOwn(values, field.name) ? values[field.name] : undefined} update={value => setValues(previous => {
@@ -103,11 +118,13 @@ export function McpRequestCard({ request, t, submit = writeMcpElicitation }) {
         return next
       })} />)}
     {error && <p role="alert">{error}</p>}
-    {!request.readOnly && <div style={actions}>
-      <Button variant="outline" size="sm" disabled={busy} onClick={() => void respond('cancel')}>{t('cancel')}</Button>
-      <Button variant="outline" size="sm" disabled={busy} onClick={() => void respond('decline')}>{t('decline')}</Button>
-      {!request.error && <Button variant="primary" size="sm" disabled={busy || (request.mode === 'url' && !opened)}
-        onClick={() => void respond('accept')}>{t(request.mode === 'url' ? 'continue' : 'accept')}</Button>}
+    {(!request.readOnly || request.canStop || request.canDecline) && <div style={actions}>
+      {request.canStop && <Button variant="outline" size="sm" disabled={busy} onClick={() => void respond('stop')}>{t('stopTurn')}</Button>}
+      {!request.readOnly && <Button variant="outline" size="sm" disabled={busy} onClick={() => void respond('cancel')}>{t('cancel')}</Button>}
+      {(!request.readOnly || request.canDecline) && <Button variant="outline" size="sm" disabled={busy}
+        onClick={() => void respond('decline')}>{t('decline')}</Button>}
+      {!request.readOnly && !request.error && <Button variant="primary" size="sm" disabled={busy || Boolean(url && !opened)}
+        onClick={() => void respond(login ? 'login' : 'accept')}>{t(login ? 'login' : url ? 'continue' : 'accept')}</Button>}
     </div>}
   </section>
 }
