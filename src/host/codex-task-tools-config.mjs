@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url'
-import { CodexRpcError, findCodexSocket } from './app-server.mjs'
+import { CodexRpcError } from './app-server.mjs'
 
 export const codexTaskToolsServerName = 'dsh_codex_tasks'
 const toolProgram = fileURLToPath(new URL('./codex-task-tools.mjs', import.meta.url))
@@ -21,10 +21,6 @@ export function codexTaskToolsConfig(socketPath, profileDirectory) {
       tool_timeout_sec: 130,
     },
   }
-}
-
-export async function threadTaskToolsConfig(socketPath, signal, profileDirectory) {
-  return codexTaskToolsConfig(socketPath ?? await findCodexSocket(signal), profileDirectory)
 }
 
 export async function hasThreadReadTool(request, threadId) {

@@ -78,12 +78,12 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
   const openProject = createProjectOpener()
   const backgroundTerminals = createBackgroundTerminalMonitor(socketPath, ownerSignal)
   const permissions = createPermissionActions(socketPath, ownerSignal,
-    cacheDirectory && join(cacheDirectory, 'web-permissions.json'), submit)
+    cacheDirectory && join(cacheDirectory, 'web-permissions.json'), submit, models.directory)
   const titles = createThreadTitles(socketPath, ownerSignal, submit, cacheDirectory, dshTitles)
   const historyPreferences = createHistoryPreferences(cacheDirectory)
   const submitFirst = createFirstSubmission(socketPath, submit, permissions, openProject, models, onDraftAccepted)
   const readDraftPlanMode = threadId => planModeOf(permissions.readDraftSettings(threadId))
-  const enablePlan = (threadId, signal) => selectPlanMode(socketPath, signal, threadId, 'plan', false, permissions.observeDraftSettings)
+  const enablePlan = (threadId, signal) => selectPlanMode(socketPath, signal, threadId, 'plan', false, permissions.observeDraftSettings, models.directory)
   const prompts = createPromptActions(socketPath, permissions, enablePlan, steers, titles.schedule, models)
   const { watchCompact, ...commands } = createCommandActionRoute(socketPath, ownerSignal, submit, permissions, submitFirst,
     models, steers, files?.resolve, prompts, available)
@@ -109,7 +109,7 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
     createSkillsRoute(socketPath, ownerSignal),
     ...createCodexPluginRoutes(socketPath, ownerSignal),
     ...createCodexMcpRoutes(socketPath, ownerSignal),
-    ...createWorktreeRoutes(socketPath, ownerSignal, submit),
+    ...createWorktreeRoutes(socketPath, ownerSignal, submit, models.directory),
     createProjectActionRoute(socketPath, ownerSignal, submit, openProject),
     permissions.catalogRoute,
     permissions.actionRoute,

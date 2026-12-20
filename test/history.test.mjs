@@ -621,7 +621,7 @@ test('Markdown 导出运行中的旧会话只读取已保存的 rollout 轮次',
 test('网页命令仅在冷会话队列为空时恢复并压缩上下文', async t => {
   const thread = { id: 'main', status: { type: 'notLoaded' } }
   let queued = [{ id: 'later' }]
-  const { get, messages } = await fakeCodex(t, {
+  const { get, messages, socketPath } = await fakeCodex(t, {
     'thread/read': () => ({ result: { thread } }),
     'thread/list': () => ({ result: { data: [] } }),
     'thread/queue/list': () => ({ result: { data: queued } }),
@@ -641,7 +641,7 @@ test('网页命令仅在冷会话队列为空时恢复并压缩上下文', async
   assert.equal((await postCommand(get, 'compact')).status, 200)
   assert.deepEqual(messages.filter(({ method }) => ['thread/resume', 'thread/compact/start'].includes(method))
     .map(({ method, params }) => [method, params]), [
-    ['thread/resume', { threadId: 'main', excludeTurns: true }],
+    ['thread/resume', { threadId: 'main', excludeTurns: true, config: codexTaskToolsConfig(socketPath) }],
     ['thread/compact/start', { threadId: 'main' }],
   ])
   assert.equal((await postCommand(get, 'compact')).status, 409)
@@ -711,6 +711,33 @@ test('网页计划模式目录只读，切换保留会话模型并等待原生�
       model: 'current-model', reasoning_effort: 'high', developer_instructions: null,
     } },
   })
+})
+
+test('切换计划模式或权限先恢复冷会话时也接入任务工具，热附加不覆盖配置', async t => {
+  const thread = { id: 'main', status: { type: 'notLoaded' } }
+  const { openRoutes, messages, socketPath, directory } = await fakeCodex(t, {
+    'thread/read': () => ({ result: { thread } }),
+    'thread/list': () => ({ result: { data: [] } }),
+    'thread/queue/list': () => ({ result: { data: [] } }),
+    'collaborationMode/list': () => ({ result: { data: [{ mode: 'plan' }] } }),
+    'permissionProfile/list': () => ({ result: { data: [{ id: ':read-only', allowed: true }] } }),
+    'thread/resume': () => {
+      thread.status.type = 'idle'
+      return { result: { thread, collaborationMode: { mode: 'plan' }, activePermissionProfile: { id: ':read-only' } } }
+    },
+  })
+  const get = openRoutes(directory)
+  const select = () => postCodex(get, 'permission-action', { action: 'select', threadId: thread.id, profileId: ':read-only' })
+  assert.equal((await postCommand(get, 'plan', { mode: 'plan' })).status, 200)
+  assert.equal((await select()).status, 200)
+  thread.status.type = 'notLoaded'
+  assert.equal((await select()).status, 200)
+  const config = codexTaskToolsConfig(socketPath, directory)
+  assert.deepEqual(messages.filter(({ method }) => method === 'thread/resume').map(({ params }) => params), [
+    { threadId: thread.id, excludeTurns: true, config },
+    { threadId: thread.id, excludeTurns: true },
+    { threadId: thread.id, excludeTurns: true, permissions: ':read-only', config },
+  ])
 })
 
 test('首发计划模式从原生创建连接确认，发送后立即释放订阅', async t => {
@@ -940,7 +967,7 @@ test('网页目标在冷恢复和模型权限生效后才启动原生目标', as
   const thread = { id: 'main', cwd: '/workspace', status: { type: 'notLoaded' }, modelProvider: 'openai', model: 'old' }
   let queued = [{ id: 'previous' }]
   let archived = true
-  const { get, messages } = await fakeCodex(t, {
+  const { get, messages, socketPath } = await fakeCodex(t, {
     'thread/read': () => ({ result: { thread } }),
     'thread/list': () => ({ result: { data: archived ? [thread] : [] } }),
     'thread/unarchive': () => { archived = false; return { result: { thread } } },
@@ -970,7 +997,8 @@ test('网页目标在冷恢复和模型权限生效后才启动原生目标', as
   assert.equal(permission?.profileId, ':read-only')
   assert.deepEqual(messages.filter(({ method }) => ['thread/resume', 'thread/goal/set'].includes(method))
     .map(({ method, params }) => [method, params]), [
-    ['thread/resume', { threadId: 'main', excludeTurns: true, permissions: ':read-only', model: 'selected', config: { model_reasoning_effort: 'high' } }],
+    ['thread/resume', { threadId: 'main', excludeTurns: true, permissions: ':read-only', model: 'selected',
+      config: { ...codexTaskToolsConfig(socketPath), model_reasoning_effort: 'high' } }],
     ['thread/goal/set', { threadId: 'main', origin: 'user', objective: fields.objective, status: 'active' }],
   ])
   assert.equal(messages.some(({ method }) => method === 'turn/start' || method === 'thread/queue/add'), false)
@@ -1897,12 +1925,12 @@ test('纯图片首条消息和续写旧会话沿用原生预览', async t => {
   assert.equal(imageTitle.inferenceCount() + oldTitle.inferenceCount(), 0)
 })
 
-test('普通发送按需恢复原生会话，恢复失败时保留消息未入队', async t => {
+test('无引用的普通发送冷恢复时装载当前 Profile 的任务工具，恢复失败不入队', async t => {
   const thread = { id: 'native-thread', cwd: '/mock', status: { type: 'notLoaded' } }
   const input = [{ type: 'text', text: '请继续', text_elements: [] }]
   const queuedSubmission = { id: 'queued-id', clientUserMessageId: 'browser-id', input }
   let canResume = false
-  const { socketPath, messages } = await fakeCodex(t, {
+  const { socketPath, messages, directory, openRoutes } = await fakeCodex(t, {
     'thread/read': () => ({ result: { thread } }),
     'thread/resume': () => {
       if (!canResume) return { error: { code: -32600, message: 'Provider unavailable' } }
@@ -1915,10 +1943,8 @@ test('普通发送按需恢复原生会话，恢复失败时保留消息未入�
       : { error: { code: -32600, message: 'expected active turn id `stale-turn` but found `active-turn`' } },
     'turn/interrupt': () => ({ result: {} }),
   })
-  const route = createConversationActionRoute(socketPath)
-  const post = (action, fields) => route.fetch(new Request('http://local/api/codex/conversation-action', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, ...fields }),
-  }))
+  const get = openRoutes(directory)
+  const post = (action, fields) => postCodex(get, 'conversation-action', { action, ...fields })
 
   assert.equal((await post('thread/start', { cwd: thread.cwd })).status, 400)
   const blocked = await post('prompt', { threadId: thread.id, mode: 'queue', input, clientUserMessageId: 'browser-id' })
@@ -1931,10 +1957,12 @@ test('普通发送按需恢复原生会话，恢复失败时保留消息未入�
   assert.deepEqual(await (await post('prompt', { threadId: thread.id, mode: 'steer', input, clientUserMessageId: 'browser-id', expectedTurnId: 'stale-turn' })).json(), { queuedSubmission })
   assert.equal((await post('prompt', { threadId: thread.id, mode: 'steer', input, clientUserMessageId: 'browser-id', expectedTurnId: 'active-turn' })).status, 200)
   assert.equal((await post('cancel', { threadId: thread.id, turnId: 'active-turn' })).status, 200)
+  assert.equal(messages.some(({ method }) => method === 'mcpServerStatus/list'), false)
+  const config = codexTaskToolsConfig(socketPath, directory)
   assert.deepEqual(messages.filter(({ method }) => /^(thread|turn)\//.test(method) && method !== 'thread/read')
     .map(({ method, params }) => [method, params]), [
-    ['thread/resume', { threadId: thread.id, excludeTurns: true }],
-    ['thread/resume', { threadId: thread.id, excludeTurns: true }],
+    ['thread/resume', { threadId: thread.id, excludeTurns: true, config }],
+    ['thread/resume', { threadId: thread.id, excludeTurns: true, config }],
     ['thread/queue/add', { threadId: thread.id, input, clientUserMessageId: 'browser-id' }],
     ['thread/queue/list', { threadId: thread.id, limit: 2 }],
     ['thread/queue/add', { threadId: thread.id, input, clientUserMessageId: 'browser-id' }],
@@ -2077,7 +2105,7 @@ test('恢复归档会话时，在原生 queue 可能启动前应用草稿模型�
       const target = { id: 'first', clientUserMessageId: 'prior' }
       let archived = true
       let settings
-      const { get, messages } = await fakeCodex(t, {
+      const { get, messages, socketPath } = await fakeCodex(t, {
         'thread/read': () => ({ result: { thread } }),
         'permissionProfile/list': () => ({ result: { data: [{ id: ':read-only', allowed: true }] } }),
         'thread/list': () => ({ result: { data: archived ? [thread] : [] } }),
@@ -2109,7 +2137,8 @@ test('恢复归档会话时，在原生 queue 可能启动前应用草稿模型�
       const accepted = await submit(':read-only')
       assert.equal(accepted.status, 200)
       assert.equal((await accepted.json()).permission?.profileId, ':read-only')
-      assert.deepEqual(settings, { threadId: thread.id, excludeTurns: true, model: 'selected', config: { model_reasoning_effort: 'high' }, permissions: ':read-only' })
+      assert.deepEqual(settings, { threadId: thread.id, excludeTurns: true, model: 'selected',
+        config: { ...codexTaskToolsConfig(socketPath), model_reasoning_effort: 'high' }, permissions: ':read-only' })
       assert.equal(messages.filter(({ method }) => method === 'thread/resume').length, 1)
       assert.equal(messages.some(({ method }) => method === 'thread/settings/update'), false)
     })
@@ -3095,7 +3124,7 @@ test('归档旧消息重发前确认草稿模型和权限，原生顺序保持�
   const thread = { id: 'archived-edit', cwd: '/workspace', historyMode: 'paginated', status: { type: 'notLoaded' },
     model: 'old', modelProvider: 'openai' }
   const profile = ':read-only'
-  const { get, messages } = await fakeCodex(t, {
+  const { get, messages, socketPath } = await fakeCodex(t, {
     'thread/read': () => ({ result: { thread } }),
     'thread/turns/list': () => ({ result: { data: [{ id: 'latest' }] } }),
     'thread/items/list': () => ({ result: { data: [{ item: { id: 'original', type: 'userMessage',
@@ -3127,7 +3156,7 @@ test('归档旧消息重发前确认草稿模型和权限，原生顺序保持�
   const transitions = messages.filter(({ method }) => ['thread/unarchive', 'thread/resume', 'thread/revert', 'turn/start'].includes(method))
   assert.deepEqual(transitions.map(({ method }) => method), ['thread/unarchive', 'thread/resume', 'thread/revert', 'turn/start'])
   assert.deepEqual(transitions[1].params, { threadId: thread.id, excludeTurns: true, model: 'selected',
-    config: { model_reasoning_effort: 'high' }, permissions: profile })
+    config: { ...codexTaskToolsConfig(socketPath), model_reasoning_effort: 'high' }, permissions: profile })
   assert.equal(transitions[3].params.input[0].text, 'Edited')
 })
 

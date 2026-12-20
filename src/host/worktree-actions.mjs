@@ -13,7 +13,7 @@ function requireIdle(thread, expectedCwd, allowCold = false) {
   throw worktreeConflict('worktree-active', '请先结束当前轮次，再切换工作目录。')
 }
 
-async function changeDirectory(rpc, threadId, cwd, expectedCwd, signal) {
+async function changeDirectory(rpc, threadId, cwd, expectedCwd, signal, profileDirectory) {
   const current = await addressableThread(rpc, threadId)
   requireIdle(current, expectedCwd, true)
   const target = await requireWorktreeDestination(current.cwd, cwd, signal)
@@ -21,7 +21,7 @@ async function changeDirectory(rpc, threadId, cwd, expectedCwd, signal) {
   if ((await readConversationQueue(rpc, threadId)).length) {
     throw worktreeConflict('worktree-queue', '请先发送或移除待发消息，再切换工作目录。')
   }
-  const loaded = await resumeThread(rpc, current)
+  const loaded = await resumeThread(rpc, current, profileDirectory)
   requireIdle(loaded, expectedCwd)
   // 恢复与 Git 查询都可能跨越其他客户端的提交。写入前检查原生队列、后台进程及活动状态。
   const [queue, terminals] = await Promise.all([readConversationQueue(rpc, threadId), readBackgroundTerminals(rpc, threadId)])
@@ -42,7 +42,7 @@ async function changeDirectory(rpc, threadId, cwd, expectedCwd, signal) {
 }
 
 /** 读取工作树选项，或在与会话提交共用的串行入口内修改原生工作目录。 */
-export function createWorktreeRoutes(socketPath, ownerSignal, submit = createThreadSubmissionQueue()) {
+export function createWorktreeRoutes(socketPath, ownerSignal, submit = createThreadSubmissionQueue(), profileDirectory) {
   function failure(error) {
     if (error instanceof CodexRpcError) {
       const reason = error.data?.reason
@@ -70,7 +70,8 @@ export function createWorktreeRoutes(socketPath, ownerSignal, submit = createThr
         || typeof expectedCwd !== 'string' || !isAbsolute(expectedCwd)) return json({ error: '缺少有效的工作目录或会话 ID。' }, 400)
       const signal = requestSignal(request, ownerSignal)
       try {
-        const thread = await submit(threadId, () => withCodexReader(socketPath, signal, rpc => changeDirectory(rpc, threadId, cwd, expectedCwd, signal)))
+        const thread = await submit(threadId, () => withCodexReader(socketPath, signal, rpc =>
+          changeDirectory(rpc, threadId, cwd, expectedCwd, signal, profileDirectory)))
         return json({ thread, workspacePaths: await resolveWorkspacePaths([thread.cwd]) })
       } catch (error) {
         return failure(error)

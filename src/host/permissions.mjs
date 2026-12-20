@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { isJsonRequest, json, readJsonBody, requestSignal } from './json-route.mjs'
 import { CodexRpcError, openCodexReader, readCodexPages, withCodexReader } from './app-server.mjs'
 import { hasNoMaterializedHistory } from './live-history.mjs'
-import { addressableThread, createThreadSubmissionQueue, isArchived } from './thread-runtime.mjs'
+import { addressableThread, createThreadSubmissionQueue, isArchived, resumeThread } from './thread-runtime.mjs'
 import { permissionOf } from '../shared/permissions.js'
 import { createDefaultPreference } from './default-preference.mjs'
 
@@ -33,7 +33,7 @@ export async function requireProfile(request, cwd, profileId) {
 }
 
 /** 切换是显式操作。冷会话在恢复时应用预设，避免队列先用旧策略运行。 */
-export async function updateThreadPermission(request, threadId, profileId, waitForConfirmation, readDraftPermission) {
+export async function updateThreadPermission(request, threadId, profileId, waitForConfirmation, readDraftPermission, profileDirectory) {
   const thread = await addressableThread(request, threadId)
   await requireProfile(request, thread.cwd, profileId)
   const cold = thread.status?.type === 'notLoaded'
@@ -48,16 +48,18 @@ export async function updateThreadPermission(request, threadId, profileId, waitF
       return { profileId, source: 'requested' }
     }
   }
-  // 热附加只在用户主动切换时发生，为本次操作接收 Codex 的实际设置通知。
+  let settings
+  if (cold) await resumeThread(request, thread, profileDirectory, (_, resumed) => { settings = resumed }, { permissions: profileId })
+  // 已有运行时（包括复查时由其他客户端恢复的线程）只热附加，接收实际设置通知。
   const permission = readDraftPermission && !cold ? readDraftPermission()
-    : permissionOf(await request('thread/resume', { threadId, excludeTurns: true, ...(cold && { permissions: profileId }) }))
+    : permissionOf(settings ?? await request('thread/resume', { threadId, excludeTurns: true }))
   if (permission?.profileId === profileId) return permission
   await request('thread/settings/update', { threadId, permissions: profileId })
   return waitForConfirmation()
 }
 
 /** 同源设置接口只修改 DSH 的新会话默认值或明确指定的 Codex 线程。 */
-export function createPermissionActions(socketPath, ownerSignal, preferencePath, submit = createThreadSubmissionQueue()) {
+export function createPermissionActions(socketPath, ownerSignal, preferencePath, submit = createThreadSubmissionQueue(), profileDirectory) {
   const preference = createDefaultPreference(preferencePath, 'profileId')
   const known = new Map()
   const drafts = new Map()
@@ -192,7 +194,7 @@ export function createPermissionActions(socketPath, ownerSignal, preferencePath,
         delay(5_000, undefined, { signal: lifetime }).then(() => {
           throw new CodexRpcError({ code: -32600, message: 'Codex 尚未确认权限切换，请查看当前模式后重试。' })
         }),
-      ]), draft && (() => draft.permission))
+      ]), draft && (() => draft.permission), profileDirectory)
       return { permission: storePermission(threadId, permission) }
     } finally {
       deadline.abort()

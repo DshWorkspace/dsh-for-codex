@@ -10,6 +10,7 @@ import test from 'node:test'
 import { WebSocketServer } from 'ws'
 import { createConversationActionRoute } from '../src/host/conversation-actions.mjs'
 import { createWorktreeRoutes } from '../src/host/worktree-actions.mjs'
+import { codexTaskToolsConfig } from '../src/host/codex-task-tools-config.mjs'
 
 const post = (route, fields) => route.fetch(new Request(`http://local${route.path}`, {
   method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fields),
@@ -61,8 +62,8 @@ async function fixture(t, handlers = {}) {
     await closed
     await rm(directory, { recursive: true, force: true })
   })
-  const [list, change] = createWorktreeRoutes(socket)
-  return { repo, existing, git, list, change, conversation: createConversationActionRoute(socket), calls }
+  const [list, change] = createWorktreeRoutes(socket, undefined, undefined, directory)
+  return { repo, existing, git, list, change, conversation: createConversationActionRoute(socket), calls, socket, directory }
 }
 
 const idle = { type: 'idle' }
@@ -140,8 +141,9 @@ test('在首次提交时以所选 Git 分支启动原生工作树会话；失败
 
 test('用原生设置切换会话目录；活动轮次、待发消息、后台进程或过期目录会阻止切换', async t => {
   let thread, activeQueue = [], terminals = []
-  const { repo, existing, change, calls } = await fixture(t, {
+  const { repo, existing, change, calls, socket, directory } = await fixture(t, {
     'thread/read': () => ({ thread }),
+    'thread/resume': () => { thread.status = idle; return { thread } },
     'thread/queue/list': () => ({ data: activeQueue }),
     'thread/backgroundTerminals/list': () => ({ data: terminals }),
     'thread/settings/update': ({ cwd }) => { thread = { ...thread, cwd }; return {} },
@@ -158,11 +160,14 @@ test('用原生设置切换会话目录；活动轮次、待发消息、后台�
   terminals = []
   assert.equal((await (await switchTo(existing, existing)).json()).reason, 'worktree-cwd-changed')
   assert.equal(calls.filter(call => call.method === 'thread/settings/update').length, 0)
+  thread.status = { type: 'notLoaded' }
   for (const [source, destination] of [[repo, existing], [existing, repo]]) {
     const response = await switchTo(destination, source)
     assert.equal(response.status, 200, JSON.stringify(await response.clone().json()))
     assert.deepEqual((await response.json()).thread, { ...thread, cwd: destination })
   }
+  assert.deepEqual(calls.filter(call => call.method === 'thread/resume').map(call => call.params.config),
+    [codexTaskToolsConfig(socket, directory)])
   assert.deepEqual(calls.filter(call => call.method === 'thread/settings/update').map(call => call.params), [
     { threadId: 'same-session', cwd: existing }, { threadId: 'same-session', cwd: repo },
   ])

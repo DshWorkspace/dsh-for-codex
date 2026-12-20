@@ -11,7 +11,7 @@ import { canonicalThreadId, createThreadSubmissionQueue, resumeThread, unarchive
 import { readLatestTurn } from './live-history.mjs'
 import { replaceUserInputText, userInputText } from '../shared/user-input.js'
 import { resolveInputSkills } from './skills.mjs'
-import { threadTaskToolsConfig, requireThreadReadTool } from './codex-task-tools-config.mjs'
+import { codexTaskToolsConfig, requireThreadReadTool } from './codex-task-tools-config.mjs'
 import { hasThreadReferences, prepareThreadReferences } from '../shared/thread-references.js'
 
 function historyUnavailable(thread, allowArchived = false) {
@@ -128,9 +128,8 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
             let runtime = thread
             let permission
             const references = replacement && hasThreadReferences(replacement, threadId)
-            const taskConfig = references && cold ? await threadTaskToolsConfig(socketPath, signal, models?.directory) : undefined
-            if (replacement) ({ runtime, permission } = await submissionRuntime(request, thread, draft, signal, permissions, models, taskConfig))
-            else if (cold) runtime = await resumeThread(request, thread)
+            if (replacement) ({ runtime, permission } = await submissionRuntime(request, thread, draft, signal, permissions, models))
+            else if (cold) runtime = await resumeThread(request, thread, models?.directory)
             if (references) await requireThreadReadTool(request, threadId)
             // 恢复可能改变工作目录。在实际目录解析技能，成功后再回退历史。
             const revised = replacement && prepareThreadReferences(
@@ -169,7 +168,7 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
           }
           // 分叉和改名只需要原生记录，源线程可以保持未加载。
           if (action === 'fork') {
-            const config = await threadTaskToolsConfig(socketPath, signal, models?.directory)
+            const config = codexTaskToolsConfig(request.socketPath, models?.directory)
             const result = await request(method, { ...params, ...threadModelOptions(await models?.get(), config) })
             return forkAtTurn && titles
               ? { ...result, thread: await titles.restoreForkTitle(request, threadId, result.thread) }

@@ -50,11 +50,6 @@ async function checkColdQueue(request, thread) {
   }
 }
 
-async function resumeForCommand(request, thread, onResume) {
-  await checkColdQueue(request, thread)
-  return resumeThread(request, thread, onResume)
-}
-
 async function startCommandTurn(request, thread, action, target, signal, prepare, write = request) {
   const threadId = thread.id
   const last = action === 'compact' && await readLatestTurn(request, threadId, 'notLoaded')
@@ -119,7 +114,7 @@ async function updateGoal(request, threadId, fields, update, signal, permissions
   const prepare = update.status === 'active'
   if (prepare) {
     await checkColdQueue(request, thread)
-    const ready = await submissionRuntime(request, thread, action === 'goal-create' ? fields : {}, signal, permissions, models, undefined, creationPermission)
+    const ready = await submissionRuntime(request, thread, action === 'goal-create' ? fields : {}, signal, permissions, models, creationPermission)
     permission = ready.permission
   }
   await selectMode?.()
@@ -129,7 +124,7 @@ async function updateGoal(request, threadId, fields, update, signal, permissions
   return { goal: result.goal, ...(permission && { permission }) }
 }
 
-export async function selectPlanMode(socketPath, signal, threadId, mode, unarchive, observeDraftSettings) {
+export async function selectPlanMode(socketPath, signal, threadId, mode, unarchive, observeDraftSettings, profileDirectory) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)])
   const confirmed = Promise.withResolvers()
   function confirm(settings) {
@@ -150,7 +145,8 @@ export async function selectPlanMode(socketPath, signal, threadId, mode, unarchi
       confirm(settings)
     })
     let settings
-    let runtime = await resumeForCommand(request, thread, (_, resumed) => { settings = resumed })
+    await checkColdQueue(request, thread)
+    let runtime = await resumeThread(request, thread, profileDirectory, (_, resumed) => { settings = resumed })
     // 已写入历史的热会话可临时加入，获取这次显式设置的原生确认。空白线程仍可提交设置。
     if (!settings && !stop && await readLatestTurn(request, threadId, 'notLoaded')) {
       settings = await request('thread/resume', { threadId, excludeTurns: true })
@@ -205,7 +201,7 @@ export function createCommandActionRoute(socketPath, ownerSignal, submit, permis
       withCodexReader(socketPath, signal, async rpc => {
         const mode = planMode && (isGoal ? 'default' : planMode)
         const selectMode = mode && (async () => {
-          const { confirmed } = await selectPlanMode(socketPath, signal, target.id, mode, false, permissions.observeDraftSettings)
+          const { confirmed } = await selectPlanMode(socketPath, signal, target.id, mode, false, permissions.observeDraftSettings, models?.directory)
           if (!confirmed) conflict('Codex 尚未确认协作模式。')
         })
         const write = (method, params) => writeNative(rpc, method, params)
@@ -244,7 +240,8 @@ export function createCommandActionRoute(socketPath, ownerSignal, submit, permis
         }
         if (action === 'plan') {
           if (!isPlanMode(mode)) return json({ error: '无效的协作模式。' }, 400)
-          return json(await submit(threadId, () => selectPlanMode(socketPath, signal, threadId, mode, unarchive === true, permissions.observeDraftSettings)))
+          return json(await submit(threadId, () => selectPlanMode(socketPath, signal, threadId, mode, unarchive === true,
+            permissions.observeDraftSettings, models?.directory)))
         }
         if (action === 'goal-unarchive' && unarchive === true) {
           return json(await submit(threadId, () => withCodexReader(socketPath, signal, async rpc => {

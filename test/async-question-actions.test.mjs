@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { WebSocketServer } from 'ws'
 import { createAsyncQuestionActionRoute } from '../src/host/async-question-actions.mjs'
+import { codexTaskToolsConfig } from '../src/host/codex-task-tools-config.mjs'
 import { questionReplies } from '../src/shared/question-replies.js'
 
 const threadId = 'thread'
@@ -51,7 +52,7 @@ async function fakeCodex(t, methods) {
   const post = (answers, fields) => route.fetch(new Request('http://local/api/codex/async-question-answer', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ threadId, turnId, itemId, answers, ...fields }),
   }))
-  return { post, frames }
+  return { post, frames, socketPath }
 }
 
 test('异步提问保留 CLI 已回答项，向运行轮次插话，冷会话则恢复并发送', { timeout: 5_000 }, async t => {
@@ -61,7 +62,7 @@ test('异步提问保留 CLI 已回答项，向运行轮次插话，冷会话则
   const accepted = []
   const queued = [{ id: 'cli-queued', input: input([reply(1, '晚上')]) }]
   const saved = [{ turnId, item: { type: 'userMessage', id: 'cli-answer', content: input(reply(0, '测试')) } }]
-  const { post, frames } = await fakeCodex(t, {
+  const { post, frames, socketPath } = await fakeCodex(t, {
     'thread/read': () => ({ thread: { id: threadId, status } }),
     'thread/items/read': ({ turnId: id, itemIds }) => ({ data: id === turnId && itemIds[0] === itemId ? [{ turnId, item }] : [] }),
     'thread/items/list': ({ cursor }) => cursor === 'second' ? { data: saved } : { data: [], nextCursor: 'second' },
@@ -104,7 +105,9 @@ test('异步提问保留 CLI 已回答项，向运行轮次插话，冷会话则
   head = turnId
   headStatus = 'completed'
   assert.deepEqual(await (await post([{ index: 2, answer: '先备份\n保留日志' }])).json(), { submitted: true })
-  assert.deepEqual(frames.find(frame => frame.method === 'thread/resume').params, { threadId, excludeTurns: true })
+  assert.deepEqual(frames.find(frame => frame.method === 'thread/resume').params, {
+    threadId, excludeTurns: true, config: codexTaskToolsConfig(socketPath),
+  })
   assert.equal(accepted[1].clientUserMessageId, accepted[0].clientUserMessageId)
 })
 

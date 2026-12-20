@@ -153,6 +153,9 @@ async function connectReader(endpoint, signal, setup, onMessage) {
     return promise
   }
 
+  // 线程级工具必须连到本次握手实际使用的地址，包括 daemon 重启后重新发现的地址。
+  request.socketPath = endpoint
+
   /** 沿同一连接回复 daemon 分配的原始请求 ID。对端通过通知报告请求何时结束。 */
   async function respond(id, result) {
     if (failure) throw failure

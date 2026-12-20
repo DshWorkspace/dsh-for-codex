@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createScheduleDelivery } from '../src/host/schedule-delivery.mjs'
 import { createModelPreferences } from '../src/host/model-preferences.mjs'
+import { codexTaskToolsConfig } from '../src/host/codex-task-tools-config.mjs'
 
 const signal = new AbortController().signal
 const threadId = 'aa0b1c2d-1234-7abc-8def-010203040506'
@@ -18,12 +19,13 @@ function fixture({ cold = false, archived = false, blank = false, queue = [], tu
     return work()
   }
   async function connect(_signal, run) {
-    return run(async (method, params) => {
+    async function request(method, params) {
       calls.push(method)
       switch (method) {
         case 'thread/read': return { thread: { id: threadId, ...selection, status: { type: status }, archived, historyMode: 'paginated',
           ...(!blank && { preview: 'Saved conversation' }) } }
         case 'thread/resume':
+          assert.partialDeepStrictEqual(params.config, codexTaskToolsConfig(request.socketPath, models?.directory))
           status = 'idle'
           selection.model = params.model ?? selection.model
           selection.reasoningEffort = params.config?.model_reasoning_effort ?? selection.reasoningEffort
@@ -45,7 +47,9 @@ function fixture({ cold = false, archived = false, blank = false, queue = [], tu
         case 'thread/turns/list': return { data: turns, nextCursor: null }
         default: throw new Error(`Unexpected request ${method}`)
       }
-    })
+    }
+    request.socketPath = '/schedule/app.sock'
+    return run(request)
   }
   return {
     calls, submitted,

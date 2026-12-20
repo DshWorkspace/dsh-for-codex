@@ -15,7 +15,7 @@ import { resolveInputSkills } from './skills.mjs'
 import { createQueuedSteers } from './queued-steers.mjs'
 import { isLocalSessionId } from '../shared/local-session.js'
 import { createFirstSubmission, explicitlyRejected } from './first-submission.mjs'
-import { threadTaskToolsConfig, requireThreadReadTool } from './codex-task-tools-config.mjs'
+import { requireThreadReadTool } from './codex-task-tools-config.mjs'
 import { hasThreadReferences, prepareThreadReferences } from '../shared/thread-references.js'
 
 function badRequest(message) {
@@ -132,16 +132,16 @@ async function submissionThread(request, threadId, fields, permissions) {
 }
 
 /** 原生可能在冷恢复时启动旧队列，因此草稿设置随恢复请求一起应用。 */
-export async function submissionRuntime(request, thread, fields, signal, permissions, models, taskConfig, creationPermission) {
+export async function submissionRuntime(request, thread, fields, signal, permissions, models, creationPermission) {
   const { modelDraft, permissionDraft } = fields
   // 首发已经用创建时的默认值选定目标，重试不能因 Profile 改动而换模型。
   const selection = modelDraft ?? (fields.newSession || fields.worktree ? undefined : await models?.get(thread))
   const settings = {
-    ...threadModelOptions(selection, taskConfig, thread),
+    ...threadModelOptions(selection, undefined, thread),
     ...(permissionDraft && { permissions: permissionDraft }),
   }
   let permission = creationPermission
-  const runtime = await resumeThread(request, thread, (id, result) => {
+  const runtime = await resumeThread(request, thread, models?.directory, (id, result) => {
     const confirmed = permissions?.remember(id, result)
     if (permissionDraft) permission = confirmed
   }, settings)
@@ -156,7 +156,7 @@ export async function submissionRuntime(request, thread, fields, signal, permiss
   return { runtime, ...(permission && { permission }) }
 }
 
-async function startQueued(request, threadId, fields, signal, permissions, scheduleTitle, steers, socketPath, models) {
+async function startQueued(request, threadId, fields, signal, permissions, scheduleTitle, steers, models) {
   const { queuedSubmissionId } = fields
   if (queuedSubmissionId !== undefined) required(queuedSubmissionId, '缺少待发消息 ID。')
   const thread = await submissionThread(request, threadId, fields, permissions)
@@ -167,7 +167,8 @@ async function startQueued(request, threadId, fields, signal, permissions, sched
     return permission ? { ...result, permission } : result
   }
   const hasDraft = fields.modelDraft !== undefined || fields.permissionDraft !== undefined
-  const preparesRuntime = thread.status?.type === 'notLoaded' || fields.unarchive === true || hasDraft
+  const cold = thread.status?.type === 'notLoaded'
+  const preparesRuntime = cold || fields.unarchive === true || hasDraft
   const queue = await readConversationQueue(request, threadId)
   const target = queuedSubmissionId === undefined ? queue[0] : queue.find(item => item.id === queuedSubmissionId)
   if (!target) {
@@ -176,9 +177,8 @@ async function startQueued(request, threadId, fields, signal, permissions, sched
   }
   if (steers.find(threadId, target.id)) throw uncertainQueueSteer()
   const references = hasThreadReferences(target.input, threadId)
-  const taskConfig = references && thread.status?.type === 'notLoaded' ? await threadTaskToolsConfig(socketPath, signal, models?.directory) : undefined
-  if (references && !taskConfig) await requireThreadReadTool(request, threadId)
-  const ready = await submissionRuntime(request, thread, fields, signal, permissions, models, taskConfig)
+  if (references && !cold) await requireThreadReadTool(request, threadId)
+  const ready = await submissionRuntime(request, thread, fields, signal, permissions, models)
   if (!preparesRuntime) return started(await request('thread/queue/start', { threadId, queuedSubmissionId: target.id }))
   permission = ready.permission
   async function claimedTurn() {
@@ -194,7 +194,7 @@ async function startQueued(request, threadId, fields, signal, permissions, sched
     const claimed = await claimedTurn()
     if (claimed) return started(claimed)
   }
-  if (references && taskConfig) await requireThreadReadTool(request, threadId)
+  if (references && cold) await requireThreadReadTool(request, threadId)
   try {
     const result = await request('thread/queue/start', { threadId, queuedSubmissionId: target.id })
     await waitForThreadActivity(request, threadId, signal)
@@ -319,14 +319,11 @@ export async function checkIdleTarget(rpc, threadId, expectedIdleTurnId, steers,
 
 /** 普通发送与压缩后发送共用运行时、引用解析和入队回执。调用方持有线程提交顺序。 */
 export function createPromptActions(socketPath, permissions, enablePlan, steers, scheduleTitle, models) {
-  // 带会话引用的续作需要在压缩恢复冷线程时就装载工具。热线程无法靠再次恢复补装。
+  // 仅显式引用依赖历史读取工具就绪，普通发送和命令无需查询 MCP 状态。
   async function prepare(rpc, thread, fields, parts, signal, creationPermission, steering = false) {
-    const references = hasThreadReferences(parts, thread.id)
-    const taskConfig = references && thread.status?.type === 'notLoaded'
-      ? await threadTaskToolsConfig(socketPath, signal, models?.directory) : undefined
     const ready = await submissionRuntime(rpc, thread, fields, signal, permissions,
-      steering ? undefined : models, taskConfig, creationPermission)
-    if (references) await requireThreadReadTool(rpc, thread.id)
+      steering ? undefined : models, creationPermission)
+    if (hasThreadReferences(parts, thread.id)) await requireThreadReadTool(rpc, thread.id)
     return ready
   }
 
@@ -442,7 +439,7 @@ export function createConversationActionRoute(socketPath, ownerSignal, submit = 
           signal.throwIfAborted()
           // 原生取走消息之后由 Host 跟到回执，切换视图或取消网页请求不提前关闭连接。
           return withCodexReader(socketPath, keepsRunning ? ownerSignal : signal, rpc => operation === 'start'
-            ? startQueued(rpc, threadId, fields, signal, permissions, scheduleTitle, steers, socketPath, models)
+            ? startQueued(rpc, threadId, fields, signal, permissions, scheduleTitle, steers, models)
             : queueAction(rpc, threadId, fields, steers, scheduleTitle))
         }
         return json(await (operation !== 'list' ? submit(threadId, run) : run()))

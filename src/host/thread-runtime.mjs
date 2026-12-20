@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { CodexRpcError, iterateCodexPages, readCodexPages } from './app-server.mjs'
 import { catalogSourceKinds } from './catalog.mjs'
+import { codexTaskToolsConfig } from './codex-task-tools-config.mjs'
 import { readThreadTurns } from './live-history.mjs'
 
 /** 原生 UUID 的不同写法指向同一个会话，非 UUID 标识保持原样。 */
@@ -66,11 +67,13 @@ export async function unarchiveForSubmission(request, thread) {
 }
 
 /** 仅恢复仍未加载的会话，复查期间由 CLI 加载的会话直接复用现有运行时。 */
-export async function resumeThread(request, thread, onResume, settings) {
+export async function resumeThread(request, thread, profileDirectory, onResume, settings) {
   if (thread.status?.type !== 'notLoaded') return thread
   const current = await addressableThread(request, thread.id)
   if (current.status?.type !== 'notLoaded') return current
-  const resumed = await request('thread/resume', { ...settings, threadId: thread.id, excludeTurns: true }).catch(error => {
+  // 线程卸载后不会保留 MCP 配置，热附加也无法补装。冷恢复可能立即启动待发项。
+  const config = { ...settings?.config, ...codexTaskToolsConfig(request.socketPath, profileDirectory) }
+  const resumed = await request('thread/resume', { ...settings, config, threadId: thread.id, excludeTurns: true }).catch(error => {
     if (!(error instanceof CodexRpcError)) throw error
     throw new CodexRpcError({ code: error.code, data: error.data, message: `无法恢复会话。${error.message}` })
   })

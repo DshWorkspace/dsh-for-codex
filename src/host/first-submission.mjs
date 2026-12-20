@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { CodexRpcError, withCodexReader } from './app-server.mjs'
-import { threadTaskToolsConfig } from './codex-task-tools-config.mjs'
+import { codexTaskToolsConfig } from './codex-task-tools-config.mjs'
 import { resolveWorktreeCwd, validateWorktreeSelection, worktreeConflict } from './git-worktrees.mjs'
 import { addressableThread, canonicalThreadId, readConversationQueue, waitForSubmissionReceipt } from './thread-runtime.mjs'
 import { readLatestTurn } from './live-history.mjs'
@@ -78,7 +78,7 @@ export function createFirstSubmission(socketPath, submit, permissions, openProje
       }
       const options = permissionDraft === undefined
         ? await permissions?.startOptions(rpc, destination) : { permissions: permissionDraft }
-      const config = await threadTaskToolsConfig(socketPath, signal, models?.directory)
+      const config = codexTaskToolsConfig(rpc.socketPath, models?.directory)
       signal.throwIfAborted()
       attempt.state = 'opening'
       const started = await rpc('thread/start', {
