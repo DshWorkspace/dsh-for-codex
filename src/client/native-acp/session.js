@@ -43,6 +43,11 @@ export function acpFailure(error, code = 'acp/unavailable') {
 const unsupported = () => ({ ok: false, error: acpFailure('此 ACP Agent 未提供该会话操作。', 'acp/unsupported') })
 const ignore = async () => {}
 
+/** 只读的 agy 执行记录沿用 DSH 的一次性子会话地址，不能通过 ACP 恢复写入。 */
+export function acpSubagentAddress(info) {
+  if (info?.parentId) return { parentSessionId: info.parentId, childSessionId: info.sessionId, mode: 'one-shot' }
+}
+
 /** 将单个原生 ACP 会话暴露为 DSH 绑定。绑定释放仅关闭浏览器观察。 */
 export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open, onSubmit) {
   const { sessionId, cwd, blank } = info
@@ -62,8 +67,10 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
   projections.set('userQuestions', userQuestions)
   let attachments = new Map()
   let plans = new Map()
+  const address = acpSubagentAddress(info)
   const state = createSnapshotStore({
-    sessionId, blank, running: false, subagent: null, removed: false, pendingSubmissions: [],
+    sessionId, blank, running: false, subagent: address ? { address } : null, removed: false, pendingSubmissions: [],
+    ...(address && { canAcceptDirectInput: false }),
     openState: 'loading', openError: null, hasMore: false, historyWasPartial: false, loadingOlder: false,
     historyLoadStatus: 'idle', promptError: null, lastAgentError: null, promptAttempted: false, awaitingFirstTurn: false,
   })
@@ -183,7 +190,8 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
       next.lastAgentError = error ? acpFailure(error).message : null
     })
     const snapshotState = state.getSnapshot()
-    publish(snapshot.info, { status, running: snapshotState.running, blank: snapshotState.blank, log, turns })
+    publish(snapshot.info, { status, running: snapshotState.running, blank: snapshotState.blank, log, turns,
+      ...(snapshot.capabilities?.antigravity && { childLabels: snapshot.agyToolLabels?.jobs }) })
     eventSource.replace(entries, false)
     if (!from || context.getSnapshot().calls !== projected.acpCalls || status !== 'running'
       || log.slice(from).some(entry => !['agent_message_chunk', 'agent_thought_chunk'].includes(entry.update?.sessionUpdate))) {
@@ -306,6 +314,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
       } }
     },
     async prompt(content, mode, signal, requestId = randomUUID()) {
+      if (address) return unsupported()
       const blocks = content.map(part => part.type === 'image'
         ? { type: 'image', data: part.data, mimeType: part.mimeType ?? part.mediaType } : part)
       const key = JSON.stringify(blocks)

@@ -8,6 +8,7 @@ import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock'
 import { AcpSession } from '../src/host/acp/session.mjs'
 import { cwd, sessionId, info, chunk, fixture, terminal, step, input, untilLog, background, notification } from './support/acp-history.mjs'
 import { antigravityHome } from '../src/host/acp/antigravity-history.mjs'
+import { watchAntigravitySubagents } from '../src/host/acp/antigravity-subagents.mjs'
 import { grokAcpTimings } from '../src/host/acp/grok/acp-timing.mjs'
 import { stepEntry, userEntry } from '../src/host/acp/grok/projection.mjs'
 import { attachAcpHistory, searchAcpMessages } from '../src/client/native-acp/history.js'
@@ -388,6 +389,95 @@ test('agy 从启动回执和父会话记录关联工具摘要，任务结束仍�
   await writeFile(f.full, input(0, 'replacement'))
   await f.history.read(f.record, t.signal)
   assert.equal(f.record.snapshot.agyToolLabels, undefined)
+})
+
+test('agy 只登记已知根会话的后代，保留停止的成员，子会话只读回放父级的多轮委派', async t => {
+  const f = await terminal(t, method => {
+    assert.equal(method, 'session/list')
+    return { sessions: [info] }
+  })
+  const home = f.transport.antigravityHome
+  using db = new DatabaseSync(join(home, 'conversation_summaries.db'))
+  db.exec(`CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT,
+    agent_name TEXT, status TEXT, not_fully_idle INTEGER, killed INTEGER, last_modified_time TEXT, step_count INTEGER)`)
+  const insert = db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, 'CASCADE_RUN_STATUS_IDLE', ?, ?,
+    '2026-12-20 18:26:17.286802403+00:00', 5)`)
+  insert.run('nested', 'first', 'tester', 1, 0)
+  insert.run('first', sessionId, 'architect', 0, 1)
+  insert.run('second', sessionId, 'envoy', 0, 0)
+  insert.run('orphan', 'foreign', 'secret', 1, 0)
+  insert.run('../outside', sessionId, 'secret', 1, 0)
+  insert.run('loop', 'loop', 'secret', 1, 0)
+  const members = join(home, 'brain', sessionId, '.system_generated', 'subagents')
+  await mkdir(members)
+  const descriptor = JSON.stringify({ conversationId: 'first', subagentDescriptor: { role: 'Gemini Architect' } })
+  await writeFile(join(members, 'first.json'), descriptor)
+  await writeFile(join(members, 'second.json'), descriptor)
+  const list = () => f.history.list(f.transport, undefined, t.signal)
+  const children = (await list()).filter(row => row.parentId)
+  assert.deepEqual(children.map(row => [row.sessionId, row.parentId, row.title, row.running, row.cwd]).sort(), [
+    ['first', sessionId, 'Gemini Architect', false, cwd], ['nested', 'first', 'tester', true, cwd], ['second', sessionId, 'envoy', false, cwd],
+  ])
+  assert.ok(Number.isFinite(Date.parse(children[0].updatedAt)))
+  assert.equal(f.discovered.has('orphan'), false)
+  const orphan = new AcpSession({ sessionId: 'orphan', cwd }, () => {})
+  await assert.rejects(f.history.read(orphan, t.signal), { status: 404 })
+  await assert.rejects(f.history.use(orphan, t.signal, () => assert.fail()), { status: 404 })
+  const child = new AcpSession(f.discovered.get('first'), () => {})
+  f.records.set('first', child)
+  const logs = join(home, 'brain', 'first', '.system_generated', 'logs')
+  await mkdir(logs, { recursive: true })
+  await writeFile(join(logs, 'transcript_full.jsonl'),
+    notification(0, sessionId, 'Review\nfirst') + step(1, 'PLANNER_RESPONSE', 'First answer')
+    + notification(2, 'foreign', 'private') + notification(3, sessionId, 'Second')
+    + step(4, 'PLANNER_RESPONSE', 'Last answer'))
+  await f.history.watch(child, t.signal)
+  assert.equal(child.snapshot.status, 'idle')
+  assert.equal(child.snapshot.acpManagement.attached, false)
+  assert.doesNotMatch(JSON.stringify(child.snapshot.log), /SYSTEM_MESSAGE|private/)
+  assert.deepEqual(acpHistoryTurns(child.snapshot.log).map(turn => turn.content[0].text), ['Review\nfirst', 'Second'])
+  const events = projectAcpEvents(child.snapshot.log, 'idle', 'agy', new Map(), cwd, child.capabilities)
+  const relays = events.filter(({ event }) => event.type === 'user/message')
+  assert.deepEqual(relays.map(({ event }) => event.data.source.kind), ['agent-message', 'agent-message'])
+  const claims = events.filter(({ event }) => event.type === 'agent/inbox/spliced' && event.data.target === 'next-turn' && event.data.inserted.length)
+  assert.deepEqual(claims.map(({ event }) => event.data.inserted[0].id), relays.map(({ event }) => event.data.id))
+  assert.equal(events.filter(({ event }) => event.type === 'turn/end').length, 2)
+  await assert.rejects(f.history.use(child, t.signal, () => assert.fail()), { status: 409 })
+  await assert.rejects(f.act('delete', { sessionId: 'first' }), { status: 409 })
+  const missing = new AcpSession(f.discovered.get('second'), () => {})
+  f.records.set('second', missing)
+  await assert.rejects(f.history.read(missing, t.signal), { status: 404 })
+  assert.deepEqual(f.calls.map(([method]) => method), ['session/list'])
+  db.exec("UPDATE conversation_summaries SET parent_conversation_id='foreign' WHERE conversation_id='first'")
+  assert.deepEqual((await list()).map(row => row.sessionId), [sessionId, 'second'])
+  await assert.rejects(f.history.read(child, t.signal), { status: 404 })
+})
+
+test('agy 摘要库通知新成员及停止，未回信就被终止的子级不阻塞主轮次', { timeout: 5000 }, async t => {
+  const f = await terminal(t, () => ({ sessions: [info] }))
+  const home = f.transport.antigravityHome
+  using db = new DatabaseSync(join(home, 'conversation_summaries.db'))
+  db.exec(`PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY,
+    parent_conversation_id TEXT, status TEXT, killed INTEGER)`)
+  let changed = Promise.withResolvers()
+  watchAntigravitySubagents(home, f.controller.signal, () => changed.resolve())
+  db.prepare("INSERT INTO conversation_summaries VALUES ('worker', ?, 'CASCADE_RUN_STATUS_RUNNING', 0)").run(sessionId)
+  const list = async () => (await f.history.list(f.transport, undefined, t.signal)).find(row => row.sessionId === 'worker')
+  await changed.promise
+  assert.equal((await list()).running, true)
+  await writeFile(f.full, input(0, 'Start') + step(1, 'PLANNER_RESPONSE', undefined, {
+    tool_calls: [{ name: 'invoke_subagent', args: { Role: 'Worker' } }],
+  }) + step(2, 'GENERIC', 'Created the following subagent:\n{"conversationId":"worker"}')
+    + step(3, 'PLANNER_RESPONSE', 'Done'))
+  await f.history.read(f.record)
+  assert.deepEqual(f.record.snapshot.acpManagement.tasks.map(task => task.id), ['worker'])
+  changed = Promise.withResolvers()
+  db.exec("UPDATE conversation_summaries SET killed=1 WHERE conversation_id='worker'")
+  await changed.promise
+  assert.equal((await list()).running, false)
+  await f.history.read(f.record)
+  assert.deepEqual(f.record.snapshot.acpManagement.tasks, [])
+  assert.equal(f.record.snapshot.status, 'idle')
 })
 
 test('agy 终端工具返回后保留未结束轮次，直到模型给出最终回复', { timeout: 5000 }, async t => {

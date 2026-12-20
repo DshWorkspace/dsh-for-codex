@@ -2,7 +2,8 @@ import { AcpHostError } from './errors.mjs'
 import { catalogInfo, listHistory, searchHistory, invalidateHistorySearch, inputRows, readIndexedInputs } from './history-catalog.mjs'
 import { readGrokHistory, readTranscript, readHistoryOptions, replayEntry } from './history-read.mjs'
 import { compactTerminalOutputs } from '../../shared/acp-history.js'
-import { readAntigravityHistory, terminalOwnsSession, watchAntigravity } from './antigravity-history.mjs'
+import { readAntigravityHistory, sessionSummary, terminalOwnsSession, watchAntigravity } from './antigravity-history.mjs'
+import { antigravitySessions } from './antigravity-subagents.mjs'
 import { mutateHistory } from './history-actions.mjs'
 import { grokRequest } from './extensions.mjs'
 import { waitForRead } from '../../shared/wait-for-read.js'
@@ -27,13 +28,20 @@ export function createAcpHistory({ records, discovered, session, connect, write,
 
   // 原生 ID 来自已发现的目录或本 Host 的新建回执。网页不能用未知 ID 探查本机文件。
   function localHistory(transport, record, capabilities) {
-    const { sessionId } = record.info
-    if (capabilities.antigravity && (record.created || discovered.has(sessionId)) && /^[\w-]+$/u.test(sessionId)) {
-      return transport.antigravityHome
+    const { sessionId, parentId } = record.info
+    const home = capabilities.antigravity && transport.antigravityHome
+    const known = discovered.get(sessionId)
+    // 子会话从不通过 session/load 打开。目录撤销或切换来源后不能沿用旧地址读取。
+    const verifyParent = parentId || (!known && !record.created)
+    const nativeParent = home && verifyParent ? sessionSummary(home, sessionId)?.parent_conversation_id || undefined : undefined
+    if (parentId !== known?.parentId || parentId !== nativeParent) {
+      throw new AcpHostError('找不到此 Antigravity 子会话。', 404)
     }
+    if (home && (record.created || known) && /^[\w-]+$/u.test(sessionId)) return home
   }
 
   async function checkWriter(transport, record) {
+    if (record.info.parentId) throw new AcpHostError('Antigravity 子会话仅支持查看历史。', 409)
     if (!transport.antigravityHome) return
     const home = localHistory(transport, record, await transport.ready)
     if (home && await terminalOwnsSession(home, record.info.sessionId, record.transport === transport && record.busy)) {
@@ -157,22 +165,39 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     schedule()
   }
 
+  function discard(sessionId, message) {
+    const record = records.get(sessionId)
+    if (!record) return
+    recent.delete(record)
+    observers.get(record)?.controller.abort()
+    records.delete(sessionId)
+    record.disconnect(new AcpHostError(message, 404))
+  }
+
   function remember(info) {
+    // 首次目录到达前可能已按裸 ID 请求过会话。绑定的父级改变时，旧快照不能转给新地址。
+    const record = records.get(info.sessionId)
+    if (record && record.info.parentId !== info.parentId) discard(info.sessionId, '子会话归属已变化。')
     discovered.set(info.sessionId, info)
     records.get(info.sessionId)?.updateInfo(info)
   }
 
   async function list(transport, cwd, signal) {
     const before = new Map(discovered)
-    const rows = await listHistory(transport, cwd, signal)
+    const listedRows = await listHistory(transport, cwd, signal)
+    const capabilities = await transport.ready
+    const rows = capabilities.antigravity && transport.antigravityHome
+      ? await antigravitySessions(transport.antigravityHome, listedRows, records, cwd, before) : listedRows
+    signal.throwIfAborted()
     transport.signal.throwIfAborted()
     const ids = new Set(rows.map(row => row.sessionId))
-    if ((await transport.ready).sessionCapabilities?.list) {
+    if (capabilities.sessionCapabilities?.list) {
       if (cwd === undefined) listed.add(transport)
       for (const [id, item] of before) {
         if ((cwd === undefined || item.cwd === cwd) && !ids.has(id) && discovered.get(id) === item) {
           invalidateHistorySearch(transport, id)
           discovered.delete(id)
+          if (item.parentId) discard(id, '找不到此 Antigravity 子会话。')
         }
       }
     }
@@ -297,7 +322,8 @@ export function createAcpHistory({ records, discovered, session, connect, write,
       try {
         let next
         if (home) {
-          next = await readAntigravityHistory(home, sessionId, previous, combined, transcriptChanged)
+          next = await readAntigravityHistory(home, sessionId, previous, combined, transcriptChanged, record.info.parentId)
+          if (record.info.parentId && !next?.stepCount) throw new AcpHostError('此 Antigravity 子会话暂无可读取的历史。', 404)
           if (!next) {
             // 刚启动的终端可能还没有写出第一行。此时 load 会在另一个进程缓存空会话。
             if (await terminalOwnsSession(home, sessionId)) next = { log: [] }
@@ -466,7 +492,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     }
     await read(record, lifecycle)
     if (home) trackExternalProgress()
-    if (record.transport || record.info.running || lifecycle.aborted || users.has(record) || writing.has(record)
+    if (record.info.parentId || record.transport || record.info.running || lifecycle.aborted || users.has(record) || writing.has(record)
       || options.get(record) === transport) return
     options.set(record, transport)
     const response = await readHistoryOptions(transport, record, lifecycle).catch(() => undefined)
@@ -527,11 +553,8 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         transport.signal.throwIfAborted()
         if (result.deleted || body.action === 'rewind') invalidateHistorySearch(transport, sessionId)
         if (result.deleted) {
-          recent.delete(record)
-          observers.get(record)?.controller.abort()
-          records.delete(sessionId)
           discovered.delete(sessionId)
-          record.disconnect(new AcpHostError('会话已删除。', 404), false)
+          discard(sessionId, '会话已删除。')
         } else if (result.session) {
           if (!result.session.sessionId) throw new AcpHostError('Agent 没有返回会话 ID。')
           remember(result.session)

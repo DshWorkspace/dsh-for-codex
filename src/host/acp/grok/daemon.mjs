@@ -223,34 +223,3 @@ export async function grokDaemons(subprocess, { command, env, profileId, sourceI
   }
   return { main, list, locate, managed: main.path === managedSocket }
 }
-
-/** 仅向订阅者报告目录失效。多个 daemon 的同批变化共享一次有权限校验的清单读取。 */
-export function watchGrokDirectory(changes, signal) {
-  let dispose
-  return new Response(new ReadableStream({
-    start(controller) {
-      const encoder = new TextEncoder()
-      let timer
-      const send = () => {
-        timer = undefined
-        if (controller.desiredSize > 0) controller.enqueue(encoder.encode('data: {}\n\n'))
-      }
-      const notify = () => { timer ??= setTimeout(send, 150) }
-      const heartbeat = setInterval(() => {
-        if (controller.desiredSize > 0) controller.enqueue(encoder.encode(': heartbeat\n\n'))
-      }, 20000)
-      heartbeat.unref()
-      const close = () => { dispose(); controller.close() }
-      dispose = () => {
-        clearTimeout(timer)
-        clearInterval(heartbeat)
-        changes.removeEventListener('directory', notify)
-        signal.removeEventListener('abort', close)
-      }
-      changes.addEventListener('directory', notify)
-      signal.addEventListener('abort', close, { once: true })
-      send()
-    },
-    cancel() { dispose?.() },
-  }), { headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' } })
-}

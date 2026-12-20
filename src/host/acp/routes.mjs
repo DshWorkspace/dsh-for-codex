@@ -11,8 +11,8 @@ import { AcpSession } from './session.mjs'
 import { AcpHostError, publicAcpError } from './errors.mjs'
 import { openAcpTransport } from './transport.mjs'
 
-import { watchGrokDirectory } from './grok/daemon.mjs'
-import { sessionStream } from './session-stream.mjs'
+import { watchAntigravitySubagents } from './antigravity-subagents.mjs'
+import { sessionStream, watchAcpDirectory } from './session-stream.mjs'
 import { waitForRead } from '../../shared/wait-for-read.js'
 import { createAcpSchedule } from './schedule.mjs'
 import { createAcpHistory } from './history.mjs'
@@ -149,13 +149,19 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
       if (session?.transport === transport) return session.requestPermission(method, params, signal)
       return cancelledInteraction(method)
     }
+    const directoryChanged = () => changes.dispatchEvent(new Event('directory'))
     const transport = startup.connection === 'agent-host'
       ? openGrokTransport(subprocess, startup, ownerSignal, id => {
         invalidateHistorySearch(transport, id)
-        changes.dispatchEvent(new Event('directory'))
+        directoryChanged()
       })
       : openAcpTransport(subprocess, startup, ownerSignal, notify, permission)
     current = { transport, startup, creating: 0, updates: creating }
+    if (transport.antigravityHome) void transport.ready.then(caps => {
+      if (caps.antigravity && !transport.signal.aborted) {
+        watchAntigravitySubagents(transport.antigravityHome, transport.signal, directoryChanged)
+      }
+    }, () => {})
     // 自定义来源只在当前连接声明支持时启用额度。未声明时沿用无额度、无重试的响应。
     if (!source.brand) void transport.ready.then(caps => {
       if (caps.quota && current?.transport === transport && !outdated()) {
@@ -175,7 +181,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId) {
         // 不支持主动关闭的来源只在连接断开后才有机会回收已加载的正文。
         history.releaseWhenIdle(session)
       }
-      if (retired && (transport.attach || startup?.connection === 'agent-host')) {
+      if (retired && (transport.attach || transport.antigravityHome || startup?.connection === 'agent-host')) {
         discovered.clear()
         for (const record of records.values()) record.created = false
       }
@@ -379,7 +385,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
     route('watch', 'GET', (request, signal) => {
       const query = new URL(request.url).searchParams
       const source = agent(query.get('agentId'))
-      if (query.get('catalog') === '1') return watchGrokDirectory(source.changes, signal)
+      if (query.get('catalog') === '1') return watchAcpDirectory(source.changes, signal)
       const record = source.session(required(query.get('sessionId'), '缺少 ACP 会话 ID。'), query.get('cwd') ?? undefined)
       const watch = new AbortController()
       source.watch(record, AbortSignal.any([signal, watch.signal]))
@@ -394,6 +400,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
       if (source.history.handles(action)) return json(await source.history.action(body, signal, prepare))
       if (action === 'options' && !source.info(sessionId)) throw new AcpHostError('找不到此 Agent 的会话。', 404)
       const record = source.session(required(sessionId, '缺少 ACP 会话 ID。'), cwd)
+      if (record.info.parentId) throw new AcpHostError('Antigravity 子会话仅支持查看历史。', 409)
       switch (action) {
         case 'pin':
         case 'unread':

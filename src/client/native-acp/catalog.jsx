@@ -21,6 +21,7 @@ function installCatalogAccess(ctx, combined) {
     if (kind === 'session') {
       const target = combined.sessions.acpSession(id)
       if (target && (action === 'session/rename' || action === 'session/fork')) {
+        if (target.source.sessions.subagentAddress(target.raw)) return denied
         const support = acpHistorySupport(target.source.capabilities.getSnapshot())
         if (!support[action.slice('session/'.length)]) return denied
       }

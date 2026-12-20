@@ -424,6 +424,55 @@ test('ACP 编辑重发从提交到原生消息接手持续显示气泡，失败�
   assert.deepEqual(pending(), [])
 })
 
+for (const single of [true, false]) {
+  test(`agy ${single ? '独立' : '聚合'}目录为编队和原生子智能体提供同一组只读地址，子级不进入工作区`, async t => {
+    const caps = { ...capabilities, antigravity: true }
+    const { aggregate, source, emit, calls } = await fixture(t, single, caps)
+    const { sessions } = aggregate
+    const listed = [info, { sessionId: 'first', cwd, parentId: rawId, title: 'helper', running: true },
+      { sessionId: 'second', cwd, parentId: rawId, title: 'envoy', running: false },
+      { sessionId: 'nested', cwd, parentId: 'first', title: 'test', running: false }]
+    const fetch = globalThis.fetch
+    t.mock.method(globalThis, 'fetch', (url, options) => url.pathname.endsWith('/sessions')
+      ? Response.json({ sessions: listed, capabilities: caps }) : fetch(url, options))
+    await sessions.refresh()
+    const snapshot = () => sessions.list.getSnapshot()
+    const children = id => snapshot().projectionsBySession[id]?.values.subagentCatalog
+    assert.deepEqual(source.sessions.list.getSnapshot().ids, [rawId])
+    assert.deepEqual(source.workspaces.list.getSnapshot().items[0].sessionIds, [rawId])
+    assert.deepEqual(children(displayId).map(row => row.id), ['grok:first', 'grok:second'])
+    assert.deepEqual(children('grok:first').map(row => row.id), ['grok:nested'])
+    assert.equal(snapshot().byId['grok:first'].origin, 'subagent')
+    assert.equal(snapshot().byId['grok:first'].parentId, displayId)
+    assert.equal(snapshot().byId['grok:first'].running, true)
+    const main = sessions.retain(displayId, { source: 'mainView' })
+    await emit([], 'idle', { capabilities: caps, agyToolLabels: { jobs: { first: 'Gemini Architect', second: 'Local Grok Envoy' } } })
+    await main.ready
+    main.release()
+    listed[1].running = false
+    await sessions.refresh()
+    assert.equal(snapshot().byId['grok:first'].running, false)
+    assert.equal(snapshot().byId['grok:first'].title, 'Gemini Architect')
+    assert.deepEqual(children(displayId).map(row => row.label), ['Gemini Architect', 'Local Grok Envoy'])
+    assert.deepEqual(source.sessions.unreadIds(), [])
+    const address = sessions.subagentAddress('grok:first')
+    assert.deepEqual(address, { parentSessionId: displayId, childSessionId: 'grok:first', mode: 'one-shot' })
+    assert.throws(() => sessions.retain({ ...address, parentSessionId: 'grok:second' }, { source: 'mainView' }))
+    const child = sessions.retain(address, { source: 'mainView' })
+    const session = child.binding.session
+    assert.deepEqual(session.getSnapshot().subagent.address, address)
+    assert.equal(session.getSnapshot().canAcceptDirectInput, false)
+    assert.equal((await session.prompt([{ type: 'text', text: 'denied' }])).ok, false)
+    assert.ok(!calls.some(([, body]) => body.action === 'prompt'))
+    child.release()
+    listed.splice(1)
+    await sessions.refresh()
+    assert.equal(snapshot().byId['grok:first'], undefined)
+    assert.equal(sessions.subagentAddress('grok:first'), undefined)
+    assert.equal(children(displayId)?.length ?? 0, 0)
+  })
+}
+
 for (const summaryOnly of [false, true]) {
   test(`agy 终端切走后${summaryOnly ? '只更新空闲摘要' : '写入最终回复'}，侧栏结束运行并提示未读`, { timeout: 5000 }, async t => {
     const f = await terminal(t)

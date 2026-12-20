@@ -2,6 +2,7 @@ import { acpChanges, contentBlocks, observeTerminal } from './content.js'
 import { parseAcpTool, projectAcpTool } from './tools.js'
 import { projectFileLinks } from '../native-chat/file-links.js'
 import { createTurnEmitter } from '../native-chat/conversation-events.js'
+import { agentRelay } from '../native-chat/subagent-activity.js'
 import { questionMarkdown } from '../native-chat/questions.js'
 import { acpStandaloneItem, acpSubagentId, appendAcpText, collectAcpSteers,
   mergeAcpMessage, mergeAcpTool } from '../../shared/acp-messages.js'
@@ -248,6 +249,11 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
         const waiting = item.readOnly && ['pending', 'in_progress'].includes(item.call.status)
         if (item.kind === 'user') {
           if (!item.blocks.length) continue
+          const parent = log[item.position]?.agyParentId
+          if (parent) {
+            row.user(item.time, agentRelay({ id, author: parent, text: item.blocks[0].text }, true), 'next-turn')
+            continue
+          }
           const rpcId = item.rpcId ?? requestId
           const message = { id, role: 'user', content: item.blocks.map(block => ({ ...block })), source: { kind: 'user', acpPosition: item.position, ...(rpcId && { rpcId }) } }
           row.user(item.time, message, item.steer ? 'next-step' : undefined)

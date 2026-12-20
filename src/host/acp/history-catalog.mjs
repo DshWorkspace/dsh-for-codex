@@ -135,7 +135,7 @@ export function inputRows(transport, caps, catalog, records, ids) {
   for (const id of ids ?? new Set([...catalog.keys(), ...records.keys()])) {
     const record = records.get(id)
     const info = catalog.get(id)
-    if (!info && !record?.created && !record?.running) continue
+    if (info?.parentId || (!info && !record?.created && !record?.running)) continue
     const loaded = Boolean(record?.transport || record?.running || !info ||
       !(transport.read || caps.sessionRead || caps.grok || caps.antigravity || caps.air?.includes('sessionTranscriptText')))
     const source = info ?? record.info
@@ -208,7 +208,7 @@ export async function searchHistory(transport, catalog, records, request, signal
     const record = records.get(sessionId)
     if (!catalog.has(sessionId) && !record?.created && !record?.running) continue
     const info = record?.info ?? catalog.get(sessionId)
-    if (items.has(sessionId) || !matchesFilter(info)) continue
+    if (info.parentId || items.has(sessionId) || !matchesFilter(info)) continue
     const match = !inputs && info.title?.toLowerCase().includes(term) ? info.title
       : matchText(loadedMessages(record?.snapshot.log))
     if (match) add(info, match)

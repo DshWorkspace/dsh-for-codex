@@ -70,6 +70,8 @@ export class AcpSession {
 
   constructor(info, onTurnEnded) {
     this.info = acpSessionInfo(info)
+    // 父级只接受 Host 核对过的目录关系，不采纳 ACP 会话更新的同名字段。
+    if (info.parentId) this.info.parentId = info.parentId
     this.#onTurnEnded = onTurnEnded
   }
 
@@ -171,6 +173,7 @@ export class AcpSession {
       blank: this.info.blank === false ? false : blank ?? this.info.blank,
       unread: unread ?? this.info.unread, pinned: pinned ?? this.info.pinned,
       running: running ?? this.info.running, model: model ?? this.info.model, worktree: worktree ?? this.info.worktree })
+    if (this.info.parentId) info.parentId = this.info.parentId
     if (Object.keys({ ...info, ...this.info }).every(key => info[key] === this.info[key])) return false
     this.info = info
     return true

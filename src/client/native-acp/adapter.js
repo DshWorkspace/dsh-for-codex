@@ -1,7 +1,7 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { isAbsoluteWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
 import { acpDefaults } from './defaults.js'
-import { acpFailure, createAcpSession } from './session.js'
+import { acpFailure, acpSubagentAddress, createAcpSession } from './session.js'
 import { watchSubscription } from '../web-subscriptions.js'
 import { directoryTitle } from '../api.js'
 import { acpRequest } from './transport.js'
@@ -45,6 +45,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       ? infos.get(id)?.archived === true : archived.getSnapshot().includes(id)
   }
   function mark(id, unread) {
+    if (infos.get(id)?.parentId) return
     if (capabilities.getSnapshot()?.agentHost && infos.get(id)?.unread !== unread) {
       void action(id, 'unread', { value: unread }).catch(() => refresh().catch(() => {}))
     }
@@ -55,7 +56,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     return [...infos.keys()].filter(id => {
       const info = infos.get(id)
       if (capabilities.getSnapshot()?.agentHost) return !isArchived(id) && !info.running && info.unread
-      if (isArchived(id) || info.running || !Object.hasOwn(values, id)) return false
+      if (info.parentId || isArchived(id) || info.running || !Object.hasOwn(values, id)) return false
       return values[id] === null || (!info.blank && !checkingPrompts.has(info)
         && info.hasPrompts !== false && values[id] < Date.parse(info.updatedAt))
     })
@@ -92,11 +93,29 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
         registered: chosenDirectories.getSnapshot().includes(path),
         createdAt: new Date(createdAt).toISOString(), updatedAt: new Date(timestamp || createdAt).toISOString(), sessionIds: [] }
     }
-    const rows = [...infos.values()].map(({ sessionId, cwd, title, updatedAt, blank, running, worktree, model }) => ({
-      id: sessionId, cwd, ...(worktree && { worktree }), ...(model && { model }), ...(title && { title }), displayTitle: title || directoryTitle(cwd),
-      updatedAt: Date.parse(updatedAt) || 0, blank: Boolean(blank), running: Boolean(running),
-      retainedBy: retention.get(sessionId)?.getSnapshot().retainedBy ?? {},
-    })).sort((a, b) => b.updatedAt - a.updatedAt)
+    // 编队按 byId 追溯直接父级，DSH 会话面板按父级目录展开。工作区与未读清单只枚举根会话。
+    const rows = []
+    const byId = Object.create(null)
+    const projectionsBySession = Object.create(null)
+    for (const info of infos.values()) {
+      const { sessionId: id, cwd, parentId, updatedAt, blank, running, worktree, model } = info
+      const title = (parentId && infos.get(parentId)?.childLabels?.[id]) || info.title
+      const row = byId[id] = {
+        id, cwd, ...(worktree && { worktree }), ...(model && { model }), ...(title && { title }), displayTitle: title || directoryTitle(cwd),
+        updatedAt: Date.parse(updatedAt) || 0, blank: Boolean(blank), running: Boolean(running),
+        retainedBy: retention.get(id)?.getSnapshot().retainedBy ?? {},
+      }
+      const address = acpSubagentAddress(info)
+      if (!address) {
+        rows.push(row)
+        continue
+      }
+      row.origin = 'subagent'
+      row.parentId = parentId
+      const projection = projectionsBySession[parentId] ??= { state: 'ready', error: null, values: { subagentCatalog: [] } }
+      projection.values.subagentCatalog.push({ id, label: title, mode: address.mode, createdAt: row.updatedAt })
+    }
+    rows.sort((a, b) => b.updatedAt - a.updatedAt)
     const groups = new Map()
     for (const row of rows) {
       let group = groups.get(row.cwd)
@@ -115,7 +134,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       pinnedSessionIds: capabilities.getSnapshot()?.agentHost
         ? rows.filter(row => infos.get(row.id).pinned).map(row => row.id)
         : pinned.getSnapshot().filter(id => infos.has(id)) })
-    list.set({ ids: rows.map(row => row.id), byId: Object.fromEntries(rows.map(row => [row.id, row])), phase, projectionsBySession: {} })
+    list.set({ ids: rows.map(row => row.id), byId, phase, projectionsBySession })
   }
 
   function registerDirectory(path) {
@@ -135,6 +154,8 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     if (Number.isFinite(previousTime) && !(nextTime >= previousTime)) next.updatedAt = previous.updatedAt
     if (nextTime > previousTime && !observed?.hasPrompts) delete next.hasPrompts
     if (previous) {
+      if (next.childLabels && previous.childLabels && Object.keys(next.childLabels).length === Object.keys(previous.childLabels).length
+        && Object.entries(next.childLabels).every(([id, label]) => previous.childLabels[id] === label)) next.childLabels = previous.childLabels
       // JSON 帧里的附加目录每次都是新数组，同一组路径不应触发目录重排。
       if (next.additionalDirectories && next.additionalDirectories.length === previous.additionalDirectories?.length
         && next.additionalDirectories.every((path, index) => path === previous.additionalDirectories[index])) {
@@ -149,7 +170,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
         return false
       }
     }
-    if (previous && !next.blank && !next.running && (previous.running || nextTime > previousTime)) {
+    if (previous && !next.parentId && !next.blank && !next.running && (previous.running || nextTime > previousTime)) {
       const reads = receipts.getSnapshot()
       // 终端可能仅更新空闲摘要，消息时间仍等于离开时的已读回执。保留手动未读标记。
       if (!Object.hasOwn(reads, sessionId) || (completedInBackground && reads[sessionId] === Date.parse(next.updatedAt))) {
@@ -202,7 +223,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
         }
         if (result.capabilities?.sessionCapabilities?.list) {
           for (const [id, info] of before) {
-            if (!ids.has(id) && !info.blank && !info.running && infos.get(id) === info) infos.delete(id)
+            if (!ids.has(id) && (info.parentId || !info.blank && !info.running) && infos.get(id) === info) infos.delete(id)
           }
         }
         catalogError = null
@@ -219,10 +240,11 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
 
   const retainInfo = id => retentionFor(retention, id)
 
-  function retain(id, options) {
+  function retain(target, options) {
     options.signal?.throwIfAborted()
+    const id = typeof target === 'string' ? target : target.childSessionId
     const info = infos.get(id)
-    if (!info) throw new Error('找不到 ACP 会话。')
+    if (!info || typeof target !== 'string' && target.parentSessionId !== info.parentId) throw new Error('找不到 ACP 会话。')
     const { source, connection = source !== 'recentViews' } = options
     const observer = retainInfo(id)
     let record = bindings.get(id)
@@ -316,8 +338,9 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     binding: id => bindings.get(id)?.binding,
     scope: id => bindings.get(id)?.binding.ctx,
     sessionOf: scope => bindings.get(scopeOf(scope))?.binding.session,
-    subagentAddress: () => undefined,
-    refreshProjections: async () => {},
+    subagentAddress: id => acpSubagentAddress(infos.get(id)),
+    // 完整目录已随列表下发，不为每个子级重新请求所有分页。
+    refreshProjections: async () => { if (phase === 'pending') await refresh() },
     searchResultLimit,
     async search(query, requestSignal, filter = 'default') {
       try {
@@ -387,14 +410,15 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   if (typeof window !== 'undefined') {
     const update = () => { if (document.visibilityState === 'visible') void refresh().catch(() => {}) }
     window.addEventListener('focus', update, { signal })
-    if (agent.connection === 'agent-host') {
+    if (agent.connection === 'agent-host' || agent.brand === 'antigravity') {
       watchSubscription(open, 'acp', new URLSearchParams({ agentId: agent.id, catalog: '1' }), signal,
         async () => {
           // 不丢失正在拉清单时到达的另一端更新。
           await refreshWork?.catch(() => {})
           await refresh()
         }, () => {})
-    } else {
+    }
+    if (agent.connection !== 'agent-host') {
       const timer = setInterval(update, 30000)
       signal.addEventListener('abort', () => clearInterval(timer), { once: true })
     }

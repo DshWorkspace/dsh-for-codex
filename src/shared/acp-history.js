@@ -33,7 +33,7 @@ export function canResumeSession(capabilities) {
 
 /** 只读历史按需连接原会话。模型和权限入口都必须等用户操作后才能加载。 */
 export function canLoadOptions(state) {
-  return state.acpManagement?.attached === false && canResumeSession(state.acpCapabilities)
+  return !state.subagent && state.acpManagement?.attached === false && canResumeSession(state.acpCapabilities)
 }
 
 /** 页面和 Host 只根据握手及 Agent 公布的位置启用原生写操作。 */

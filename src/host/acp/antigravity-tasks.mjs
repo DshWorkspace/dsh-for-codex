@@ -13,11 +13,18 @@ export function antigravityLaunch(sessionId, row, call) {
   }
 }
 
+/** 只解析原生消息信封。任务通知按首行判断，父级委派保留完整的多行正文。 */
+export function antigravityMessage(row) {
+  if (row.type !== 'SYSTEM_MESSAGE' || row.source !== 'SYSTEM') return
+  const header = /^(?:[^\n]*\n\s*)?<SYSTEM_MESSAGE>\r?\n\[Message\] timestamp=\S+ sender=(\S+) priority=\S+ content=/.exec(row.content)
+  if (!header) return
+  const body = row.content.slice(header[0].length)
+  const end = /\r?\n<\/SYSTEM_MESSAGE>\s*$/.exec(body)
+  return { sender: header[1], text: body.split(/\r?\n/, 1)[0], body: end && body.slice(0, end.index) }
+}
+
 /** 结束通知可以跨过多条输入，仍更新发起调用。子智能体发消息未必已经退出，另查原生空闲状态。 */
-export function antigravityNotification(row, jobs, emit) {
-  const header = /^(?:[^\n]*\n\s*)?<SYSTEM_MESSAGE>\r?\n\[Message\] timestamp=\S+ sender=(\S+) priority=\S+ content=(.*)/.exec(row.content)
-  if (!header) return false
-  const [, sender, text] = header
+export function antigravityNotification(row, jobs, emit, { sender, text }) {
   function finish(job, status, rawOutput) {
     if (!job || job.result) return false
     const result = { sessionUpdate: 'tool_call_update', toolCallId: job.toolCallId, status, rawOutput }

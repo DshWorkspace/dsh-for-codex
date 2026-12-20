@@ -9,7 +9,8 @@ import { acpAgentBrand } from '../../shared/acp-presets.js'
 import { watchNativeFiles } from '../history-watch.mjs'
 import { replayEntry } from './history-read.mjs'
 import { antigravityDiagnostic, antigravityError, antigravityOutcome, antigravityPendingStep, antigravityTimings } from './antigravity-outcome.mjs'
-import { antigravityLaunch, antigravityNotification, antigravityTasks } from './antigravity-tasks.mjs'
+import { antigravityLaunch, antigravityMessage, antigravityNotification, antigravityTasks } from './antigravity-tasks.mjs'
+import { runningSummary } from './antigravity-subagents.mjs'
 import { antigravityAnswers, antigravityQuestions } from './antigravity-questions.mjs'
 
 /** 只解析本机 agy 的数据目录。CLI 自身的日志目录 cli_dir_name 不影响会话库。 */
@@ -59,17 +60,13 @@ function transcripts(home, sessionId) {
   return [join(logs, 'transcript_full.jsonl'), join(logs, 'transcript.jsonl')]
 }
 
-function sessionSummary(home, sessionId) {
+export function sessionSummary(home, sessionId) {
   try {
     using db = new DatabaseSync(join(home, 'conversation_summaries.db'), { readOnly: true })
     return db.prepare('SELECT * FROM conversation_summaries WHERE conversation_id = ?').get(sessionId)
   } catch {
     // 旧版没有摘要库或正在替换文件时，仍可按 transcript 的模型回复判断。
   }
-}
-
-function runningSummary(row) {
-  return Boolean(row?.not_fully_idle) || row?.status === 'CASCADE_RUN_STATUS_RUNNING'
 }
 
 // IDLE 只描述当前推理循环。旧版摘要表可能没有 not_fully_idle，缺少该列时仍核对步数。
@@ -207,8 +204,11 @@ function compactArguments(update) {
 }
 
 /** 只转换可展示的步骤。原生 USER_INPUT 的环境附录、系统提示和工具内嵌指令不作为用户消息。 */
-function projectStep(row, state, entries, sessionId, compact) {
-  const { step_index: index, type, content, model } = row
+function projectStep(row, state, entries, sessionId, compact, parentId) {
+  const { step_index: index, content, model } = row
+  const message = antigravityMessage(row)
+  const assignment = parentId && message?.sender === parentId && message.body
+  const type = assignment ? 'USER_INPUT' : row.type
   const { calls, jobs } = state
   let time = row.created_at
   if (type === 'USER_INPUT' || type === 'PLANNER_RESPONSE') {
@@ -230,7 +230,7 @@ function projectStep(row, state, entries, sessionId, compact) {
     return entry
   }
   function text(sessionUpdate, value) {
-    if (typeof value === 'string' && value) emit({ sessionUpdate, content: { type: 'text', text: value },
+    if (typeof value === 'string' && value) return emit({ sessionUpdate, content: { type: 'text', text: value },
       messageId: String(index), ...(model && { _meta: { modelId: model } }) })
   }
   if (type === 'ERROR_MESSAGE') {
@@ -249,10 +249,11 @@ function projectStep(row, state, entries, sessionId, compact) {
     state.input = String(index)
     state.inputTime = Date.parse(time)
     calls.length = 0
-    const input = userText(content ?? '')
+    const input = assignment || userText(content ?? '')
     state.inputText = input.trim()
     state.expectAnswer = Boolean(input.trim()) && !input.trimStart().startsWith('/')
-    text('user_message_chunk', input)
+    const entry = text('user_message_chunk', input)
+    if (assignment) entry.agyParentId = parentId
     // 清空计划属于新轮次，不能让它的时间戳延长上一轮。
     if (state.hasPlan) {
       emit({ sessionUpdate: 'plan_removed', planId: 'plan' })
@@ -288,9 +289,9 @@ function projectStep(row, state, entries, sessionId, compact) {
     // DONE 和 ERROR 都只描述单个步骤。工具返回后模型还会继续。
     state.awaitingReply = true
     if (calls.length) projectTool(row, state, sessionId, emit)
-  } else if (type === 'SYSTEM_MESSAGE' && row.source === 'SYSTEM') {
+  } else if (message) {
     // 任务退出后仍需等待主模型的下一次回复。
-    if (antigravityNotification(row, jobs, emit)) state.waking = state.awaitingReply = true
+    if (antigravityNotification(row, jobs, emit, message)) state.waking = state.awaitingReply = true
   }
   // 一次响应可同时产生文字和多个工具。计量只跟随原生步骤，不随展示条目复制。
   if (state.input != null && (type === 'PLANNER_RESPONSE' || type === 'CHECKPOINT')
@@ -306,27 +307,32 @@ function projectStep(row, state, entries, sessionId, compact) {
 }
 
 /** 只在正文变化时重读文件，摘要单独更新时复用已经发布的步骤。 */
-export async function readAntigravityHistory(home, sessionId, previous, signal, changed = true) {
-  const next = changed ? await readAntigravitySteps(home, sessionId, previous, signal) : previous
+export async function readAntigravityHistory(home, sessionId, previous, signal, changed = true, parent) {
+  const next = changed ? await readAntigravitySteps(home, sessionId, previous, signal, parent) : previous
   if (!next?.stepCount) return next
   const measurements = antigravityTimings(home, sessionId, next.measurements)
+  const summary = sessionSummary(home, sessionId)
+  const stopped = parent && summary?.killed
   // 子智能体既可能主动发消息，也可能由服务代发 idle 通知。普通消息还须有同一父会话的空闲记录。
   let jobs = next.jobs
   for (const job of jobs.values()) {
-    if (job.kind !== 'child' || job.result || job.wake == null || !idleSummary(sessionSummary(home, job.id), undefined, sessionId)) continue
+    if (job.kind !== 'child' || job.result) continue
+    const child = sessionSummary(home, job.id)
+    // kill_all 可先于子级回信。明确的停止记录独立生效，普通空闲仍须核对唤醒通知。
+    if (child?.parent_conversation_id !== sessionId
+      || !child.killed && (job.wake == null || !idleSummary(child, undefined, sessionId))) continue
     if (jobs === next.jobs) jobs = new Map(jobs)
-    jobs.set(job.id, { ...job, result: { status: 'completed' } })
+    jobs.set(job.id, { ...job, result: { status: child.killed ? 'cancelled' : 'completed' } })
   }
-  const tasks = jobs === next.jobs ? next.tasks : antigravityTasks(jobs)
+  const tasks = stopped ? [] : jobs === next.jobs ? next.tasks : antigravityTasks(jobs)
   // 执行器失败时 1.5 可能只在步骤库写 ERROR_MESSAGE。只接纳紧接当前日志的本轮错误。
   const outcome = next.awaitingReply && next.inputText && !next.cancelled
     ? antigravityOutcome(home, sessionId, { index: Number(next.input) - 1 }, [next.inputText]) : undefined
   const diagnostic = outcome?.step === next.stepCount ? outcome.diagnostic : next.diagnostic
-  const summary = sessionSummary(home, sessionId)
   const idle = !tasks.length && idleSummary(summary, next.stepCount)
   const parentId = summary?.parent_conversation_id || undefined
-  const active = tasks.length || diagnostic?.kind === 'retry' || (diagnostic?.kind !== 'failure'
-    && ((next.waking && !next.cancelled) || (idle == null ? next.awaitingReply : !idle)))
+  const active = !stopped && (tasks.length || diagnostic?.kind === 'retry' || (diagnostic?.kind !== 'failure'
+    && ((next.waking && !next.cancelled) || (idle == null ? next.awaitingReply : !idle))))
   const status = active ? 'running' : 'idle'
   // 只有摘要确认的结束仍可撤回。不能把临时条目写进下一次增量的前缀。
   const openLog = next.openLog ?? next.log
@@ -349,19 +355,19 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
 
 /** agy 会原地重写已落盘步骤，即使 inode 不变且文件变长也不能只看尾行。
  * 校验已提交字节的摘要后只解析新增完整行，沿用旧条目对象以便订阅只发送增量。 */
-async function readAntigravitySteps(home, sessionId, previous, signal) {
+async function readAntigravitySteps(home, sessionId, previous, signal, parent) {
   for (const [index, path] of transcripts(home, sessionId).entries()) {
     signal?.throwIfAborted()
     await using file = await open(path, 'r').catch(error => {
       if (error.code !== 'ENOENT') throw error
     })
-    if (file) return await scanSteps(file, sessionId, index !== 0, previous, signal)
+    if (file) return await scanSteps(file, sessionId, index !== 0, previous, signal, parent)
   }
-  return previous
+  if (!parent) return previous
 }
 
 // 每次只保留一个读缓冲区和当前跨块行。半行不进入摘要，追加后按原始字节从行首重读。
-async function scanSteps(file, sessionId, compact, previous, signal) {
+async function scanSteps(file, sessionId, compact, previous, signal, parent) {
   const { size } = await file.stat()
   if (!size) return { log: [] }
   const buffer = Buffer.allocUnsafe(Math.min(size, 512 * 1024))
@@ -409,7 +415,7 @@ async function scanSteps(file, sessionId, compact, previous, signal) {
       if (line.length === 1) continue
       const row = JSON.parse(line.toString('utf8'))
       stepCount = row.step_index + 1
-      projectStep(row, state, entries, sessionId, compact)
+      projectStep(row, state, entries, sessionId, compact, parent)
     }
     if (start < chunk.length) parts.push(Buffer.from(chunk.subarray(start)))
   }
