@@ -91,7 +91,7 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
       installFileReferences(ctx, catalog.store, aggregate)
       installWorkspaceLinks(ctx, ownsWorkspace)
       installHistoryDetails(ctx)
-      installReplyActions(ctx, ownsSession)
+      installReplyActions(ctx, ownsWorkspace)
       installPerformanceUsage(ctx, ownsWorkspace)
       installThreadTitleHistory(ctx)
       installThreadReferences(ctx, catalog, signal, displaySessionId)

@@ -516,7 +516,10 @@ export class AcpSession {
     if (!replay && root) this.#running?.agy?.update(update)
     if (!replay && root && acpAnswerUpdate(type)) this.#confirmPrompt(this.#running)
     if (!replay && root && type === 'state_update' && !this.#running?.agy) {
-      if (update.state === 'idle' && this.#running) return this.#finish(this.#running, { stopReason: update.stopReason })
+      if (update.state === 'idle' && this.#running) {
+        const { stopReason, interruptReason } = update
+        return this.#finish(this.#running, { stopReason, ...(this.#native && interruptReason && { interruptReason }) })
+      }
       if (['running', 'requires_action'].includes(update.state) && !this.#running) {
         this.#running = { cancelling: false }
         this.#status = 'running'

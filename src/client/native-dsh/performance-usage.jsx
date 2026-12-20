@@ -16,6 +16,7 @@ const dock = 'conversation.composer.dock'
 const labels = {
   zh: {
     ...efficiencyLabels.zh,
+    maxSteps: '已停止（达到最大步数）',
     recentInput: '最近输入 {tokens}', recorded: '已记录', input: '输入',
     counts: '{turns} 轮 · {steps} 次调用', turns: '{turns} 轮', duration: '累计轮次耗时',
     ttft: '平均首 Token 延迟', speed: '整轮均速（含工具和等待）', rate: '整轮 {rate}',
@@ -23,6 +24,7 @@ const labels = {
   },
   en: {
     ...efficiencyLabels.en,
+    maxSteps: 'Stopped (maximum steps reached)',
     recentInput: 'Last input {tokens}', recorded: 'Recorded', input: 'Input',
     counts: '{turns} turns · {steps} calls', turns: '{turns} turns', duration: 'Total turn time',
     ttft: 'Average turn TTFT', speed: 'Turn rate including tools and waits', rate: 'Overall {rate}',
@@ -149,7 +151,7 @@ function TurnPerformance({ Native, label, node, renderSlot, ...props }) {
 
 // 回放中的最后一条消息时间可能是模型开始生成的时间。仅对 DSH 耗时标题
 // 使用和浮卡一致的整轮计时，保留时间线、消息时间和分支位置。
-function AcpTurnProcess({ Native, node, label, ...props }) {
+function AcpTurnProcess({ Native, node, label, t, ...props }) {
   const { turn } = node.location
   const id = turn?.start?.data.codexTurnId
   const duration = props.useProjection('codexStats', stats => stats?.byTurn.get(id)?.durationMs)
@@ -157,7 +159,11 @@ function AcpTurnProcess({ Native, node, label, ...props }) {
     const end = { ...turn.end, time: turn.start.time + duration }
     node = { ...node, location: { ...node.location, turn: { ...turn, end } } }
   }
-  return <Native {...props} node={node} />
+  // 同时覆盖原生标题和读屏提示，保留中断轮次的展开规则。
+  const text = turn?.end?.data.acpInterruptReason === 'max_steps'
+    ? (key, values) => key === 'message.stopped' ? label('maxSteps') : t(key, values)
+    : t
+  return <Native {...props} node={node} t={text} />
 }
 
 /** Codex 和 ACP 的底栏、轮次尾部共用 DSH 的「性能与用量」偏好。 */

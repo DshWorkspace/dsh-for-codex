@@ -16,12 +16,19 @@ import { id, setup } from './support/grok-agent-host.mjs'
 const cwd = process.cwd()
 const agentId = 'fixture'
 
-// 三个独立的原生 Turn。a、b 分别有 1 秒和 3 秒的运行记录，s 是没有用户消息的 Shell。
+// 原生 Turn。a、b 分别运行 1 秒和 3 秒，s 是独立 Shell。
+// m 达到步数上限，含 Read 和截断的 Glob。i 为普通中断，含引用文本和读取错误。
 function readTurns(...ids) {
   const data = {
     'Yw==': 'CgNwd2Q=', 'bw==': 'CgNkaXI=', 'cw==': 'EgYKAWMSAW8=',
     'YTE=': 'CgpxdWVzdGlvbiBhEgFhIAFSCGJlZm9yZS1h', 'YTI=': 'CgoKCGFuc3dlciBh', 'YQ==': 'ChkKAmExEgJhMhoGdHVybi1higEGGOgHINAP',
     'YjE=': 'CgpxdWVzdGlvbiBiEgFiIAJSCGJlZm9yZS1i', 'YjI=': 'CgoKCGFuc3dlciBi', 'Yg==': 'ChkKAmIxEgJiMhoGdHVybi1iigEGGLgXIPAu',
+    'bQ==': 'ChsKAmExEgJhMhIBchIBZ4oBChAEGOgHINAPMAI=',
+    'cg==': 'EihCJgoNCgcvd29yay9hEAIYAhIVChMKCXR3bwp0aHJlZSAEQgQIAhAD',
+    'Zw==': 'EiUiIwoNCgUvd29yaxIEKi5qcxISChAaBGEuanMaBGIuanMgCSgB',
+    'aQ==': 'ChcKAmIxEgFoEgFligEKEAQYuBcgiCcwAQ==',
+    'aA==': 'EhRCEgoJCgcvd29yay9iEgUKA1IBdA==', 'dA==': Buffer.from('引用的文本').toString('base64'),
+    'ZQ==': 'Eh9CHQoJCgcvd29yay9jEhASDgoMZmlsZSBtaXNzaW5n',
   }
   const peer = { caps: [], async call(method, { blobIds }) {
     assert.equal(method, 'GetSessionBlobs')
@@ -29,6 +36,96 @@ function readTurns(...ids) {
   } }
   return grokHistory(peer, id, { turns: ids.map(key => Buffer.from(key).toString('base64')) })
 }
+
+test('Grok 逐轮区分步数上限和普通中断，重放时保留原生停止语义', async () => {
+  const log = await readTurns('m', 'i')
+  const ends = projectAcpEvents(log, 'idle', agentId, new Map(), cwd, { agentHost: true })
+    .filter(({ event }) => event.type === 'turn/end').map(({ event }) => event.data)
+  assert.deepEqual(ends.map(end => [end.reason.kind, end.acpInterruptReason]),
+    [['aborted', 'max_steps'], ['aborted', undefined]])
+  assert.deepEqual(log.filter(entry => entry.kind === 'done').map(entry => entry.stopReason), ['cancelled', 'cancelled'])
+})
+
+test('Grok Read 和 Glob 的实时及历史回执产生相同的文件范围、结果、错误和截断信息', async () => {
+  const history = await readTurns('m', 'i')
+  const calls = [
+    { readToolCall: { args: { path: '/work/a', offset: 2, limit: 2 }, result: { success: {
+      content: 'two\nthree', totalLines: 4, readRange: { startLine: 2, endLine: 3 },
+    } } } },
+    { globToolCall: { args: { targetDirectory: '/work', globPattern: '*.js' },
+      result: { success: { files: ['a.js', 'b.js'], totalFiles: 9, clientTruncated: true } } } },
+    { readToolCall: { args: { path: '/work/b' }, result: { success: { content: '引用的文本' } } } },
+    { readToolCall: { args: { path: '/work/c' }, result: { error: { errorMessage: 'file missing' } } } },
+  ]
+  const live = calls.flatMap((call, index) => [false, true].map(done => ({
+    kind: 'update', time: index, update: toolUpdate(call, done, String(index)),
+  })))
+  for (const log of [history, live]) {
+    const events = projectAcpEvents(log, 'idle', agentId, new Map(), cwd, { agentHost: true })
+    const inputs = events.filter(({ event }) => event.type === 'tool/call').map(({ event }) =>
+      [event.data.name, JSON.parse(event.data.arguments)])
+    assert.deepEqual(inputs, [['read', { file_path: '/work/a', offset: 2, limit: 2 }],
+      ['glob', { path: '/work', pattern: '*.js' }], ['read', { file_path: '/work/b' }], ['read', { file_path: '/work/c' }]])
+    const results = events.filter(({ event }) => event.type === 'tool/result').map(({ event }) => event.data)
+    assert.deepEqual(results[0].meta.lines, [{ number: 2, text: 'two' }, { number: 3, text: 'three' }])
+    assert.match(results[0].message.content[0].text, /two\nthree/)
+    assert.deepEqual(results[1].meta, { shape: 'paths', paths: ['a.js', 'b.js'], total: 9, truncated: true })
+    assert.match(results[1].message.content[0].text, /a\.js\nb\.js/)
+    assert.equal(results[2].message.content[0].text, '引用的文本')
+    assert.equal(results[3].message.isError, true)
+    assert.equal(results[3].message.content[0].text, 'file missing')
+  }
+})
+
+test('Grok Glob 空结果、错误和截断都不伪造文件，Read 不把受限内容当成空文件', () => {
+  const log = [
+    { globToolCall: { args: { globPattern: '*.md' }, result: { success: {} } } },
+    { globToolCall: { args: { globPattern: '*.md' }, result: { error: { error: 'not permitted' } } } },
+    { globToolCall: { args: { globPattern: '*' }, result: { success: { files: ['a'], totalFiles: 1, ripgrepTruncated: true } } } },
+    { readToolCall: { args: { path: '/work/large' }, result: { success: {
+      exceededLimit: true, totalLines: 3, readRange: { startLine: 1, endLine: 1 },
+    } } } },
+  ].map((call, index) => ({ kind: 'update', time: 1, update: toolUpdate(call, true, String(index)) }))
+  const results = projectAcpEvents(log, 'idle', agentId, new Map(), cwd, { agentHost: true })
+    .filter(({ event }) => event.type === 'tool/result').map(({ event }) => event.data)
+  assert.deepEqual(results[0].meta, { shape: 'paths', paths: [], total: 0, truncated: false })
+  assert.ok(results[1].message.isError)
+  assert.equal(results[1].message.content[0].text, 'not permitted')
+  assert.equal(results[2].meta.truncated, true)
+  assert.match(results[3].message.content[0].text, /读取上限/)
+  assert.equal(results[3].meta, undefined)
+})
+
+test('Grok 实时 Read 只读取关联文本，未返回引用时仍能查看其余历史', async t => {
+  const { watch, push, requests } = await setup(t)
+  const next = await watch(id)
+  await next(state => state.log.some(entry => entry.update?.content?.text === '第一段'))
+  const send = (callId, success) => push('AttachSession', { interactionUpdate: { toolCallCompleted: {
+    callId, toolCall: { readToolCall: { args: { path: '/work/a' }, result: { success } } },
+  } } })
+  send('file', { contentBlobId: 'ZmlsZQ==', relatedCursorRules: ['private'] })
+  send('missing', { contentBlobId: 'bWlzc2luZw==' })
+  push('AttachSession', { turnSettled: { turnId: 'external' } })
+  const { log } = await next(state => state.status === 'idle')
+  const results = log.filter(entry => entry.update?.toolCallId).map(entry => entry.update)
+  assert.equal(results[0].rawOutput, 'saved text')
+  assert.match(results[1].rawOutput, /未返回/)
+  assert.doesNotMatch(JSON.stringify(results), /private|contentBlobId/)
+  assert.equal(requests.filter(req => req.method === 'GetSessionBlobs').length, 2)
+})
+
+test('Grok 实时步数上限经过会话结算仍保留原因，不接受其他轮次的结算', async t => {
+  const { watch, push } = await setup(t)
+  const next = await watch(id)
+  await next(state => state.log.some(entry => entry.update?.content?.text === '第一段'))
+  const outcome = 'AGENT_HOST_TURN_OUTCOME_INTERRUPTED'
+  push('AttachSession', { turnSettled: { turnId: 'other', outcome } })
+  push('AttachSession', { turnSettled: { turnId: 'external', outcome,
+    stopReason: 'AGENT_HOST_TURN_STOP_REASON_MAX_STEPS_REACHED' } })
+  const { log } = await next(state => state.status === 'idle')
+  assert.equal(log.at(-1).stopReason, 'cancelled')
+  assert.equal(projectAcpEvents(log, 'idle', agentId).at(-1).event.data.acpInterruptReason, 'max_steps')
+})
 
 test('Grok 独立命令前后的回答只取所属运行的计时、模式和分支位置', async () => {
   const capabilities = { agentHost: true }

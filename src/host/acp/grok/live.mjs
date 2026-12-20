@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { AcpHostError } from '../errors.mjs'
-import { grokHistory } from './history.mjs'
-import { userEntry, stepEntry, stopReason } from './projection.mjs'
+import { grokHistory, loadReadContents } from './history.mjs'
+import { userEntry, stepEntry, turnOutcome } from './projection.mjs'
 import { pendingInteractions } from './interactions.mjs'
 
 // 仅请求校验、权限和前置条件的明确拒绝允许原 ID 重试。连接错误和未知结果仍等回显核对。
@@ -181,6 +181,8 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
         return
       }
       const user = update.userMessageAppended?.userMessage
+      const read = update.toolCallCompleted?.toolCall?.readToolCall?.result?.success
+      if (read?.contentBlobId) await loadReadContents(peer, sessionId, [read], signal)
       const entry = user ? userEntry(user, time, submitted.get(user.messageId)) : stepEntry(update, time)
       if (entry) {
         if (user) {
@@ -213,7 +215,8 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
       if (usage) record.update({ sessionUpdate: 'turn_completed', usage: { ...usage,
         totalTokens: Number(usage.inputTokens ?? 0) + Number(usage.outputTokens ?? 0) } })
       const end = Number(turnSettled.settledAtMs)
-      record.update({ sessionUpdate: 'state_update', state: 'idle', stopReason: stopReason(turnSettled.outcome),
+      const outcome = turnOutcome(turnSettled.outcome, turnSettled.stopReason === 'AGENT_HOST_TURN_STOP_REASON_MAX_STEPS_REACHED')
+      record.update({ sessionUpdate: 'state_update', state: 'idle', ...outcome,
         ...(end >= startedAt && { durationMs: end - startedAt }) })
       // 回退锚点只在落盘时生成。只读取这一轮，避免每次回答都为长对话重新请求全部页面。
       const { checkpoint } = await peer.call('ReadSession', params, signal)

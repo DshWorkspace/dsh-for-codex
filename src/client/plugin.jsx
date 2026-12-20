@@ -13,6 +13,7 @@ import { installLiveStatus } from './native-dsh/live-status.jsx'
 import { installToolRows } from './native-dsh/tool-rows.jsx'
 import { installTurnChanges } from './native-dsh/turn-changes.jsx'
 import { installPerformanceUsage } from './native-dsh/performance-usage.jsx'
+import { installReplyActions } from './native-dsh/reply-actions.jsx'
 import { installTurnViews } from './native-dsh/turn-views.jsx'
 import { installImageViews } from './native-dsh/image-view.jsx'
 import { installPlanDocuments } from './native-dsh/plan-document.jsx'
@@ -117,6 +118,7 @@ function installAcpPage(ctx, signal, agent, open) {
   installStartupPage(ctx, ready)
   installAcpWorkspace(ctx)
   installTurnViews(ctx, true)
+  installReplyActions(ctx, owns)
   installPerformanceUsage(ctx, owns)
   installCodexSchedule(ctx, signal, open)
   installToolRows(ctx, owns)

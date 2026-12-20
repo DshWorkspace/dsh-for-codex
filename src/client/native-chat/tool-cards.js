@@ -23,11 +23,17 @@ export function toolText(output) {
 }
 
 /** 只传递明确的文件范围，DSH 会用 offset 定位文件。 */
-export function readCard(path, offset, limit) {
+export function readCard(path, offset, limit, body, meta) {
   const args = { file_path: path }
   if (Number.isSafeInteger(offset) && offset > 0) args.offset = offset
   if (Number.isSafeInteger(limit) && limit > 0) args.limit = limit
-  return { name: 'read', args }
+  const card = { name: 'read', args }
+  // DSH 仅在文本封装和逐行元数据同时存在时显示原生代码卡片。
+  if (meta) {
+    card.meta = { path, offset, ...meta }
+    card.output = '<path>' + path + '</path>\n<type>file</type>\n<content>\n' + body + '\n</content>'
+  }
+  return card
 }
 
 export function webCard(args, output) {

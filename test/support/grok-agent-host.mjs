@@ -100,8 +100,8 @@ export async function setup(t, { managed = false, signedIn = !managed, catalog, 
       case 'ReadSession': return reply(checkpoints?.[params.sessionId] ?? { checkpoint: { conversationState: {} } })
       case 'GetSessionBlobs': {
         // 一轮只有一条用户输入，轮次和消息分别按原生引用取回。
-        const data = { 'dA==': 'CgMKAXU=', 'dQ==': 'CgFB' }
-        return reply({ blobs: params.blobIds.map(blobId => ({ blobId, data: data[blobId] })) })
+        const data = { 'dA==': 'CgMKAXU=', 'dQ==': 'CgFB', 'ZmlsZQ==': Buffer.from('saved text').toString('base64') }
+        return reply({ blobs: params.blobIds.filter(blobId => blobId in data).map(blobId => ({ blobId, data: data[blobId] })) })
       }
       default: return reply({ code: 'unimplemented', message: 'internal-error-not-for-web' })
     }

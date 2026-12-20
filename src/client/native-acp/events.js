@@ -59,9 +59,9 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
     turns.push(turn)
     return turn
   }
-  function finish(time, reason) {
+  function finish(time, reason, interruptReason) {
     if (!turn) return
-    turn.end = { time, reason }
+    turn.end = { time, reason, interruptReason }
     turn = undefined
   }
   function emit(type, time, data, surfaceOp) {
@@ -113,7 +113,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
         continue
       }
       if (entry.kind === 'done') {
-        finish(time, reasonOf(entry))
+        finish(time, reasonOf(entry), entry.interruptReason)
         continue
       }
       if (!update) continue
@@ -282,7 +282,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
         }
       }
       if (active) tail = { index: items.length, offset: entries.length, step: row.step, usedStep }
-      if (end) row.end(end.time, end.reason)
+      if (end) row.end(end.time, end.reason, end.interruptReason && { acpInterruptReason: end.interruptReason })
     }
     if (!turn) linked = undefined
     return entries

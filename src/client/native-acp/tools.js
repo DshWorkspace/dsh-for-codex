@@ -25,6 +25,19 @@ function claudeMcp(call, name) {
   if (separator > 5 && name.length > separator + 2) return { server: name.slice(5, separator), tool: name.slice(separator + 2) }
 }
 
+// Grok 的负偏移从文件末尾起算。只有回执给出了可核对的绝对行号，才在代码卡片上标行。
+function grokRead(path, input, { readRange, rawOutput }) {
+  const { startLine, endLine, totalLines } = readRange
+  if (startLine >= 1 && endLine <= totalLines && typeof rawOutput === 'string') {
+    const rows = rawOutput.split(/\r?\n/)
+    if (rows.length === endLine - startLine + 1) {
+      const lines = rows.map((text, i) => ({ number: startLine + i, text }))
+      return readCard(path, startLine, input.limit, rawOutput, { totalLines, lines })
+    }
+  }
+  return readCard(path, input.offset, input.limit)
+}
+
 /** 只在原始工具更新时解读补丁、文件正文与来源特有的回执。终端另外送达，发布时再关联。 */
 export function parseAcpTool(call, cwd, replay, capabilities) {
   const { rawInput: input, status } = call
@@ -51,11 +64,19 @@ export function parseAcpTool(call, cwd, replay, capabilities) {
   }
   if (kind === 'read') {
     const path = input?.file_path ?? input?.path ?? (capabilities?.grok ? input?.target_file : undefined)
-    if (present(path)) return readCard(scopeTurnFile(path, cwd), input.offset, input.limit)
+    if (present(path)) {
+      const file = scopeTurnFile(path, cwd)
+      if (capabilities?.agentHost && call.readRange) return grokRead(file, input, call)
+      return readCard(file, input.offset, input.limit)
+    }
   }
   if (kind === 'fetch' && (present(input?.url) || present(input?.query))) return webCard(input)
   if (kind === 'search' && present(input?.pattern)) {
     const search = capabilities?.agentHost ? call.name : present(claude) && claude.toLowerCase()
+    if (capabilities?.agentHost && search === 'glob' && status === 'completed' && call.rawOutput?.files) {
+      const { files, total, truncated } = call.rawOutput
+      return { name: search, args: input, meta: { shape: 'paths', paths: files, total, truncated }, output: files.join('\n') }
+    }
     if (search === 'grep' || search === 'glob') return { name: search, args: input }
   }
   if (call.name === 'send_message' && present(input?.target) && present(input.message)) {

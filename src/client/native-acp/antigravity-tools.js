@@ -49,10 +49,7 @@ function readFile(input, path, text) {
     if (!row.startsWith(prefix)) return card
     lines.push({ number, text: row.slice(prefix.length) })
   }
-  args.offset = offset
-  card.meta = { path, offset, totalLines, lines, ...(range && { agyReadRange: range }) }
-  card.output = '<path>' + path + '</path>\n<type>file</type>\n<content>\n' + body + '\n</content>'
-  return card
+  return readCard(path, offset, args.limit, body, { totalLines, lines, ...(range && { agyReadRange: range }) })
 }
 
 // 终端日志没有 ACP 的前后全文。只接受文件和替换次数都与参数匹配的成功回执。

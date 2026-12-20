@@ -7,8 +7,8 @@ import { adaptSlot } from './slot-adapter.js'
 
 const locale = 'codex.reply-actions'
 const labels = {
-  zh: { title: '始终显示回复操作栏', description: '在较早的 Codex 回复下方也显示操作按钮、时间和统计信息。' },
-  en: { title: 'Always show reply actions', description: 'Keep actions, timestamps and statistics visible below earlier Codex replies.' },
+  zh: { title: '始终显示回复操作栏', description: '在 Codex 和接入的其他 Agent 回复下方常驻显示操作按钮、时间和统计信息。' },
+  en: { title: 'Always show reply actions', description: 'Keep actions, timestamps and statistics visible below replies from Codex and other connected agents.' },
 }
 
 function ReplyActionsSetting({ useAlwaysShow, setAlwaysShow, t }) {

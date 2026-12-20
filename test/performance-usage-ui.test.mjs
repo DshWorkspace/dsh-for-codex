@@ -65,6 +65,7 @@ const { installToolRows } = await import('../src/client/native-dsh/tool-rows.jsx
 const { installModelCalls } = await import('../src/client/native-dsh/model-calls.jsx')
 const { toolDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/tool.ts')
 const { ToolCallTree } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/ToolCallTree.tsx')
+const { searchCardModel } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/models/search-card-model.ts')
 const { installTurnViews } = await import('../src/client/native-dsh/turn-views.jsx')
 const { createStatsRows } = await import('../src/client/native-dsh/stats.js')
 const { StatsView } = await import('@deepseek-ai/dsh-experimental-client-ui-stats/src/client/StatsView.tsx')
@@ -74,6 +75,7 @@ const { aggregateTurn } = await import('@deepseek-ai/dsh-experimental-client-ui-
 const { zh: conversation } = await import('@deepseek-ai/dsh-client-ui-conversation/src/client/locales.ts')
 const { ActivityPill, UsagePill } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/StatsPills.tsx')
 const { TurnTailNodeView } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnTailNodeView.tsx')
+const { TurnProcessNodeView } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/TurnProcessNodeView.tsx')
 const { zh } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/locale.ts')
 const { zh: common } = await import('@deepseek-ai/dsh-client-locale/src/locales/zh.ts')
 hook.deregister()
@@ -357,6 +359,42 @@ test('工具节点使用 conversation 词典时，模型调用仍按 chat 词典
   assert.doesNotMatch(html, /number\.groupSeparator/)
 })
 
+function toolNode(entries) {
+  let state
+  for (const { event } of entries) {
+    const match = toolDefinition.match(event)
+    if (match) state = match.role === 'start' ? toolDefinition.start({}, { event }) : toolDefinition.update({ state }, { event })
+  }
+  return { location: { turn: { start: entries[0].event } }, data: { root: state.root } }
+}
+
+test('截断的 Grok Glob 在原生路径卡只显示一次，导出和原生会话仍可取得结果正文', () => {
+  const tool = { options: { key: 'tool-call' }, inject: () => ({}), component: ToolCallTree }
+  installToolRows({
+    effect: install => install(), on: () => () => {}, locale: { bind: () => key => key },
+    slots: { entries: slot => slot === 'conversation.chat.node' ? [tool] : [] },
+  }, id => id === 'acp')
+  const log = [{ kind: 'update', time: 1, update: {
+    sessionUpdate: 'tool_call_update', toolCallId: 'id', name: 'glob', kind: 'search', status: 'completed',
+    rawInput: { pattern: '*.js' }, rawOutput: { files: ['a.js', 'b.js'], total: 9, truncated: true },
+  } }]
+  const node = toolNode(projectAcpEvents(log, 'idle', 'grok', new Map(), '/work', { agentHost: true }))
+  function render(sessionId) {
+    let search
+    renderToStaticMarkup(createElement(tool.component, {
+      node, sessionId, t: key => conversation[key], useDisclosure: () => ({ expanded: true }),
+      useContextMenu: () => ({}), useHostInfo: () => undefined, usePresentation: () => false,
+      renderSlot: (_, owner) => { search = searchCardModel(owner.block); return null },
+    }))
+    return search
+  }
+  const { card, recovery } = render('acp')
+  assert.deepEqual(card, { kind: 'paths', paths: ['a.js', 'b.js'], total: 9, truncated: true })
+  assert.equal(recovery, undefined)
+  assert.equal(render('native').recovery, 'a.js\nb.js')
+  assert.equal(node.data.root.content[0].text, 'a.js\nb.js')
+})
+
 test('Codex 和 ACP 共用失败与操作对象摘要，展开仍保留完整参数和结构化结果', () => {
   const tool = { options: { key: 'tool-call' }, inject: () => ({}), component: ToolCallTree }
   const ctx = {
@@ -369,15 +407,7 @@ test('Codex 和 ACP 共用失败与操作对象摘要，展开仍保留完整参
     structuredContent: null, _meta: null }
   const item = { id: 'mcp', type: 'mcpToolCall', tool: 'search_files', status: 'failed', arguments: { text: '燕云十六声' }, result }
   const entries = projectCodexTurns([{ id: 'turn', status: 'completed', items: [item] }])
-  function row(entries) {
-    let state
-    for (const { event } of entries) {
-      const match = toolDefinition.match(event)
-      if (match) state = match.role === 'start' ? toolDefinition.start({}, { event }) : toolDefinition.update({ state }, { event })
-    }
-    return { location: { turn: { start: entries[0].event } }, data: { root: state.root } }
-  }
-  const native = row(entries)
+  const native = toolNode(entries)
   function render(expanded, sessionId = 'codex', node = native) {
     return renderToStaticMarkup(createElement(tool.component, {
       node, sessionId, t: key => conversation[key], useDisclosure: () => ({ expanded }), useProjection: () => undefined,
@@ -394,7 +424,7 @@ test('Codex 和 ACP 共用失败与操作对象摘要，展开仍保留完整参
   assert.match(expanded, /structuredContent/)
   assert.deepEqual(JSON.parse(native.data.root.content[0].text), result)
   assert.doesNotMatch(render(false, 'other'), /本机查询正忙/)
-  const acp = status => row(projectAcpEvents([{ kind: 'update', time: 1, update: {
+  const acp = status => toolNode(projectAcpEvents([{ kind: 'update', time: 1, update: {
     sessionUpdate: 'tool_call', toolCallId: 'id', title: 'search_files', rawInput: item.arguments, rawOutput: result, status,
   } }], 'idle', 'custom'))
   assert.match(render(false, 'acp', acp('failed')), /search_files · 本机查询正忙，请稍后重试。/)
@@ -402,7 +432,32 @@ test('Codex 和 ACP 共用失败与操作对象摘要，展开仍保留完整参
   assert.match(render(false, 'acp', acp('completed')), /search_files · 燕云十六声/)
 })
 
-test('常驻只改变 Codex 回复操作栏的显隐，关闭后随最新轮次恢复原生规则', () => {
+test('Grok 步数上限沿用原生停止标题与无障碍提示，普通中断和原生会话保持原样', t => {
+  const previous = globalThis.__DSH_CODEX_WEB_MODE__
+  globalThis.__DSH_CODEX_WEB_MODE__ = { acpAgents: [{ id: 'grok' }] }
+  t.after(() => { globalThis.__DSH_CODEX_WEB_MODE__ = previous })
+  const process = { options: { key: 'turn-process' }, component: TurnProcessNodeView }
+  let copy
+  installPerformanceUsage({
+    effect: install => install(), on: () => () => {},
+    locale: { register: (_, labels) => { copy = labels.zh }, bind: () => key => copy[key] },
+    slots: { entries: slot => slot === 'conversation.chat.node' ? [process] : [] },
+  }, () => true)
+  function render(id, interruptReason) {
+    const log = [{ kind: 'prompt', time: 1, content: [{ type: 'text', text: 'hello' }] },
+      { kind: 'done', time: 2, stopReason: 'cancelled', interruptReason }]
+    const end = projectAcpEvents(log, 'idle', 'grok').at(-1).event
+    const node = { data: { turn: 1 }, location: { kind: 'turn', turn: { status: 'closed', end } } }
+    return renderToStaticMarkup(createElement(process.component, {
+      ...process.inject(id), node, turnProcess: { foldable: false }, useProjection: () => undefined, t: key => zh[key],
+    }))
+  }
+  assert.equal(render('grok:session', 'max_steps').match(/已停止（达到最大步数）/g)?.length, 2)
+  assert.match(render('grok:session'), />已停止</)
+  assert.match(render('native', 'max_steps'), />已停止</)
+})
+
+test('常驻覆盖 Codex 和 ACP 回复及工具结尾的轮次，保留 DSH 原生规则', () => {
   const tail = { options: { key: 'turn-tail' }, inject: () => ({}), component: TurnTailNodeView }
   let setting
   const ctx = {
@@ -413,8 +468,9 @@ test('常驻只改变 Codex 回复操作栏的显隐，关闭后随最新轮次�
       inject: (_, install) => install(), register: options => { setting = options },
     },
   }
-  installReplyActions(ctx, id => id === 'codex')
-  installPerformanceUsage(ctx, id => id !== 'native')
+  const owns = id => id !== 'native'
+  installReplyActions(ctx, owns)
+  installPerformanceUsage(ctx, owns)
   assert.equal(setting.name, 'settings.codex.item')
   const { setAlwaysShow } = setting.inject()
   const blocks = [{ kind: 'text', text: '回答' }]
@@ -438,15 +494,21 @@ test('常驻只改变 Codex 回复操作栏的显隐，关闭后随最新轮次�
   for (const mode of ['compact', 'detailed']) {
     assert.equal(render('codex', mode), latest)
     assert.equal(render('native', mode), previous)
-    assert.equal(render('acp', mode), previous)
+    assert.equal(render('acp', mode), latest)
   }
   setAlwaysShow(false)
   assert.equal(render(), previous)
   snapshot.timeline.turnOrder.pop()
   assert.equal(render(), latest)
-  node.data.closing = null
+  snapshot.nodes.set('tool', { kind: 'tool-call', anchorSeq: 10 })
+  snapshot.locations.getTurn = () => ['reply', 'tool']
+  assert.match(render('acp'), /data-actions-reveal="hover"/)
   setAlwaysShow(true)
+  assert.match(render('acp'), /data-actions-reveal="always".*原有操作/)
+  assert.match(render('native'), /data-actions-reveal="hover"/)
+  node.data.closing = null
   assert.equal(render(), '')
+  assert.equal(render('acp'), '')
 })
 
 test('DSH 简洁与详细模式显示各自的读数，其他来源保留原生速度和轮尾', () => {
