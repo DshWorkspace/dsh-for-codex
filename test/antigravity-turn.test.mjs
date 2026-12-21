@@ -383,6 +383,117 @@ test('agy 主回执先到时保留后台工作，跨页面接收唤醒和最后�
   assert.doesNotMatch(JSON.stringify(record.snapshot), /forbidden|SYSTEM_MESSAGE/)
 })
 
+// agy 1.6.1 的 schedule 在每次触发时发送系统消息，直到最后一次才更新 ACP 工具。
+const cron = { CronExpression: '30 * * * *', MaxIterations: 2, Prompt: 'private reminder' }
+function scheduled(inputArgs) {
+  return input(0, 'start') + step(1, 'PLANNER_RESPONSE', undefined, {
+    tool_calls: [{ name: 'schedule', args: inputArgs }],
+  }) + background(2) + step(3, 'PLANNER_RESPONSE', 'registered')
+}
+
+test('agy 定时任务两次触发之间不报静默等待，最后一次唤醒后再领取队列', async t => {
+  const f = await online(t)
+  const { record, send, requests, history } = f
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  await send('start')
+  await send('queued')
+  record.update({ ...tool('schedule'), rawInput: cron })
+  record.update(chunk('agent', 'registered'))
+  await writeFile(f.full, scheduled(cron))
+  await history.read(record)
+  const id = sessionId + '/task-2'
+  const check = () => {
+    t.mock.timers.tick(60_000)
+    assert.equal(record.snapshot.agyProgress?.kind, 'background')
+    assert.deepEqual(record.snapshot.acpManagement.tasks, [
+      { kind: 'task', id, command: 'schedule 30 * * * *', canStop: false },
+    ])
+    assert.equal(requests.length, 1)
+    assert.equal(ends(record).length, 0)
+  }
+  check()
+  await appendFile(f.full, notification(4, id, 'private reminder (iteration 1)') + step(5, 'PLANNER_RESPONSE', 'checked'))
+  record.update(chunk('agent', '\n\nchecked'))
+  record.update(boundary)
+  await history.read(record)
+  check()
+  record.update({ ...complete, name: 'schedule' })
+  assert.deepEqual(record.snapshot.acpManagement.tasks, [])
+  assert.equal(requests.length, 1)
+  record.update(chunk('agent', 'finished'))
+  requests[0].resolve(success)
+  await tick()
+  assert.equal(requests.length, 2)
+  assert.equal(ends(record).length, 1)
+})
+
+test('定时任务的日志先于 ACP 工具到达也能关联，结束后旧启动行不能重新激活任务', async t => {
+  const f = await online(t)
+  const { record, send, requests, history } = f
+  await send('start')
+  await writeFile(f.full, scheduled(cron))
+  await history.read(record)
+  assert.deepEqual(record.snapshot.acpManagement.tasks, [])
+  record.update({ ...tool('schedule'), rawInput: cron })
+  assert.equal(record.snapshot.acpManagement.tasks.length, 1)
+  record.update(complete)
+  await appendFile(f.full, step(4, 'PLANNER_RESPONSE', 'done'))
+  await history.read(record)
+  assert.deepEqual(record.snapshot.acpManagement.tasks, [])
+  record.update(chunk('agent', 'done'))
+  requests[0].resolve(success)
+  await tick()
+  assert.equal(record.running, false)
+})
+
+test('agy 定时器的启动行在退出后仍为 RUNNING，只读任务按同一步骤的实际状态撤下', async t => {
+  const f = await terminal(t)
+  const { record, history, transport } = f
+  const args = { DurationSeconds: 30, Prompt: 'private reminder' }
+  await writeFile(f.full, scheduled(args))
+  await history.read(record)
+  assert.deepEqual(record.snapshot.acpManagement.tasks, [])
+  const root = join(transport.antigravityHome, 'conversations')
+  await mkdir(root)
+  using db = new DatabaseSync(join(root, sessionId + '.db'))
+  db.exec('CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB)')
+  const save = db.prepare('INSERT OR REPLACE INTO steps VALUES (2, 132, ?, ?)')
+  const update = async (status, time) => {
+    save.run(status, protobuf.Writer.create().uint32(10).fork().uint32(8).uint64(time).ldelim().finish())
+    await history.read(record)
+    return record.snapshot.acpManagement.tasks
+  }
+  assert.deepEqual(await update(2, 1700000001), [])
+  assert.deepEqual(await update(2, 1700000002), [
+    { kind: 'task', id: sessionId + '/task-2', command: 'schedule 30s', canStop: false },
+  ])
+  assert.equal(record.snapshot.agyProgress.kind, 'background')
+  assert.deepEqual(await update(3, 1700000002), [])
+  assert.equal(record.snapshot.status, 'idle')
+})
+
+test('agy 守护计划在原生 end_turn 后不阻塞本轮，丢失回执时不擅自结束', async t => {
+  const f = await online(t)
+  const { record, requests, send } = f
+  const db = await steps(t, f)
+  const args = { ...cron, IsDaemon: true }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  await send('start')
+  db.input(0, 'start')
+  db.reply(3, 'registered')
+  record.update({ ...tool('schedule'), rawInput: args })
+  record.update(chunk('agent', 'registered'))
+  await writeFile(f.full, scheduled(args))
+  await f.history.read(record)
+  record.update(boundary)
+  t.mock.timers.tick(10_000)
+  assert.equal(record.running, true)
+  requests[0].resolve(success)
+  await tick()
+  assert.equal(record.running, false)
+  assert.equal(ends(record).length, 1)
+})
+
 test('终端转入 ACP 时保留已核对的空回复失败，重放给出真实回答时以回答为准', async t => {
   for (const answer of ['\n', 'real text']) {
     const f = await terminal(t, method => {

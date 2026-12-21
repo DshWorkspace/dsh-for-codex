@@ -29,6 +29,7 @@ export class AntigravityTurn {
   #answered = false
   #answer = ''
   #tools = new Map()
+  #unlinked = false
   tasks = []
   #awaitingWake = false
   #wakeStep = -1
@@ -114,8 +115,9 @@ export class AntigravityTurn {
       tool.name = update.name ?? tool.name
       tool.status = update.status ?? tool.status
       tool.input = update.rawInput ?? update.args ?? tool.input
-      // 命令退出码确认进程已退出。仅有 completed 也可能只是后台启动成功。
-      if (tool.name === 'run_command' && settled.has(tool.status) && Number.isSafeInteger(update.rawOutput?.exit_code)) {
+      // schedule 仅在计划退出时更新工具。run_command 的 completed 也可能只是后台启动成功。
+      if (settled.has(tool.status) && (tool.name === 'schedule'
+        || tool.name === 'run_command' && Number.isSafeInteger(update.rawOutput?.exit_code))) {
         tool.exited = true
         if (tool.job && !tool.job.result) {
           this.tasks = this.tasks.filter(task => task.id !== tool.job.id)
@@ -129,6 +131,10 @@ export class AntigravityTurn {
       this.#tools.set(toolCallId, tool)
       this.#answered = true
       this.#answer = ''
+      // 一组并行调用要等最后一个 ACP 工具到达才能按顺序配对，原生日志可能已经写完。
+      if (this.#unlinked && kind === 'tool_call') {
+        this.observe(this.#history, antigravityActivity(this.#history, this.#log))
+      }
       if (settled.has(tool.status)) this.#settle()
     } else if (kind === 'usage_update' && update.used > 0) {
       this.#scheduleVerification()
@@ -143,13 +149,19 @@ export class AntigravityTurn {
 
   // 本地步骤号和 ACP 工具 ID 不同，沿用计量时已核实的调用顺序。原生回执到达后优先显示原始结果。
   #linkJobs(jobs, calls) {
+    this.#unlinked = false
     const byId = new Map()
     const byStep = new Map(calls?.map(call => [call.step, call.tools]))
     for (const job of jobs.values()) {
       const [step, position] = job.toolCallId.split(':')
       const id = byStep.get(Number(step))?.[position]
       const tool = this.#tools.get(id)
-      if (!tool) continue
+      if (!tool) {
+        this.#unlinked = true
+        // 定时器到期后日志仍保留启动行，在线只跟随已关联的 ACP 调用。
+        if (job.schedule) jobs.delete(job.id)
+        continue
+      }
       const command = job.kind === 'task' ? tool.input?.CommandLine : tool.input?.Role || tool.input?.TypeName
       if ((command && command !== job.command) || (tool.exited && !job.result)) {
         jobs.delete(job.id)
@@ -161,7 +173,7 @@ export class AntigravityTurn {
       const job = byId.get(toolCallId)
       if (tool.job === job) continue
       tool.job = job
-      if (tool.name !== 'run_command' || settled.has(tool.status)) continue
+      if (!['run_command', 'schedule'].includes(tool.name) || settled.has(tool.status)) continue
       // 状态覆盖可随文件改写撤回，不伪造 ACP 的工具完成事件。
       const task = job && { id: job.id, status: job.result?.status, output: job.result?.rawOutput }
       this.#log.push({ kind: 'agyTask', time: Date.now(), toolCallId, task })
@@ -255,7 +267,13 @@ export class AntigravityTurn {
   }
 
   #openTools() {
-    return [...this.#tools.values()].some(tool => !settled.has(tool.status) && !tool.job?.result)
+    // 守护计划不会随 prompt 一起退出。仍需真正的 end_turn，不能用正文核对提前放行。
+    for (const tool of this.#tools.values()) {
+      if (settled.has(tool.status) || tool.job?.result) continue
+      if (!this.#pending && tool.name === 'schedule' && tool.input?.IsDaemon === true) continue
+      return true
+    }
+    return false
   }
 
   reply(result) {

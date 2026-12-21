@@ -8,7 +8,8 @@ import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock'
 import { acpAgentBrand } from '../../shared/acp-presets.js'
 import { watchNativeFiles } from '../history-watch.mjs'
 import { replayEntry } from './history-read.mjs'
-import { antigravityDiagnostic, antigravityError, antigravityOutcome, antigravityPendingStep, antigravityTimings } from './antigravity-outcome.mjs'
+import { antigravityDiagnostic, antigravityError, antigravityOutcome, antigravityPendingStep,
+  antigravityRunningSchedules, antigravityTimings } from './antigravity-outcome.mjs'
 import { antigravityLaunch, antigravityMessage, antigravityNotification, antigravityTasks } from './antigravity-tasks.mjs'
 import { runningSummary } from './antigravity-subagents.mjs'
 import { antigravityAnswers, antigravityQuestions } from './antigravity-questions.mjs'
@@ -180,7 +181,10 @@ function projectTool(row, state, sessionId, emit) {
   if (job) {
     const label = job.kind === 'task' ? rawInput?.toolSummary : job.command
     state.jobs.set(job.id, { ...job, input: state.input, label })
-    if (job.kind === 'task') {
+    if (job.schedule) {
+      result.rawInput = { ...rawInput, run_in_background: true }
+      result.rawOutput = job.id
+    } else if (job.kind === 'task') {
       if (!rawInput?.CommandLine || call.agyTruncated?.includes('CommandLine')) {
         // 保留后台配对标记，不把半截命令交给终端卡的复制操作。
         result.rawInput = { ...rawInput, run_in_background: true }
@@ -328,7 +332,7 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
     if (jobs === next.jobs) jobs = new Map(jobs)
     jobs.set(job.id, { ...job, result: { status: child.killed ? 'cancelled' : 'completed' } })
   }
-  const tasks = stopped ? [] : jobs === next.jobs ? next.tasks : antigravityTasks(jobs)
+  const tasks = stopped ? [] : antigravityTasks(jobs, antigravityRunningSchedules(home, sessionId, jobs))
   // 执行器失败时 1.5 可能只在步骤库写 ERROR_MESSAGE。只接纳紧接当前日志的本轮错误。
   const outcome = next.awaitingReply && next.inputText && !next.cancelled
     ? antigravityOutcome(home, sessionId, { index: Number(next.input) - 1 }, [next.inputText]) : undefined
@@ -347,7 +351,7 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
   const progress = active ? diagnostic ?? (tasks.length ? { kind: 'background' } : next.waking ? { kind: 'finishing' } : undefined) : undefined
   const ending = !active && end
   if (next === previous && measurements === next.measurements && next.status === status && jobs === next.jobs && parentId === next.toolLabels?.parentId
-    && isDeepStrictEqual(progress, next.progress)
+    && isDeepStrictEqual(tasks, next.tasks) && isDeepStrictEqual(progress, next.progress)
     && Boolean(ending) === (next.log !== openLog)
     && (!ending || ending.update.error === next.log.at(-1)?.update?.error)) return next
   const log = ending ? openLog.concat(ending) : openLog
@@ -426,8 +430,6 @@ async function scanSteps(file, sessionId, compact, previous, signal, parent) {
   if (!end || append && end === offset) return previous ?? { log: [] }
   const prefix = previous?.openLog ?? previous?.log
   const log = append ? entries.length ? prefix.concat(entries) : prefix : entries
-  const tasks = antigravityTasks(state.jobs)
-  const status = state.awaitingReply || tasks.length ? 'running' : 'idle'
-  return { ...state, offset: end, digest: hash.digest(), log, tasks, status, stepCount,
+  return { ...state, offset: end, digest: hash.digest(), log, stepCount,
     info: log.length ? { updatedAt: new Date(log.at(-1).time).toISOString() } : undefined }
 }

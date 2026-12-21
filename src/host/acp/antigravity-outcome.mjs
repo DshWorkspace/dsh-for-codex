@@ -80,6 +80,22 @@ function milliseconds(time) {
   if (time) return Number(time.seconds) * 1000 + Math.round(time.nanos / 1e6)
 }
 
+/** agy 1.6.1 的定时器到期或被取消时，日志仍保留 RUNNING，也不一定有结束通知。
+ * 只读历史只列出同一时刻启动、仍在运行的 GENERIC 工具步骤。 */
+export function antigravityRunningSchedules(home, sessionId, jobs) {
+  const schedules = [...jobs.values()].filter(job => job.schedule && !job.result)
+  if (!schedules.length) return
+  return readSteps(home, sessionId, db => {
+    const lookup = db.prepare('SELECT metadata FROM steps WHERE idx = ? AND step_type = 132 AND status = 2')
+    const running = new Set()
+    for (const { id, schedule } of schedules) {
+      const data = lookup.get(schedule.step)?.metadata
+      if (data && Number(metadata.decode(data).created?.seconds) === Math.floor(schedule.time / 1000)) running.add(id)
+    }
+    return running
+  }) ?? new Set()
+}
+
 /** transcript 只记步骤开始时间，精度为秒。按步骤位置、类型和时间核对同一份
  * SQLite 快照，只为每个输入的第一次生成读取原生首 Token 计时。 */
 export function antigravityTimings(home, sessionId, rows) {
