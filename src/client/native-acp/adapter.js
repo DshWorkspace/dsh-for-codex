@@ -263,7 +263,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       const session = createAcpSession(fiber.ctx.extend({ [scopeId]: token }), signal, agent.id, info, (latest, observed) => {
         if (bindings.get(id)?.token !== token || !infos.has(id)) return
         const { log, turns, status, ...state } = observed
-        // 切走后只跟随终端当前轮次。断线和重连时的加载帧都不能证明本轮结束。
+        // 切走后跟随终端轮次和定时唤醒。断线和重连时的加载帧都不能证明本轮结束。
         const background = status !== undefined && !observer.getSnapshot().connectionCount
         if (background && status !== 'running' && status !== 'idle') return
         if (log) {
@@ -297,9 +297,10 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     const lifetime = options.signal ? AbortSignal.any([options.signal, signal]) : signal
     const reference = retainSession(observer, record.binding, connection ? record.ready : undefined,
       { ...options, signal: lifetime }, info => {
-        // agy 的标准目录没有外部终端运行状态。最近视图沿用已有订阅，直到本轮结束。
+        // agy 的标准目录没有外部终端运行状态，定时等待期间也要继续接收唤醒。
         const { running, acpCapabilities, acpManagement } = record.binding.session.getSnapshot()
-        const following = info.retainedBy.recentViews && running && acpCapabilities?.antigravity && acpManagement?.attached === false
+        const following = info.retainedBy.recentViews && acpCapabilities?.antigravity
+          && (running && acpManagement?.attached === false || acpManagement?.tasks?.some(task => task.scheduled))
         if (!info.connectionCount && !following) record.disconnect()
         if (!info.referenceCount) {
           bindings.delete(id)

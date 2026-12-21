@@ -44,6 +44,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) 
   const discovered = new Map()
   const changes = new EventTarget()
   setMaxListeners(0, changes)
+  const directoryChanged = () => changes.dispatchEvent(new Event('directory'))
   let configuration
   let source
   let startup
@@ -153,7 +154,6 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) 
       if (session?.transport === transport) return session.requestPermission(method, params, signal)
       return cancelledInteraction(method)
     }
-    const directoryChanged = () => changes.dispatchEvent(new Event('directory'))
     const transport = startup.connection === 'agent-host'
       ? openGrokTransport(subprocess, startup, ownerSignal, id => {
         invalidateHistorySearch(transport, id)
@@ -201,13 +201,13 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) 
     if (known && cwd !== undefined && cwd !== known.cwd) throw new AcpHostError('工作目录与 ACP 会话不匹配。', 409)
     if (existing) return existing
     if (!nativeNew) assertEnabled()
-    const created = new AcpSession(known ?? { sessionId, cwd: directory(cwd) }, reconcileTransport)
+    const created = new AcpSession(known ?? { sessionId, cwd: directory(cwd) }, reconcileTransport, directoryChanged)
     records.set(sessionId, created)
     return created
   }
 
   function listDraining(cwd) {
-    const running = [...runningSessions().map(record => record.info), ...hubs.draining(source?.id)]
+    const running = [...runningSessions().map(record => record.catalogInfo), ...hubs.draining(source?.id)]
     if (!running.length && !pendingWrites && !hubs.active(source?.id)) assertEnabled()
     return { sessions: running.filter(info => cwd === undefined || info.cwd === cwd),
       capabilities: {} }
@@ -227,7 +227,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) 
       const { sessionId, cwd: sessionCwd } = record.info
       if (capabilities.agentHost && !sessions.has(sessionId) && !record.info.blank) continue
       if (sessions.has(sessionId) || (record.created && (cwd === undefined || cwd === sessionCwd))) {
-        sessions.set(sessionId, record.info)
+        sessions.set(sessionId, record.catalogInfo)
       }
     }
     const rowsForClient = Array.from(sessions.values(), row => hubs.owns(transport.antigravityHome, row.sessionId)

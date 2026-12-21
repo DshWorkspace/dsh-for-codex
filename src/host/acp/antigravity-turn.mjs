@@ -36,6 +36,8 @@ export class AntigravityTurn {
   #wakeAnswer
   #usageBoundary = false
   #replyStep
+  #scheduledReply
+  #resumedAfter = -1
 
   constructor(sessionId, home, log, notify, finish) {
     this.#sessionId = sessionId
@@ -49,8 +51,11 @@ export class AntigravityTurn {
   get progress() {
     if (this.#blocked || this.#cancelled) return
     if (this.#diagnostic) return this.#diagnostic
-    if (this.tasks.length) return { kind: 'background' }
+    if (this.tasks.some(task => !task.scheduled)) return { kind: 'background' }
     if (this.#awaitingWake) return { kind: 'finishing' }
+    if (this.tasks.length && this.#scheduledReply === this.#history.stepCount
+      && (this.#history.status === 'idle' || this.#history.progress?.kind === 'scheduled')
+      && !this.#openTools(true)) return { kind: 'scheduled' }
     if (this.#waiting) return { kind: 'waiting' }
   }
 
@@ -64,6 +69,12 @@ export class AntigravityTurn {
   #advance() {
     clearTimeout(this.#silent)
     clearTimeout(this.#verify)
+    // 新一轮定时唤醒可能没有工具分隔，甚至连续给出相同的答案。旧步骤不能签收新回复。
+    if (this.#scheduledReply != null) {
+      this.#resumedAfter = this.#scheduledReply
+      this.#scheduledReply = undefined
+      this.#answer = ''
+    }
     this.#waiting = this.#usageBoundary = false
     this.#diagnostic = undefined
     if (this.#blocked || this.#cancelled) return
@@ -96,12 +107,16 @@ export class AntigravityTurn {
     const { sessionUpdate: kind, content, toolCallId } = update
     if (isReply(kind)) {
       const text = kind === 'agent_message' ? inputText(content) : content?.type === 'text' ? content.text : ''
+      const visible = text.trim() || (Array.isArray(content) ? content : [content]).some(block => block?.type && block.type !== 'text')
+      // 已核对完整回复后，末尾单独到达的空白分片不能唤醒定时等待。
+      if (this.#scheduledReply != null && !visible) return
       const boundary = this.#usageBoundary
       this.#advance()
       this.#answer = kind === 'agent_message' ? text : this.#answer + text
-      if (text.trim() || (Array.isArray(content) ? content : [content]).some(block => block?.type && block.type !== 'text')) {
+      this.#matchScheduledReply()
+      if (visible) {
         this.#answered = true
-        if (this.#awaitingWake && !this.tasks.length && this.#matchesReply()) {
+        if (this.#awaitingWake && this.tasks.every(task => task.scheduled) && this.#matchesReply()) {
           this.#awaitingWake = false
           this.#settle()
           if (!this.#finish) return
@@ -193,6 +208,8 @@ export class AntigravityTurn {
     }
     this.#linkJobs(jobs, latest)
     this.tasks = antigravityTasks(jobs)
+    // 唤醒通知可能先于首个 ACP 分片。此时就撤销上次等待的静默计时。
+    if (this.#scheduledReply != null && history.waking) this.#advance()
     let wake = -1
     for (const job of jobs.values()) if (job.result && job.wake != null) wake = Math.max(wake, job.wake)
     if (wake !== this.#wakeStep) {
@@ -203,6 +220,7 @@ export class AntigravityTurn {
       this.#advance()
     }
     if (this.#awaitingWake && this.#matchesReply()) this.#awaitingWake = false
+    this.#matchScheduledReply()
     if (matches(history?.input) && history.progress?.kind === 'retry') {
       this.#report(history.stepCount - (history.progress === history.diagnostic ? 1 : 0), history.progress)
     } else if (matches(history?.input) && history.diagnostic?.kind === 'failure') {
@@ -230,6 +248,16 @@ export class AntigravityTurn {
     this.diagnostic(diagnostic)
     this.#diagnosticStep = step
     return true
+  }
+
+  // 日志和 ACP 谁先到都必须等另一边确认。只读步骤库缺失时，在线计划仍由 ACP 工具持有。
+  #matchScheduledReply() {
+    if (this.#scheduledReply == null && this.tasks.some(task => task.scheduled)
+      && this.#history.stepCount > this.#resumedAfter && this.#matchesReply()) {
+      this.#scheduledReply = this.#history.stepCount
+      clearTimeout(this.#silent)
+      this.#waiting = false
+    }
   }
 
   #matchesReply() {
@@ -266,10 +294,11 @@ export class AntigravityTurn {
     this.#verify.unref()
   }
 
-  #openTools() {
+  #openTools(ignoreSchedules = false) {
     // 守护计划不会随 prompt 一起退出。仍需真正的 end_turn，不能用正文核对提前放行。
     for (const tool of this.#tools.values()) {
       if (settled.has(tool.status) || tool.job?.result) continue
+      if (ignoreSchedules && tool.job?.schedule) continue
       if (!this.#pending && tool.name === 'schedule' && tool.input?.IsDaemon === true) continue
       return true
     }

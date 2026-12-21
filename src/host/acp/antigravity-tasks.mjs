@@ -49,8 +49,9 @@ export function antigravityNotification(row, jobs, emit, { sender, text }) {
     return false
   }
   const job = jobs.get(sender)
-  // 定时通知正文来自 schedule 的 Prompt，不能按命令退出回执解析。
-  if (!job || job.result || job.schedule) return false
+  if (!job || job.result) return false
+  // 定时通知的发送者能确认唤醒。正文由计划指定，不能按命令退出回执解析。
+  if (job.schedule) return true
   if (job.kind === 'child') {
     jobs.set(sender, { ...job, wake: row.step_index })
     return true
@@ -66,7 +67,7 @@ export function antigravityTasks(jobs, runningSchedules) {
   const tasks = []
   for (const { kind, id, command, result, schedule } of jobs.values()) {
     if (schedule && runningSchedules && !runningSchedules.has(id)) continue
-    if (!result) tasks.push({ kind, id, command, canStop: false })
+    if (!result) tasks.push({ kind, id, command, canStop: false, ...(schedule && { scheduled: true }) })
   }
   return tasks
 }

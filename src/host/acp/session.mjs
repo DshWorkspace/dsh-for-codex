@@ -67,12 +67,15 @@ export class AcpSession {
   })
   #listeners = new Set()
   #onTurnEnded
+  #onDirectoryChange
+  #scheduledRunning
 
-  constructor(info, onTurnEnded) {
+  constructor(info, onTurnEnded, onDirectoryChange) {
     this.info = acpSessionInfo(info)
     // 父级只接受 Host 核对过的目录关系，不采纳 ACP 会话更新的同名字段。
     if (info.parentId) this.info.parentId = info.parentId
     this.#onTurnEnded = onTurnEnded
+    this.#onDirectoryChange = onDirectoryChange
   }
 
   get running() {
@@ -92,6 +95,11 @@ export class AcpSession {
   get hasQueue() { return Boolean(this.#native?.queue.length) || this.#queue.items.length > 0 }
 
   get revision() { return this.#revision }
+
+  /** 只改变对外显示。写入检查、投递回执和连接回收仍使用在途轮次及原生占用。 */
+  get catalogInfo() {
+    return this.#scheduledRunning == null ? this.info : { ...this.info, running: this.#scheduledRunning }
+  }
 
   /** 计划可能在原生回放替换日志后才恢复。只保留根轮次能确认的最终结论。 */
   scheduledResult(requestId) {
@@ -118,6 +126,7 @@ export class AcpSession {
     this.#grokMetrics = undefined
     this.nativeInputs?.clear()
     this.#observedTasks = undefined
+    this.#scheduledRunning = undefined
     this.#configOptions = []
     this.#commands = undefined
     this.#status = 'opening'
@@ -138,7 +147,7 @@ export class AcpSession {
     const agyProgress = this.#status === 'running' && (this.transport ? agy?.progress : this.#transcript?.progress)
     return {
       ...(agyProgress && { agyProgress }),
-      info: this.info, status: this.#status, revision: this.#revision, log: this.#preview ?? this.#log,
+      info: this.catalogInfo, status: this.#status, revision: this.#revision, log: this.#preview ?? this.#log,
       ...(this.#preview && { historyWasPartial: true }),
       ...(this.#agyCalls && { agyCalls: this.#agyCalls }),
       ...(grokMetrics && { grokMetrics }),
@@ -160,6 +169,21 @@ export class AcpSession {
   }
 
   #publish(anchor) {
+    // agy 的 not_fully_idle 在整个计划期间可能不变。只在显示状态切换时通知目录，
+    // 最后一个定时器撤下后仍跟随模型收尾，直至原轮次结束。
+    if (this.capabilities.antigravity) {
+      const agy = this.#running?.agy
+      const tasks = this.transport ? agy?.tasks : this.#observedTasks
+      let running
+      if (this.#status === 'running' && (this.#scheduledRunning != null || tasks?.some(task => task.scheduled))) {
+        const progress = this.transport ? agy?.progress : this.#transcript?.progress
+        running = progress?.kind !== 'scheduled'
+      }
+      if (running !== this.#scheduledRunning) {
+        this.#scheduledRunning = running
+        this.#onDirectoryChange?.()
+      }
+    }
     this.#revision++
     for (const listener of this.#listeners) listener(anchor)
   }

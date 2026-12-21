@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
+import protobuf from 'protobufjs'
 import { acpRequests } from './support/acp-agent.mjs'
-import { input, step } from './support/acp-history.mjs'
+import { background, input, notification, sessionId, step } from './support/acp-history.mjs'
 import { acpAgentPresets, hubParent } from '../src/shared/acp-presets.js'
 import { acpAgentMetadata, readAcpAgents } from '../src/host/acp-configuration.mjs'
 import { createAcpRuntime } from '../src/host/acp/routes.mjs'
@@ -156,6 +157,38 @@ test('Web 目录与历史不启动 ACP，首发按实际工作区登记，目录
   assert.equal(f.launches.length, 1)
   view.close()
   second.close()
+})
+
+test('只有定时器占用时 Web 目录显示空闲，原生摘要未变化的唤醒也会通知其他页面', { timeout: 4000 }, async t => {
+  const f = await fixture(t)
+  f.add(sessionId)
+  f.db.exec('UPDATE conversation_summaries SET not_fully_idle=1, step_count=4')
+  const logs = join(f.home, 'brain', sessionId, '.system_generated', 'logs')
+  await mkdir(logs, { recursive: true })
+  const file = join(logs, 'transcript_full.jsonl')
+  await writeFile(file, input(0, 'start') + step(1, 'PLANNER_RESPONSE', undefined, {
+    tool_calls: [{ name: 'schedule', args: { DurationSeconds: 30 } }],
+  }) + background(2) + step(3, 'PLANNER_RESPONSE', 'registered'))
+  using db = new DatabaseSync(join(f.home, 'conversations', sessionId + '.db'))
+  db.exec('CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB)')
+  db.prepare('INSERT INTO steps VALUES (2, 132, 2, ?)').run(protobuf.Writer.create().uint32(10).fork()
+    .uint32(8).uint64(1700000002).ldelim().finish())
+  const list = async () => (await f.json('sessions', { agentId: 'fixture', web: '1' })).sessions[0]
+  assert.equal((await list()).running, true)
+  const read = await f.watch(sessionId, 'fixture', t.signal, false, f.cwd)
+  await read(row => row.agyProgress?.kind === 'scheduled')
+  assert.equal((await list()).running, false)
+  const catalog = await f.fetch('watch', { agentId: 'fixture', catalog: 1 }, { signal: t.signal })
+  const reader = catalog.body.getReader()
+  t.after(() => reader.cancel())
+  await appendFile(file, notification(4, sessionId + '/task-2', 'wake'))
+  await read(row => row.info.running)
+  assert.equal((await reader.read()).done, false)
+  assert.equal((await list()).running, true)
+  await appendFile(file, step(5, 'PLANNER_RESPONSE', 'checked'))
+  await read(row => row.agyProgress?.kind === 'scheduled')
+  assert.equal((await reader.read()).done, false)
+  assert.equal((await list()).running, false)
 })
 
 test('同一会话并发只启动一次，关页等待审批时保留 Hub，收尾后回收', { timeout: 18000 }, async t => {

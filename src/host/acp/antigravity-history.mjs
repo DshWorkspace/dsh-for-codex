@@ -348,7 +348,17 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
   if (diagnostic?.kind === 'failure' && diagnostic !== next.diagnostic) {
     end = replayEntry({ sessionUpdate: 'turn_completed', ...antigravityError(diagnostic.reason) }, openLog.at(-1)?.time)
   }
-  const progress = active ? diagnostic ?? (tasks.length ? { kind: 'background' } : next.waking ? { kind: 'finishing' } : undefined) : undefined
+  // not_fully_idle 也会被定时器本身置位。仅在本次模型回复确已完成时让前台显示空闲，
+  // 保留 running 让原生服务、订阅和投递继续跟随该轮。
+  let progress = active ? diagnostic : undefined
+  if (active && !progress) {
+    if (tasks.some(task => !task.scheduled)) progress = { kind: 'background' }
+    else if (tasks.length) {
+      if (!next.waking && !next.awaitingReply && measurements.get(next.stepCount - 1)?.answer?.trim()
+        && !(summary?.step_count === next.stepCount && summary.status === 'CASCADE_RUN_STATUS_RUNNING')
+        && !antigravityPendingStep(home, sessionId)) progress = { kind: 'scheduled' }
+    } else if (next.waking) progress = { kind: 'finishing' }
+  }
   const ending = !active && end
   if (next === previous && measurements === next.measurements && next.status === status && jobs === next.jobs && parentId === next.toolLabels?.parentId
     && isDeepStrictEqual(tasks, next.tasks) && isDeepStrictEqual(progress, next.progress)

@@ -572,6 +572,41 @@ for (const summaryOnly of [false, true]) {
   })
 }
 
+for (const attached of [true, false]) {
+  test(`agy ${attached ? 'ACP' : '终端'}定时等待期间会话和侧栏空闲，切走后继续跟随唤醒和结束`, async t => {
+    const caps = { ...capabilities, antigravity: true }
+    const { source, aggregate, emit, watches } = await fixture(t, !attached, caps)
+    const { sessions } = aggregate
+    const view = sessions.retain(displayId, { source: 'mainView' })
+    const row = () => sessions.list.getSnapshot().byId[displayId]
+    const log = [update('user_message_chunk', '工作', true), update('agent_message_chunk', '已登记')]
+    const task = { kind: 'task', id: 'timer', command: 'schedule 30s', canStop: false, scheduled: true }
+    const active = { capabilities: caps, acpManagement: { attached, tasks: [task] } }
+    const waiting = { ...active, agyProgress: { kind: 'scheduled' } }
+    await emit(log, 'running', waiting)
+    const { session, eventSource } = await view.ready
+    const last = () => eventSource.getSnapshot().entries.at(-1).event.type
+    assert.equal(session.getSnapshot().running, false)
+    assert.equal(row().running, false)
+    assert.equal(session.getSnapshot().acpManagement.tasks[0].id, 'timer')
+    assert.equal(last(), 'turn/end')
+    const recent = sessions.retain(displayId, { source: 'recentViews' })
+    view.release()
+    assert.equal(watches[0].aborted, false)
+    await emit([], 'running', { ...active, baseRevision: 1, from: 2, removed: ['agyProgress'] }, 'delta')
+    assert.equal(session.getSnapshot().running, true)
+    assert.equal(row().running, true)
+    assert.notEqual(last(), 'turn/end')
+    await emit([update('agent_message_chunk', '已复查')], 'running', { ...waiting, baseRevision: 2, from: 2 }, 'delta')
+    assert.equal(row().running, false)
+    assert.equal(watches[0].aborted, false)
+    await emit([...log, done('end_turn')], 'idle', { capabilities: caps, acpManagement: { attached, tasks: [] } })
+    assert.equal(row().running, false)
+    assert.equal(watches[0].aborted, true)
+    recent.release()
+  })
+}
+
 test('agy 终端在后台重连时不提前结算，切回共用订阅，最后一个视图退出即释放', async t => {
   const caps = { ...capabilities, antigravity: true }
   const { source: { sessions }, emit, watches } = await fixture(t, true, caps)

@@ -87,7 +87,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     state.update(next => {
       edit?.(next)
       // DSH 单独显示发送进度。只有 Host 已受理的轮次才能停止，追加消息仍可停止原轮次。
-      next.running = hostRunning
+      next.running = hostRunning && next.agyProgress?.kind !== 'scheduled'
       next.pendingSubmissions = [...submissions.values()].filter(item => item.accepted || item.echo.editKey).map(item => item.echo)
     })
   }
@@ -124,7 +124,8 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
       indexTurns = createAcpTurnIndex()
     }
     const turns = indexTurns(log, from, snapshot.capabilities)
-    const entries = projectEvents(log, from, status, images, turns)
+    // 临时轮尾在唤醒后可撤回。原始状态继续用于计量和新消息排队。
+    const entries = projectEvents(log, from, snapshot.agyProgress?.kind === 'scheduled' ? 'idle' : status, images, turns)
     const projected = project(snapshot, images, from, turns, entries)
     attachments = images
     plans = new Map()

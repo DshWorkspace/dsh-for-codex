@@ -391,33 +391,47 @@ function scheduled(inputArgs) {
   }) + background(2) + step(3, 'PLANNER_RESPONSE', 'registered')
 }
 
-test('agy 定时任务两次触发之间不报静默等待，最后一次唤醒后再领取队列', async t => {
+test('agy 定时任务两次触发之间显示空闲，唤醒时恢复运行，最后一次收尾后再领取队列', async t => {
   const f = await online(t)
   const { record, send, requests, history } = f
   t.mock.timers.enable({ apis: ['setTimeout'] })
   await send('start')
   await send('queued')
   record.update({ ...tool('schedule'), rawInput: cron })
-  record.update(chunk('agent', 'registered'))
   await writeFile(f.full, scheduled(cron))
   await history.read(record)
   const id = sessionId + '/task-2'
   const check = () => {
     t.mock.timers.tick(60_000)
-    assert.equal(record.snapshot.agyProgress?.kind, 'background')
+    assert.equal(record.snapshot.info.running, false)
+    assert.equal(record.snapshot.agyProgress?.kind, 'scheduled')
+    assert.equal(record.busy, true)
+    assert.equal(record.snapshot.status, 'running')
     assert.deepEqual(record.snapshot.acpManagement.tasks, [
-      { kind: 'task', id, command: 'schedule 30 * * * *', canStop: false },
+      { kind: 'task', id, command: 'schedule 30 * * * *', canStop: false, scheduled: true },
     ])
     assert.equal(requests.length, 1)
     assert.equal(ends(record).length, 0)
   }
+  assert.equal(record.snapshot.info.running, true)
+  record.update(chunk('agent', 'registered'))
+  record.updateInfo({ running: true })
   check()
-  await appendFile(f.full, notification(4, id, 'private reminder (iteration 1)') + step(5, 'PLANNER_RESPONSE', 'checked'))
-  record.update(chunk('agent', '\n\nchecked'))
+  record.update(chunk('agent', '\n'))
+  assert.equal(record.snapshot.info.running, false)
+  await appendFile(f.full, notification(4, id, 'private reminder (iteration 1)'))
+  await history.read(record)
+  assert.equal(record.snapshot.info.running, true)
+  assert.equal(record.snapshot.agyProgress, undefined)
+  assert.equal(record.snapshot.acpManagement.tasks.length, 1)
+  record.update(chunk('agent', 'checked'))
   record.update(boundary)
+  assert.equal(record.snapshot.info.running, true)
+  await appendFile(f.full, step(5, 'PLANNER_RESPONSE', 'checked'))
   await history.read(record)
   check()
   record.update({ ...complete, name: 'schedule' })
+  assert.equal(record.snapshot.info.running, true)
   assert.deepEqual(record.snapshot.acpManagement.tasks, [])
   assert.equal(requests.length, 1)
   record.update(chunk('agent', 'finished'))
@@ -446,6 +460,54 @@ test('定时任务的日志先于 ACP 工具到达也能关联，结束后旧启
   assert.equal(record.running, false)
 })
 
+test('定时唤醒时 ACP 先到的相同答复不能复用上次步骤，其他工具未结束时仍显示运行', async t => {
+  const f = await online(t)
+  const { record, send, history } = f
+  await send('start')
+  record.update({ ...tool('schedule'), rawInput: cron })
+  record.update(chunk('agent', 'registered'))
+  await writeFile(f.full, scheduled(cron))
+  await history.read(record)
+  assert.equal(record.snapshot.info.running, false)
+  record.update(chunk('agent', 'registered'))
+  assert.equal(record.snapshot.info.running, true)
+  await appendFile(f.full, notification(4, sessionId + '/task-2', 'reminder') + step(5, 'PLANNER_RESPONSE', 'registered'))
+  await history.read(record)
+  assert.equal(record.snapshot.info.running, false)
+  record.update(tool('read_file', 'read'))
+  record.update(chunk('agent', 'also done'))
+  await appendFile(f.full, step(6, 'PLANNER_RESPONSE', 'also done'))
+  await history.read(record)
+  assert.equal(record.snapshot.info.running, true)
+  assert.equal(record.snapshot.agyProgress, undefined)
+})
+
+test('并行后台命令结束并收到收尾回复后，剩余定时任务才允许前台空闲', async t => {
+  const f = await online(t)
+  const { record, send, history } = f
+  await send('start')
+  record.update({ ...tool('schedule'), rawInput: cron })
+  record.update(tool('run_command', 'build'))
+  await writeFile(f.full, input(0, 'start') + step(1, 'PLANNER_RESPONSE', undefined, {
+    tool_calls: [{ name: 'schedule', args: cron }, { name: 'run_command', args: { CommandLine: 'build' } }],
+  }) + background(2) + background(3) + step(4, 'PLANNER_RESPONSE', 'registered'))
+  record.update(chunk('agent', 'registered'))
+  await history.read(record)
+  assert.equal(record.snapshot.info.running, true)
+  assert.equal(record.snapshot.agyProgress.kind, 'background')
+  const id = sessionId + '/task-3'
+  await appendFile(f.full, notification(5, id, 'Task id "' + id + '" finished with result:\nDuration: 1s\nCommand exited with code 0.')
+    + step(6, 'PLANNER_RESPONSE', 'finished'))
+  await history.read(record)
+  assert.equal(record.snapshot.info.running, true)
+  record.update(boundary)
+  record.update(chunk('agent', 'finished'))
+  assert.equal(record.snapshot.info.running, false)
+  assert.equal(record.snapshot.acpManagement.tasks.length, 1)
+  await send('steered', 'extra', 'steer')
+  assert.equal(record.snapshot.info.running, true)
+})
+
 test('agy 定时器的启动行在退出后仍为 RUNNING，只读任务按同一步骤的实际状态撤下', async t => {
   const f = await terminal(t)
   const { record, history, transport } = f
@@ -465,10 +527,18 @@ test('agy 定时器的启动行在退出后仍为 RUNNING，只读任务按同�
   }
   assert.deepEqual(await update(2, 1700000001), [])
   assert.deepEqual(await update(2, 1700000002), [
-    { kind: 'task', id: sessionId + '/task-2', command: 'schedule 30s', canStop: false },
+    { kind: 'task', id: sessionId + '/task-2', command: 'schedule 30s', canStop: false, scheduled: true },
   ])
-  assert.equal(record.snapshot.agyProgress.kind, 'background')
+  assert.equal(record.snapshot.info.running, false)
+  assert.equal(record.snapshot.agyProgress.kind, 'scheduled')
+  await appendFile(f.full, notification(4, sessionId + '/task-2', 'private reminder'))
+  await history.read(record)
+  assert.equal(record.snapshot.info.running, true)
+  assert.equal(record.snapshot.agyProgress, undefined)
   assert.deepEqual(await update(3, 1700000002), [])
+  assert.equal(record.snapshot.status, 'running')
+  await appendFile(f.full, step(5, 'PLANNER_RESPONSE', 'done'))
+  await history.read(record)
   assert.equal(record.snapshot.status, 'idle')
 })
 
