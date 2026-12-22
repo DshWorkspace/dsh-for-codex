@@ -113,6 +113,9 @@ test('受管入口只改写嵌入聊天页，限制来源并转发 HTTP 和 WebS
   assert.equal(response.headers.get('content-security-policy'), "img-src 'self'")
   const html = await response.text()
   assert.ok(html.includes('agy') && html.length > regular.length && !html.includes('only-fragment'))
+  const panel = await fetch(root + '/_dsh/agy/panel.js')
+  assert.equal(panel.status, 200)
+  assert.match(panel.headers.get('content-type'), /javascript/)
   const post = origin => fetch(root + '/auth', { method: 'POST', headers: { origin }, body: 'fixture' })
   assert.equal((await post('https://elsewhere.example')).status, 403)
   assert.equal(await (await post(root)).text(), 'fixture')
@@ -124,6 +127,66 @@ test('受管入口只改写嵌入聊天页，限制来源并转发 HTTP 和 WebS
   life.abort()
   await closed
   await assert.rejects(fetch(root))
+})
+
+function pageGlobals(t, globals) {
+  for (const [name, value] of Object.entries(globals)) {
+    const before = Object.getOwnPropertyDescriptor(globalThis, name)
+    Object.defineProperty(globalThis, name, { configurable: true, value })
+    t.after(() => before ? Object.defineProperty(globalThis, name, before) : delete globalThis[name])
+  }
+}
+
+test('同一 agy 页面切换后按实际路由绑定内置侧栏，只接管文件和产物，解绑保留官方更新', async t => {
+  const origin = 'http://localhost:3190'
+  const parent = { postMessage() {} }
+  const frame = new EventTarget()
+  const doc = new EventTarget()
+  const route = { pathname: '/c/first' }
+  frame.__TSR_ROUTER__ = { state: { location: route } }
+  pageGlobals(t, { window: frame, parent, document: doc,
+    location: { search: '?dshParent=' + origin, pathname: route.pathname },
+    MutationObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame() {}, cancelAnimationFrame() {},
+  })
+  await import('../src/host/acp/antigravity-extension/page.js')
+  function bind(path) {
+    const port = { close() {} }
+    frame.dispatchEvent(Object.assign(new Event('message'), { origin, source: parent, ports: [port],
+      data: { type: 'dsh-agy-bind', path } }))
+    return port
+  }
+  const navigation = { delegatesToHost: true, openFile() {}, openArtifact() {}, openDiff() {}, openExternalUrl() {} }
+  const initial = { ...navigation }
+  const provider = value => ({ memoizedProps: { value: { getCache: new Map([['windowNavigationFeature', value]]) } } })
+  const target = { __reactFiber$test: { return: provider(navigation) } }
+  const activate = (type = 'click', key) => {
+    const event = Object.assign(new Event(type), { key })
+    Object.defineProperty(event, 'target', { value: target })
+    doc.dispatchEvent(event)
+  }
+  bind('/c/first')
+  route.pathname = '/c/second'
+  activate()
+  assert.deepEqual(navigation, initial)
+  assert.equal(bind('/c/first').onmessage, undefined)
+  const port = bind('/c/second')
+  activate()
+  assert.equal(navigation.openFile, undefined)
+  assert.equal(navigation.openArtifact, undefined)
+  assert.equal(navigation.openDiff, initial.openDiff)
+  assert.equal(navigation.openExternalUrl, initial.openExternalUrl)
+  const next = { ...initial }
+  target.__reactFiber$test.return.alternate = provider(next)
+  activate('keydown', 'Enter')
+  assert.equal(next.openFile, undefined)
+  assert.equal(next.openArtifact, undefined)
+  const updated = () => {}
+  next.openArtifact = updated
+  await port.onmessage({ data: { type: 'release' } })
+  activate()
+  assert.deepEqual(navigation, initial)
+  assert.deepEqual(next, { ...initial, openArtifact: updated })
 })
 
 test('已有输入时不自动拼接，回填冲突不改变新稿，手动恢复收到确认后才移出待核对', () => {
@@ -245,11 +308,7 @@ test('主输入框保留中文及换行，忽略输入法确认、其他编辑�
     requestAnimationFrame: fn => setImmediate(fn), cancelAnimationFrame: clearImmediate }
   let composer
   t.after(() => composer?.close())
-  for (const [name, value] of Object.entries(globals)) {
-    const before = Object.getOwnPropertyDescriptor(globalThis, name)
-    Object.defineProperty(globalThis, name, { configurable: true, value })
-    t.after(() => before ? Object.defineProperty(globalThis, name, before) : delete globalThis[name])
-  }
+  pageGlobals(t, globals)
   const messages = []
   let active = true
   composer = observeComposer(() => active, (type, text) => messages.push([type, text]))

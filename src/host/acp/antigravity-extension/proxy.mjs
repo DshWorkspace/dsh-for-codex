@@ -4,7 +4,7 @@ import { pipeline } from 'node:stream'
 import { readFileSync } from 'node:fs'
 
 // 扩展随独立服务装入。上游只能是服务自己启动的这个 Hub，浏览器不能选择转发地址。
-const assets = new Map(['page.js', 'composer.js'].map(file => [
+const assets = new Map(['page.js', 'composer.js', 'panel.js'].map(file => [
   '/_dsh/agy/' + file, readFileSync(new URL(file, import.meta.url)),
 ]))
 const script = '<script type="module" src="/_dsh/agy/page.js"></script>'

@@ -1,4 +1,11 @@
 import { observeComposer } from './composer.js'
+import { bindFilePanel } from './panel.js'
+
+// 扩展布局使用内存路由。OpenConversation 切换后，浏览器地址仍是首次加载的会话。
+// 与官方 GetUrl、OnDidChangeUrl 使用同一条路径，普通浏览器路由沿用页面地址。
+function currentPath() {
+  return window.__TSR_ROUTER__?.state?.location?.pathname ?? location.pathname
+}
 
 // 只有创建本页的 DSH 父窗口可以交付通道。每次侧栏切换都重新绑定，旧端口不能操作下一个输入框。
 const host = new URLSearchParams(location.search).get('dshParent')
@@ -10,11 +17,12 @@ if (parent !== window && address && address.origin === host && /^https?:$/.test(
     if (event.source !== parent || event.origin !== host || event.data?.type !== 'dsh-agy-bind') return
     const port = event.ports[0]
     const { path } = event.data
-    if (!port || path !== location.pathname) return
+    if (!port || path !== currentPath()) return
     release?.()
-    const active = () => release === close && path === location.pathname
+    const active = () => release === close && path === currentPath()
     const send = (type, text) => { if (active()) port.postMessage({ type, text }) }
     release = close
+    const releasePanel = bindFilePanel(active)
     const composer = observeComposer(active, send)
     port.onmessage = async ({ data }) => {
       if (data?.type === 'release') return close()
@@ -27,6 +35,7 @@ if (parent !== window && address && address.origin === host && /^https?:$/.test(
       if (release !== close) return
       release = undefined
       port.close()
+      releasePanel()
       composer.close()
     }
   })
