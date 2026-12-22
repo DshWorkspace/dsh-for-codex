@@ -132,7 +132,9 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
       turn.callsFrom = Math.min(turn.callsFrom ?? Infinity, call.index)
       pendingTurns.set(turn.id, turn)
     }
-    update([index + row.family, row.weight])
+    const slot = index + row.family
+    // 套餐和权重与暂估一致时，只更新校准用的快照，不重发调用。
+    if (!call.weekly || call.weekly[0] !== slot || call.weekly[1] !== row.weight) update([slot, row.weight])
     // 后续调用可能仍在本轮，撤回时必须指向原响应，且不能恢复已回退的轮次。
     if (fallback) return () => { if (turns.includes(turn)) update() }
   }
@@ -530,6 +532,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
             if (images) lineStart = end + 1
           }
         }
+        weeklyReader?.estimatePending()
       }
       // 每种记录只标记自己影响的字段。上下文用量变动时无需遍历旧轮次或序列化其元数据。
       const changes = {}

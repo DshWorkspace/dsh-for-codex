@@ -15,12 +15,21 @@ function matches(usage, last) {
     && usage.totalTokens - usage.outputTokens === last.input_tokens && usage.cacheReadTokens === last.cached_input_tokens
 }
 
-/** 日志里的套餐随 token_count 上报。只有前台传入 owner，能暂估缺少快照的压缩响应。
- * 此时 emit 可返回撤回函数，下一次上报套餐时核实。后台始终把缺失快照视为采样中断。 */
+function modelWeight(model, tokens) {
+  const price = prices.get(model)
+  return { family: model === sol ? 1 : 0, weight: price && tokens * price / 1e6 }
+}
+
+/** 日志里的套餐随 token_count 上报。只有前台传入 owner，能借用上次套餐并通过 emit 返回的函数撤回。
+ * 后台校准只消费已配对的快照，缺失快照仍会中断采样。 */
 export function createWeeklyReader(emit, isWsl = wsl) {
   let account, resume, turn, completed, pending, lastTotal, lastQuota
   const revocations = []
   const contexts = new Map()
+
+  function previousQuota({ owner, time }) {
+    if (owner && lastQuota?.time <= time && (lastQuota.reset == null || lastQuota.reset * 1000 > time)) return lastQuota
+  }
 
   function snapshot(value, timestamp) {
     const response = pending
@@ -55,10 +64,10 @@ export function createWeeklyReader(emit, isWsl = wsl) {
     const effort = context?.effort
     // 压缩后 last 是重估的上下文。此时只取快照里的套餐和窗口，用量始终取响应本身。
     const confirmed = known && (same || compacted)
-    // 只有实际收到空额度的 token_count 才能暂估。下一次响应或中止导致配对中断时不能补算。
-    const fallback = owner && compacted && value.type === 'token_count' && limits == null && lastQuota?.time <= time
-      && (lastQuota.reset == null || lastQuota.reset * 1000 > time) ? lastQuota : undefined
+    // 快照到达后，只有明确缺少额度的压缩响应还可以保留暂估。
+    const fallback = compacted && value.type === 'token_count' && limits == null ? previousQuota(response) : undefined
     if ((!confirmed && !fallback) || !usage || !id || !Number.isFinite(time)) {
+      response.revoke?.()
       completed = turn = undefined
       emit({ account, time, id })
       return
@@ -75,15 +84,17 @@ export function createWeeklyReader(emit, isWsl = wsl) {
       turn.last = { id: turnId, model, effort, input }
     } else if (turn) turn.last = undefined
     completed = undefined
-    const price = prices.get(model)
+    const pricing = modelWeight(model, tokens)
+    if (!(pricing.weight > 0)) response.revoke?.()
     const revoke = emit({ account, time, id, plan, used: window?.used_percent, reset: window?.resets_at,
-      family: model === sol ? 1 : 0, weight: price && tokens * price / 1e6 }, owner, fallback)
+      ...pricing }, owner, fallback)
     if (fallback && typeof revoke === 'function') revocations.push(revoke)
   }
 
-  return function consume({ type, payload: value, timestamp }, owner) {
+  function consume({ type, payload: value, timestamp }, owner) {
     if (!value) return
     if (type === 'session_meta') {
+      pending?.revoke?.()
       completed = turn = pending = lastTotal = lastQuota = undefined
       revocations.length = 0
       contexts.clear()
@@ -108,6 +119,13 @@ export function createWeeklyReader(emit, isWsl = wsl) {
         completed = turn = undefined
         return
       }
+      if (pending && (value.type === 'task_complete' || value.type === 'turn_complete')
+        && (!value.turn_id || value.turn_id === pending.turnId)) {
+        // 轮次结束后不再暂估，仍允许迟到的真实快照与原响应配对。
+        pending.revoke?.()
+        pending.revoke = undefined
+        pending.ended = true
+      }
       if (!resume) return
       if (value.type === 'task_started') {
         if (turn) completed = undefined
@@ -120,4 +138,16 @@ export function createWeeklyReader(emit, isWsl = wsl) {
       }
     }
   }
+
+  // 工具可能执行数分钟才写入 token_count。只暂估本批末尾仍在等待的响应，
+  // 不提前推进续聊状态。快照确认时按真实套餐和续聊修正覆盖同一次调用。
+  consume.estimatePending = () => {
+    if (!pending?.usage || pending.revoke || pending.ended) return
+    const fallback = previousQuota(pending)
+    if (!fallback) return
+    const { model, turnId, usage, owner } = pending
+    const pricing = modelWeight(model || contexts.get(turnId)?.model, equivalentTokens(usage))
+    if (pricing.weight > 0) pending.revoke = emit(pricing, owner, fallback)
+  }
+  return consume
 }

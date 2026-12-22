@@ -143,6 +143,72 @@ test('只有明确分支的首轮差额可扣除，普通会话、后续缺口�
   }
 })
 
+test('工具等待期间本轮和会话合计持续包含最新调用，迟到的套餐快照只校正该调用', async t => {
+  const file = join(await directory(t), 'thread.jsonl')
+  const plans = new Map([['pro', [1]], ['prolite', [2]]])
+  const reader = createRolloutFacts(file, t.signal, 'thread', null, false, () => plans)
+  const usage = tokens(125000)
+  const pending = response('two', astra, usage, 't', 1000)
+  pending.payload.turn_token_usage = pending.payload.thread_token_usage = tokens(250000)
+  const rows = [meta(), start('t'), response('one', astra, usage), snapshot(10, usage),
+    record('response_item', { type: 'function_call', name: 'wait', call_id: 'tool' }), pending]
+  await writeFile(file, lines(...rows))
+  const initial = await reader.read()
+  const calls = new Map(Object.entries(initial.turnModelCalls))
+  const waiting = applyUsageFrame(undefined, initial, calls)
+  assert.equal(waiting.byTurn.get('t').weekly, 2)
+  assert.equal(weeklyTotal(waiting, initial.tokenUsage), 2)
+  assert.equal(await reader.read({ changesOnly: true }), null)
+
+  const points = []
+  const consume = createWeeklyReader(row => points.push(row))
+  for (const row of rows) consume(row)
+  assert.equal(points.length, 1)
+  const actual = snapshot(1, usage, 'prolite')
+  actual.timestamp = new Date(now + 152000).toISOString()
+  await appendFile(file, lines(record('response_item', { type: 'function_call_output', call_id: 'tool' }, 152000), actual))
+  const patch = await reader.read({ changesOnly: true })
+  assert.deepEqual(patch.turnModelCalls.t.map(call => call.index), [1])
+  calls.set('t', [calls.get('t')[0], ...patch.turnModelCalls.t])
+  const confirmed = applyUsageFrame(waiting, patch, calls)
+  assert.equal(confirmed.byTurn.get('t').weekly, 3)
+  assert.equal(weeklyTotal(confirmed, initial.tokenUsage), 3)
+  consume(actual)
+  assert.deepEqual(points.map(p => p.plan), ['pro', 'prolite'])
+})
+
+test('普通响应只在等待快照时暂估，配对失败或轮次终止后撤回原调用', async t => {
+  const file = join(await directory(t), 'thread.jsonl')
+  const usage = tokens(125000)
+  for (const end of [snapshot(10, tokens(123)), event('token_count', { rate_limits: null }),
+    event('turn_aborted'), event('task_complete', { turn_id: 't' }), response('next', astra, usage)]) {
+    await writeFile(file, lines(meta(), start('t'), snapshot(10, usage), response('one', astra, usage)))
+    const reader = createRolloutFacts(file, t.signal, 'thread', null, false, () => new Map([['pro', [1]]]))
+    assert.deepEqual((await reader.read()).turnModelCalls.t[0].weekly, [0, 1])
+    await appendFile(file, lines(end))
+    const patch = await reader.read({ changesOnly: true })
+    assert.equal(patch.turnModelCalls.t[0].index, 0)
+    assert.equal(patch.turnModelCalls.t[0].weekly, undefined)
+    if (end.type === 'token_usage_record') assert.deepEqual(patch.turnModelCalls.t[1].weekly, [0, 1])
+    if (end.payload.type === 'task_complete') {
+      await appendFile(file, lines(snapshot(10, usage)))
+      assert.deepEqual((await reader.read()).turnModelCalls.t[0].weekly, [0, 1])
+    }
+  }
+})
+
+test('等待快照不能沿用过期窗口，也不能为未知模型补算', async t => {
+  const file = join(await directory(t), 'thread.jsonl')
+  const usage = tokens(125000)
+  const before = snapshot(38, usage)
+  before.payload.rate_limits.primary.resets_at = Math.ceil(now / 1000) + 1
+  for (const call of [response('expired', astra, usage, 't', 2000), response('other', 'unknown', usage)]) {
+    await writeFile(file, lines(meta(), start('t'), before, call))
+    const reader = createRolloutFacts(file, t.signal, 'thread', null, false, () => new Map([['pro', [1]]]))
+    assert.equal((await reader.read()).turnModelCalls.t[0].weekly, undefined)
+  }
+})
+
 test('生成摘要没上报额度时立即按之前的套餐估算，后续确认同档则保留，校准仍断段', async t => {
   const file = join(await directory(t), 'thread.jsonl')
   const usage = tokens(125000)
