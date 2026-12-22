@@ -9,6 +9,12 @@ export function isMobilePredictionDevice(win = globalThis.window, nav = globalTh
   return Boolean(win?.matchMedia?.('(pointer: coarse)')?.matches)
 }
 
+/** 与 DSH 原生 InputState 契约对齐：空闲编辑态 phase 为 'plain'，文本在 draft，附件在 attachmentIds。 */
+export function isInputStateEmpty(inputState) {
+  if (!inputState) return false
+  return inputState.phase === 'plain' && !inputState.draft && !(inputState.attachmentIds?.length > 0)
+}
+
 /** 仅允许已加载、空闲、未压缩且无待办交互的 Codex 持久主会话展示或触发实时预测。 */
 export function isPredictionEligible({
   enabled, sessionState, planActive, queuedCount, pendingInteractions, modelSelection, inputState, goalActive,
@@ -22,7 +28,7 @@ export function isPredictionEligible({
   if (planActive || sessionState.planChanging || goalActive) return false
   if (queuedCount > 0 || pendingInteractions > 0) return false
   if (modelSelection?.provider && modelSelection.provider !== 'openai') return false
-  if (inputState && (inputState.phase !== 'idle' || inputState.hasText || inputState.attachments?.length > 0)) return false
+  if (inputState && !isInputStateEmpty(inputState)) return false
   return true
 }
 
@@ -70,15 +76,20 @@ export function createSessionPredictionTracker({
       return
     }
 
-    if (sessionState.running && sessionState.live?.activeTurnId) {
-      sawRunning = true
-      clear()
+    if (!seenOpen && sessionState.openState === 'open') {
+      seenOpen = true
+      if (sessionState.running && sessionState.live?.activeTurnId) {
+        sawRunning = true
+        clear()
+        return
+      }
+      baselineTurnId = sessionState.live?.lastTurnId
       return
     }
 
-    if (!seenOpen && sessionState.openState === 'open') {
-      seenOpen = true
-      baselineTurnId = sessionState.live?.lastTurnId
+    if (sessionState.running && sessionState.live?.activeTurnId) {
+      sawRunning = true
+      clear()
       return
     }
 

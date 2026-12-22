@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { transformSync } from 'esbuild'
 import {
-  bindPredictionKeyboard, createSessionPredictionTracker, isMobilePredictionDevice, isPredictionEligible,
+  bindPredictionKeyboard, createSessionPredictionTracker, isInputStateEmpty, isMobilePredictionDevice, isPredictionEligible,
 } from '../src/client/native-dsh/composer-predictions-state.js'
 
 function baseContext(overrides = {}) {
@@ -34,7 +34,7 @@ function baseContext(overrides = {}) {
     queuedCount: 0,
     pendingInteractions: 0,
     modelSelection: { provider: 'openai', model: 'gpt-6.3-astra' },
-    inputState: { phase: 'idle', hasText: false, attachments: [] },
+    inputState: { phase: 'plain', draft: '', attachmentIds: [] },
     goalActive: false,
     ...overrides,
   }
@@ -48,8 +48,20 @@ test('isPredictionEligible 严格排除冷会话、历史模式、已压缩、�
   assert.equal(isPredictionEligible(baseContext({ pendingInteractions: 1 })), false)
   assert.equal(isPredictionEligible(baseContext({ goalActive: true })), false)
   assert.equal(isPredictionEligible(baseContext({ modelSelection: { provider: 'anthropic' } })), false)
-  assert.equal(isPredictionEligible(baseContext({ inputState: { phase: 'idle', hasText: true, attachments: [] } })), false)
-  assert.equal(isPredictionEligible(baseContext({ inputState: { phase: 'idle', hasText: false, attachments: ['a1'] } })), false)
+  assert.equal(isInputStateEmpty({ phase: 'plain', draft: '', attachmentIds: [] }), true)
+  assert.equal(isInputStateEmpty({ phase: 'idle', draft: '', attachmentIds: [] }), false)
+  assert.equal(isInputStateEmpty({ phase: 'sending', draft: '', attachmentIds: [] }), false)
+  assert.equal(isInputStateEmpty({ phase: 'submitting', draft: '', attachmentIds: [] }), false)
+  assert.equal(isInputStateEmpty({ phase: 'adjudicating', draft: '', attachmentIds: [] }), false)
+  assert.equal(isInputStateEmpty({ phase: 'claimed', draft: '', attachmentIds: [] }), false)
+  assert.equal(isInputStateEmpty({ phase: 'plain', draft: 'hello', attachmentIds: [] }), false)
+  assert.equal(isInputStateEmpty({ phase: 'plain', draft: '', attachmentIds: ['a1'] }), false)
+  assert.equal(isInputStateEmpty(undefined), false)
+
+  assert.equal(isPredictionEligible(baseContext({ inputState: { phase: 'idle', draft: '', attachmentIds: [] } })), false)
+  assert.equal(isPredictionEligible(baseContext({ inputState: { phase: 'sending', draft: '', attachmentIds: [] } })), false)
+  assert.equal(isPredictionEligible(baseContext({ inputState: { phase: 'plain', draft: 'hi', attachmentIds: [] } })), false)
+  assert.equal(isPredictionEligible(baseContext({ inputState: { phase: 'plain', draft: '', attachmentIds: ['a1'] } })), false)
 
   const ctx = baseContext()
   assert.equal(isPredictionEligible({ ...ctx, sessionState: { ...ctx.sessionState, subagent: { address: {} } } }), false)
@@ -114,7 +126,7 @@ test('打开历史会话与冷会话不触发预测，实时新轮次完成后�
   // 4. 用户开始输入 -> 立即清除预测。
   current = baseContext({
     sessionState: current.sessionState,
-    inputState: { phase: 'idle', hasText: true, attachments: [] },
+    inputState: { phase: 'plain', draft: 'a', attachmentIds: [] },
   })
   tracker.evaluate(withLatest(current))
   assert.equal(tracker.getActive(), null)
@@ -155,6 +167,54 @@ test('打开历史会话与冷会话不触发预测，实时新轮次完成后�
   tracker.evaluate(withLatest(current))
   assert.equal(calls.length, 2)
   assert.equal(observed.at(-1), null)
+})
+
+test('打开时已在运行中的会话在当前轮次完成后正常触发预测', async () => {
+  const calls = []
+  let current = baseContext({
+    sessionState: {
+      ...baseContext().sessionState,
+      running: true,
+      live: {
+        ...baseContext().sessionState.live,
+        status: { type: 'active' },
+        lastTurnStatus: 'inProgress',
+        lastTurnId: 'turn-live',
+        activeTurnId: 'turn-live',
+      },
+    },
+  })
+  const withLatest = value => ({ ...value, readLatest: () => current })
+  const tracker = createSessionPredictionTracker({
+    threadId: 'thread-live',
+    requestPrediction: async params => {
+      calls.push(params)
+      return { suggestion: '继续核对结果' }
+    },
+    onChange: () => {},
+  })
+
+  tracker.evaluate(withLatest(current))
+  assert.equal(calls.length, 0)
+
+  current = baseContext({
+    sessionState: {
+      ...current.sessionState,
+      running: false,
+      live: {
+        ...current.sessionState.live,
+        status: { type: 'idle' },
+        lastTurnStatus: 'completed',
+        lastTurnId: 'turn-live',
+        lastTurnHasAssistant: true,
+        activeTurnId: undefined,
+      },
+    },
+  })
+  tracker.evaluate(withLatest(current))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [{ threadId: 'thread-live', expectedTurnId: 'turn-live' }])
+  assert.deepEqual(tracker.getActive(), { text: '继续核对结果', turnId: 'turn-live' })
 })
 
 function fakeRoot() {
@@ -341,7 +401,7 @@ test('installComposerPredictions 注册设置开关并按预测状态动态挂�
     }
   }
   const sessionStore = makeStore(baseContext().sessionState)
-  const inputState = makeStore({ phase: 'idle', hasText: false, attachments: [] })
+  const inputState = makeStore({ phase: 'plain', draft: '', attachmentIds: [] })
   const drafts = []
   const root = fakeRoot()
   const input = {
@@ -409,6 +469,23 @@ test('installComposerPredictions 注册设置开关并按预测状态动态挂�
   assert.equal(tab.defaultPrevented, true)
   assert.deepEqual(drafts, ['下一步跑构建'])
   assert.equal(registered.has('conversation.input.placeholder:codex-composer-predictions:codex:t1'), false)
+
+  // 输入非空或阶段非 plain 时不拦截 Tab。
+  sessionStore.set({
+    ...sessionStore.getSnapshot(),
+    running: true,
+    live: { ...sessionStore.getSnapshot().live, status: { type: 'active' }, lastTurnStatus: 'inProgress', lastTurnId: 'turn-3', activeTurnId: 'turn-3' },
+  })
+  sessionStore.set({
+    ...sessionStore.getSnapshot(),
+    running: false,
+    live: { ...sessionStore.getSnapshot().live, status: { type: 'idle' }, lastTurnStatus: 'completed', lastTurnId: 'turn-3', activeTurnId: undefined, lastTurnHasAssistant: true },
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.ok(registered.has('conversation.input.placeholder:codex-composer-predictions:codex:t1'))
+  inputState.set({ phase: 'plain', draft: 'x', attachmentIds: [] })
+  assert.equal(registered.has('conversation.input.placeholder:codex-composer-predictions:codex:t1'), false)
+  assert.equal(root.dispatch('keydown', { key: 'Tab' }).defaultPrevented, false)
 
   for (const stop of [...bindingCleanups, ...cleanups]) stop()
 })

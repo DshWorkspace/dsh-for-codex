@@ -6,7 +6,7 @@ import { defaultPredictionSettings, predictionSettingsEndpoint } from '../../sha
 import { requestComposerPrediction, writeCodexCapability } from '../api.js'
 import { codexSettingsItem, createCodexPreference } from './codex-settings.jsx'
 import {
-  bindPredictionKeyboard, createSessionPredictionTracker, isMobilePredictionDevice, isPredictionEligible,
+  bindPredictionKeyboard, createSessionPredictionTracker, isInputStateEmpty, isMobilePredictionDevice, isPredictionEligible,
 } from './composer-predictions-state.js'
 import css from './composer-predictions.module.css'
 
@@ -191,10 +191,7 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
           const unbindKeys = bindPredictionKeyboard({
             editor: input?.editor,
             getPrediction: () => tracker.getActive(),
-            isInputEmpty: () => {
-              const state = input?.state?.getSnapshot()
-              return Boolean(state && state.phase === 'idle' && !state.hasText && !(state.attachments?.length > 0))
-            },
+            isInputEmpty: () => isInputStateEmpty(input?.state?.getSnapshot()),
             accept: text => {
               tracker.dismiss()
               input?.actions?.setDraft(text)
