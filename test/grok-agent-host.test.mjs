@@ -177,6 +177,114 @@ test('原生空草稿没有观察者时释放明细流，再次打开保留身�
   assert.equal(requests.filter(req => req.method === 'AttachSession').length, 2)
 })
 
+async function runningGrok(t, call) {
+  const record = new AcpSession({ sessionId: id, cwd }, () => {})
+  const peer = {
+    call,
+    async *watch(method, params, signal) {
+      if (method === 'AttachSession') {
+        yield { conversationState: {} }
+        yield { turnStarted: { turnId: 'running' } }
+      }
+      await once(signal, 'abort')
+    },
+  }
+  await record.open({ signal: t.signal, ready: { agentHost: true },
+    attach: session => attachGrok(session, peer, t.signal, 'web', async () => {}, session.nativeInputs) })
+  return record
+}
+
+test('Grok 插话绑定当前运行，保留图片且重试只送一次，排队回执遵循原生结果', async t => {
+  const sent = []
+  const record = await runningGrok(t, async (method, params) => {
+    if (method === 'ListQueuedTurns') return {}
+    assert.equal(method, 'SendAction')
+    sent.push(params)
+    if (sent.length === 1) return { turnId: 'running', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_STEERED' }
+    if (sent.length === 2) return { turnId: 'next', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_QUEUE' }
+    if (sent.length === 3) return { turnId: 'other', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_STEERED' }
+    return { turnId: 'other', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_INTERRUPTED' }
+  })
+  const blocks = [{ type: 'text', text: '补充' }, { type: 'image', mimeType: 'image/png', data: 'YWJj' }]
+  await Promise.all([record.prompt('one', blocks, 'steer'), record.prompt('one', blocks, 'steer')])
+  assert.equal(sent.length, 1)
+  const { injectionId, expectedRunId, userContext } = sent[0].action.injectContextAction
+  assert.equal(injectionId, 'one')
+  assert.equal(expectedRunId, 'running')
+  assert.equal(userContext.userMessage.messageId, 'one')
+  assert.equal(userContext.userMessage.text, '补充')
+  assert.equal(userContext.userMessage.selectedContext.selectedImages[0].data, 'YWJj')
+  assert.equal(sent[0].delivery, undefined)
+  assert.equal(sent[0].clientInstanceId, 'web')
+  assert.equal(record.nativeSession.pending, undefined)
+  await record.prompt('two', blocks, 'steer')
+  assert.deepEqual(record.nativeSession.pending, { turnId: 'next', requestId: 'two' })
+  await assert.rejects(record.prompt('three', blocks, 'steer'), { status: 409 })
+  await assert.rejects(record.prompt('four', blocks, 'steer'), { status: 409 })
+  assert.equal(sent.length, 4)
+  assert.equal(record.snapshot.log.some(entry => entry.kind === 'steer'), false)
+})
+
+test('Grok 转插话保留原生上下文，明确拒绝时恢复队列，回执不明时不自动重发', async t => {
+  const userMessage = { text: '终端输入', messageId: 'input', selectedContext: { extraContext: ['引用正文'] } }
+  const row = { turnId: 'queued', action: { userMessageAction: { userMessage } } }
+  let revision = 1, attempts = 0
+  const record = await runningGrok(t, async (method, params) => {
+    if (method === 'ListQueuedTurns') return { turns: [structuredClone(row)], queueRevision: revision }
+    if (method === 'HoldQueuedTurn') {
+      assert.equal(params.turnId, row.turnId)
+      row.held = params.held
+      revision++
+      return { applied: true }
+    }
+    assert.equal(method, 'SendAction')
+    assert.equal(row.held, true)
+    assert.equal(params.replaceQueuedTurnId, undefined)
+    assert.equal(params.delivery, undefined)
+    assert.deepEqual(params.action.injectContextAction, {
+      injectionId: 'input', expectedRunId: 'running', userContext: { userMessage },
+    })
+    if (++attempts === 1) throw Object.assign(new Error('rejected'), { code: 'failed_precondition' })
+    throw new Error('lost reply')
+  })
+  await record.nativeSession.refreshQueue()
+  const steer = () => record.changeQueue(record.snapshot.queue[0].itemId, { kind: 'steer' })
+  await assert.rejects(steer(), /rejected/)
+  assert.equal(row.held, false)
+  assert.equal(record.snapshot.queue[0].itemId, '["queued",3]')
+  await assert.rejects(steer(), /核对/)
+  assert.equal(row.held, true)
+  await assert.rejects(steer(), /暂停/)
+  assert.equal(attempts, 2)
+})
+
+test('Grok 转插话期间终端改写待发项，不能投递旧正文或删除新正文', async t => {
+  const userMessage = { text: '旧正文', messageId: 'input' }
+  const row = { turnId: 'queued', action: { userMessageAction: { userMessage } } }
+  let revision = 1
+  const sent = []
+  const record = await runningGrok(t, async (method, params) => {
+    if (method === 'ListQueuedTurns') return { turns: [structuredClone(row)], queueRevision: revision }
+    if (method === 'HoldQueuedTurn') {
+      if (revision === 1) userMessage.text = '新正文'
+      row.held = params.held
+      revision++
+      return { applied: true }
+    }
+    sent.push(method)
+    userMessage.text = '再次修改'
+    return { turnId: 'running', deliveredAs: 'AGENT_HOST_SEND_DELIVERY_STEERED' }
+  })
+  await record.nativeSession.refreshQueue()
+  const steer = () => record.changeQueue(record.snapshot.queue[0].itemId, { kind: 'steer' })
+  await assert.rejects(steer(), /队列已变化/)
+  assert.deepEqual(sent, [])
+  assert.equal(record.snapshot.queue[0].content[0].text, '新正文')
+  await assert.rejects(steer(), /已接收消息/)
+  assert.deepEqual(sent, ['SendAction'])
+  assert.equal(record.snapshot.queue[0].content[0].text, '再次修改')
+})
+
 test('Grok 只释放明确拒绝的提交附件，断线后仍保护未确认的投递', async t => {
   const record = new AcpSession({ sessionId: id, cwd }, () => {})
   let code = 'invalid_argument'

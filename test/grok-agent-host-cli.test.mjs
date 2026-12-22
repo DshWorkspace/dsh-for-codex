@@ -33,6 +33,7 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     const clients = []
     const writeFileCall = path => ({ name: 'Write', arguments: JSON.stringify({ path, contents: 'accepted' }) })
     let nextCall = writeFileCall(file)
+    let pauseReply
     let searches = 0
     const server = createServer(async (req, res) => {
       if (req.method === 'GET') return res.end(JSON.stringify({ data: [{ id: 'local-probe', object: 'model' }] }))
@@ -48,6 +49,7 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
         const choice = { index: 0, delta: delta ?? {}, finish_reason: delta ? null : tool ? 'tool_calls' : 'stop' }
         res.write('data: ' + JSON.stringify({ id: 'mock', model: 'local-probe', object: 'chat.completion.chunk',
           created: Math.floor(Date.now() / 1000), choices: [choice] }) + '\n\n')
+        if (delta?.content === 'native' && pauseReply) await pauseReply.promise
         await delay(45)
       }
       res.write('data: ' + JSON.stringify({ id: 'mock', model: 'local-probe', object: 'chat.completion.chunk', choices: [],
@@ -103,6 +105,8 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     await first.action({ action: 'config', sessionId, configId: 'mode', value: 'plan' })
     await first.action(prompt(sessionId, randomUUID(), 'follow-up'))
     const queued = await original(state => state.queue.length > 0)
+    // 等待审批时原生插话会退回排队。保留原排队身份，重连后也只能投递一次。
+    await first.action({ action: 'queue', sessionId, itemId: queued.queue[0].itemId, change: { kind: 'steer' } })
     const service = await pid()
     first.owner.abort()
     await delay(5200)
@@ -111,6 +115,9 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     const next = await second.watch(sessionId, agentId, second.owner.signal, false, cwd)
     const resumed = await next(state => state.permissions.length > 0)
     assert.equal(resumed.permissions[0].requestId, requestId)
+    assert.equal(resumed.queue.length, 1)
+    assert.equal(resumed.queue[0].turnId, queued.queue[0].turnId)
+    assert.ok(!resumed.queue[0].held)
     assert.equal(resumed.queue[0].requestId, queued.queue[0].requestId)
     await second.action(submitted)
     await second.action({ action: 'permission', sessionId, requestId, optionId: 'allow' })
@@ -168,6 +175,37 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     assert.equal(submittedDraft.blank, false)
     assert.equal(submittedDraft.firstPromptId, firstId)
 
+    // 暂停流式正文，确保两个入口都在同一个运行中的轮次内投递，再放行模型。
+    const direct = { ...prompt(draft.sessionId, randomUUID(), 'direct steer'), mode: 'steer' }
+    const queuedSteer = prompt(draft.sessionId, randomUUID(), 'queued steer')
+    pauseReply = Promise.withResolvers()
+    try {
+      await third.action(prompt(draft.sessionId, randomUUID(), 'keep working'))
+      await restored(state => state.log.at(-1)?.update?.content?.text === 'native')
+      await third.action(direct)
+      await third.action(queuedSteer)
+      const pending = await restored(state => state.queue.some(row => row.requestId === queuedSteer.requestId))
+      await third.action({ action: 'queue', sessionId: draft.sessionId,
+        itemId: pending.queue[0].itemId, change: { kind: 'steer' } })
+    } finally {
+      pauseReply.resolve()
+      pauseReply = undefined
+    }
+    function checkSteers({ log, queue }) {
+      const inputs = log.filter(entry => entry.kind === 'prompt' || entry.kind === 'steer')
+      assert.deepEqual(inputs.map(entry => entry.kind), ['prompt', 'prompt', 'steer', 'steer'])
+      assert.deepEqual(inputs.slice(2).map(entry => entry.requestId), [direct.requestId, queuedSteer.requestId])
+      assert.ok(inputs[1].nativeTurn)
+      assert.ok(inputs.slice(2).every(entry => entry.nativeTurn === inputs[1].nativeTurn))
+      assert.deepEqual(log.filter(entry => entry.kind === 'done').map(entry => entry.stopReason), ['end_turn', 'end_turn'])
+      assert.equal(queue.length, 0)
+    }
+    const completed = await restored(state => state.status === 'idle' && state.log.filter(item => item.kind === 'done').length >= 2)
+    checkSteers(completed)
+    const hasAnchors = state => state.log.filter(item => item.kind === 'prompt' && item.before).length === 2
+    const anchored = hasAnchors(completed) ? completed : await restored(hasAnchors)
+    const rewind = acpHistoryTurns(anchored.log)[1].rewind
+
     // 每次写一个新文件，避免复用旧工具调用或同一文件已授予的权限。
     const { session } = await third.action({ action: 'new', cwd })
     const observe = await third.watch(session.sessionId, agentId, third.owner.signal, false, cwd)
@@ -205,6 +243,10 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     assert.equal(searches, 0)
     await stop()
     const fourth = await open()
+    const replay = await fourth.watch(draft.sessionId, agentId, fourth.owner.signal, false, cwd)
+    const reopened = await replay(state => state.status === 'idle')
+    checkSteers(reopened)
+    assert.deepEqual(acpHistoryTurns(reopened.log)[1].rewind, rewind)
     const playback = await fourth.watch(web.sessionId, agentId, fourth.owner.signal, false, cwd)
     const history = await playback(state => state.status === 'idle')
     const call = history.log.find(item => item.update?.toolCallId === approval.toolCall.toolCallId)

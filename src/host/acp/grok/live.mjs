@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 import { AcpHostError } from '../errors.mjs'
 import { grokHistory, loadReadContents } from './history.mjs'
 import { userEntry, stepEntry, turnOutcome } from './projection.mjs'
@@ -71,8 +72,10 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
   const stream = peer.watch('AttachSession', { sessionId, clientInstanceId }, signal)
   const live = { signal, children: new Map(), peer, sessionId, clientInstanceId, queue: [], interactions: [], tasks: [],
     get turnId() { return turnId }, close: () => controller.abort(), send, cancel, changeQueue, refreshQueue }
-  let turnId, turnUsage, startedAt, settledId, observedInput
-  let queueRequest = 0
+  let turnId, turnUsage, startedAt, settledId, observedInput, turnSteers
+  let queueRequest = 0, appliedQueueRequest = 0
+  let queuedTurns = []
+  const promoting = new Set()
   let historyRevision
   let work = []
   function updateTasks() {
@@ -94,18 +97,85 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
   async function refreshQueue() {
     const seq = ++queueRequest
     const result = await peer.call('ListQueuedTurns', params, signal)
-    if (seq === queueRequest && !signal.aborted) {
+    // 订阅也会触发刷新。只丢弃晚于新版快照返回的旧响应，不能让未完成的请求挡住暂停后的核对。
+    if (seq > appliedQueueRequest && !signal.aborted) {
+      appliedQueueRequest = seq
+      // 原生消息还包含附件和引用正文。转插话时直接使用它，不把这些额外字段暴露给网页。
+      queuedTurns = result.turns ?? []
       live.queue = queueRows(result, submitted)
       if (live.pending && live.queue.some(item => item.turnId === live.pending.turnId)) live.pending = undefined
       record.nativeChanged()
     }
   }
+  function checkTurn(expected) {
+    if (!expected || turnId !== expected) throw new AcpHostError('当前轮次已结束或变更，插话未送达。', 409)
+  }
+  // delivery=NOW 会停止当前轮次。插话必须单独绑定运行 ID，不能同时指定 delivery 或替换队列项。
+  async function inject(userMessage, expectedRunId) {
+    const injectionId = userMessage.messageId || randomUUID()
+    const userContext = { userMessage: { ...userMessage, messageId: injectionId } }
+    const result = await peer.call('SendAction', { sessionId, clientInstanceId,
+      action: { injectContextAction: { injectionId, expectedRunId, userContext } } })
+    if (result.deliveredAs === 'AGENT_HOST_SEND_DELIVERY_STEERED' && result.turnId === expectedRunId) return result
+    // 审批等待或恰好换轮时，Grok 可能已将同一消息排到下一轮，不能重发。
+    if (result.deliveredAs === 'AGENT_HOST_SEND_DELIVERY_QUEUE' && result.turnId && result.turnId !== expectedRunId) return result
+    throw new AcpHostError('Grok 未确认插话，请核对原会话和队列。', 409)
+  }
+  async function steerQueued(target, expected) {
+    const queued = () => queuedTurns.find(item => item.turnId === target.turnId)
+    const original = queued()
+    if (original.held) throw new AcpHostError('此消息已暂停，请先核对 Grok 队列。', 409)
+    checkTurn(expected)
+    const unchanged = item => item?.held && isDeepStrictEqual(item.action, original.action)
+    // 先暂停原项，避免核对期间自动出队。只有确认未投递才恢复，断线或回执不明时不擅自重发。
+    const { applied } = await peer.call('HoldQueuedTurn', { ...target, held: true })
+    if (!applied) throw new AcpHostError('此消息已离开 Grok 队列。', 409)
+    let attempted = false, result
+    try {
+      await refreshQueue()
+      signal.throwIfAborted()
+      checkTurn(expected)
+      if (!unchanged(queued())) throw new AcpHostError('Grok 队列已变化，请重新核对。', 409)
+      attempted = true
+      result = await inject(original.action.userMessageAction.userMessage, expected)
+    } catch (error) {
+      if (attempted && !rejectedActions.has(error.code)) {
+        throw new AcpHostError('插话结果未知，原消息仅临时暂停，请核对会话和队列。', 409)
+      }
+      await peer.call('HoldQueuedTurn', { ...target, held: false })
+      throw error
+    }
+    async function finish() {
+      await refreshQueue()
+      const current = queued()
+      if (!current) return true
+      if (!unchanged(current)) return false
+      if (result.deliveredAs === 'AGENT_HOST_SEND_DELIVERY_STEERED') {
+        return (await peer.call('CancelQueuedTurn', target)).cancelled
+      }
+      // 未能插入本轮时，撤掉 Grok 新排的副本，保留原项的位置及配置。
+      if (result.turnId !== target.turnId) {
+        const copy = queuedTurns.find(item => item.turnId === result.turnId)
+        if (!isDeepStrictEqual(copy?.action, original.action)) return false
+        const removed = await peer.call('CancelQueuedTurn', { sessionId, turnId: result.turnId })
+        if (!removed.cancelled) return false
+      }
+      return (await peer.call('HoldQueuedTurn', { ...target, held: false })).applied
+    }
+    // 插话已被接收。清理失败与投递失败的恢复方式不同，不能让用户再次提交。
+    if (!await finish().catch(() => false)) {
+      throw new AcpHostError('Grok 已接收消息，但未确认队列清理结果，请核对队列。', 409)
+    }
+  }
   async function changeQueue(itemId, change) {
+    const expected = turnId
     await verify()
     await refreshQueue()
+    signal.throwIfAborted()
     const row = live.queue.find(item => item.itemId === itemId)
     if (!row) throw new AcpHostError('Grok 队列已变化，请重新核对。', 409)
     const target = { sessionId, turnId: row.turnId }
+    if (promoting.has(row.turnId)) throw new AcpHostError('此消息正在转为插话。', 409)
     if (change?.kind === 'hold' || change?.kind === 'release') {
       await peer.call('HoldQueuedTurn', { ...target, held: change.kind === 'hold' })
     } else if (change?.kind === 'move') {
@@ -126,25 +196,28 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
       await peer.call('EditQueuedTurn', { ...target, userMessage: { text } })
       submitted.delete(row.requestId)
     } else if (change?.kind === 'steer') {
-      const userMessage = message(row, live.mode)
-      await peer.call('SendAction', { sessionId, clientInstanceId, replaceQueuedTurnId: row.turnId, delivery: 2,
-        action: { userMessageAction: { userMessage } } })
+      promoting.add(row.turnId)
+      try {
+        return await steerQueued(target, expected)
+      } finally {
+        promoting.delete(row.turnId)
+        await refreshQueue().catch(() => {})
+      }
     } else throw new AcpHostError('Grok 不支持该队列操作。', 409)
     await refreshQueue()
   }
   async function send(entry, steer) {
     const expected = turnId
-    if (steer && !expected) throw new AcpHostError('当前轮次已结束，插话未送达。', 409)
     await verify()
     signal.throwIfAborted()
-    if (steer && turnId !== expected) throw new AcpHostError('当前轮次已经变更。', 409)
+    if (steer) checkTurn(expected)
     const userMessage = message(entry, live.mode)
     const { requestId, content } = entry
     // 以原生回显作为聊天的唯一来源。回显可能先于 SendAction 的接收回执。
     submitted.set(requestId, content)
     let result
     try {
-      result = await peer.call('SendAction', { sessionId, clientInstanceId, delivery: steer ? 2 : 1,
+      result = steer ? await inject(userMessage, expected) : await peer.call('SendAction', { sessionId, clientInstanceId, delivery: 1,
         action: { userMessageAction: { userMessage } } })
     } catch (error) {
       if (rejectedActions.has(error.code) && observedInput !== requestId
@@ -152,7 +225,8 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
       throw error
     }
     if (!result.turnId && !result.deliveredAs) throw new AcpHostError('Grok 未确认投递，请核对原会话。', 409)
-    if (result.turnId && requestId !== observedInput && result.turnId !== settledId && !steer) {
+    if (result.turnId && requestId !== observedInput && result.turnId !== settledId
+      && result.deliveredAs !== 'AGENT_HOST_SEND_DELIVERY_STEERED') {
       live.pending = { turnId: result.turnId, requestId }
     }
     void refreshQueue().catch(() => {})
@@ -168,6 +242,7 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
     const time = Number(event.recordedAtMs) || Date.now()
     if (turnStarted) {
       turnId = turnStarted.turnId
+      turnSteers = 0
       startedAt = Number(event.recordedAtMs) || undefined
       turnUsage = undefined
       record.update({ sessionUpdate: 'state_update', state: 'running' })
@@ -186,6 +261,7 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
       const entry = user ? userEntry(user, time, submitted.get(user.messageId)) : stepEntry(update, time)
       if (entry) {
         if (user) {
+          if (user.turnSteer) turnSteers++
           observedInput = user.messageId
           if (live.pending?.requestId === observedInput) live.pending = undefined
           entry.nativeTurn = turnId
@@ -218,11 +294,11 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
       const outcome = turnOutcome(turnSettled.outcome, turnSettled.stopReason === 'AGENT_HOST_TURN_STOP_REASON_MAX_STEPS_REACHED')
       record.update({ sessionUpdate: 'state_update', state: 'idle', ...outcome,
         ...(end >= startedAt && { durationMs: end - startedAt }) })
-      // 回退锚点只在落盘时生成。只读取这一轮，避免每次回答都为长对话重新请求全部页面。
+      // Grok 为每条插话另存一个历史条目。回退锚点属于本轮首条输入，不能取最后一条插话。
       const { checkpoint } = await peer.call('ReadSession', params, signal)
       const saved = checkpoint?.conversationState
-      if (saved?.turns?.length && saved.lastRun?.runId === settledId) {
-        const [head] = await grokHistory(peer, sessionId, { turns: saved.turns.slice(-1) }, submitted, signal)
+      if (saved?.turns?.length > turnSteers && saved.lastRun?.runId === settledId) {
+        const [head] = await grokHistory(peer, sessionId, { turns: saved.turns.slice(-1 - turnSteers) }, submitted, signal)
         if (!signal.aborted && head?.before) record.nativeAnchor(head)
       }
     }
