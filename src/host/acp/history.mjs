@@ -587,7 +587,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     // 写操作和 Hub 打开都先同步登记，再跨异步边界。只读观察者不占用写入权。
     writing: id => {
       const record = records.get(id)
-      return writing.has(id) || Boolean(record && (users.has(record) || closing.has(record)
+      return Boolean(record && (writing.has(record) || users.has(record) || closing.has(record)
         || record.transport || record.busy || record.hasQueue))
     } }
 }

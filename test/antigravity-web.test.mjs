@@ -8,12 +8,14 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import protobuf from 'protobufjs'
-import { acpRequests } from './support/acp-agent.mjs'
+import { Context } from '@deepseek-ai/cordis'
+import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local'
+import { acpRequests, fixtureAgent, prompt } from './support/acp-agent.mjs'
 import { background, input, notification, sessionId, step } from './support/acp-history.mjs'
 import { acpAgentPresets, hubParent } from '../src/shared/acp-presets.js'
 import { acpAgentMetadata, readAcpAgents } from '../src/host/acp-configuration.mjs'
 import { createAcpRuntime } from '../src/host/acp/routes.mjs'
-import { installAntigravityBridge } from '../src/client/native-acp/antigravity-bridge.js'
+import { installAntigravityBridge, openAntigravityFrame } from '../src/client/native-acp/antigravity-bridge.js'
 import { acpSourcesChanged } from '../src/client/native-acp/settings-state.js'
 
 const preset = acpAgentPresets.find(agent => agent.id === 'antigravity')
@@ -63,6 +65,20 @@ test('宿主只接受当前 iframe 与回环来源的扩展消息，不能调用
   assert.equal(replies.length, 3)
 })
 
+test('Hub 仅在目标会话确实被占用时回到只读历史，其他冲突显示原始错误', async t => {
+  const document = globalThis.document
+  globalThis.document = { baseURI: 'http://localhost/' }
+  t.after(() => { globalThis.document = document })
+  const reasons = []
+  const callbacks = { failed: message => reasons.push(message), occupied: () => reasons.push('只读') }
+  const conflicts = [{ error: '旧配置尚未释放' }, { error: '另一端正在处理', code: 'antigravity/occupied' }]
+  t.mock.method(globalThis, 'fetch', () => Response.json(conflicts.shift(), { status: 409 }))
+  for (let i = 0; i < 2; i++) {
+    await openAntigravityFrame({}, { id: 'fixture' }, { sessionId, cwd: process.cwd() }, 'light', callbacks, t.signal)
+  }
+  assert.deepEqual(reasons, ['旧配置尚未释放', '只读'])
+})
+
 async function fixture(t) {
   await mkdir('.runtime', { recursive: true })
   const root = await mkdtemp(join(process.cwd(), '.runtime/agy-web-'))
@@ -78,6 +94,12 @@ async function fixture(t) {
   const config = { ...preset, id: 'fixture', env: { HOME: root } }
   const runtime = createAcpRuntime([config], owner.signal, {
     spawn(options) {
+      if (options.argv[1] === 'acp') {
+        const ctx = new Context()
+        t.after(() => ctx.fiber.dispose())
+        const { command, args, env } = fixtureAgent(join(root, 'agent.jsonl'), 'antigravity').configuration
+        return new LocalSubprocessRuntime(ctx).spawn({ ...options, argv: [command, ...args], env: { ...options.env, ...env } })
+      }
       assert.equal(options.argv[1], '--hub')
       const port = options.argv.find(arg => arg.startsWith('--hub-port=')).split('=')[1]
       const stdout = new PassThrough()
@@ -113,6 +135,49 @@ async function fixture(t) {
   }
   return { ...requests, post, open, db, launches, runtime, config, add, cwd, home }
 }
+
+test('从 ACP 切到 Web UI 时保留原审批，允许其他会话和草稿立即打开，审批结束后原会话可重连', { timeout: 8000 }, async t => {
+  const f = await fixture(t)
+  const { cwd, config, runtime } = f
+  runtime.setAgents([{ ...config, connection: 'acp' }])
+  const { session } = await f.action({ action: 'new', cwd })
+  const id = session.sessionId
+  f.add(id)
+  f.add('other')
+  const read = await f.watch(id, config.id, t.signal, false, cwd)
+  await f.action({ ...prompt(id, 'before-switch', 'approval'), cwd })
+  const { permissions: [pending] } = await read(row => row.permissions.length > 0)
+
+  const draft = 'web-new-' + randomUUID()
+  runtime.setAgents([{ ...config, env: { ...config.env, USER: 'another' } }])
+  const switching = await f.post(draft)
+  assert.equal(switching.status, 409)
+  assert.match((await switching.json()).error, /上一次配置/)
+
+  runtime.setAgents([config])
+  const view = await f.open(draft)
+  // 旧 ACP 进程看不到 Hub 刚写入的目录。没有正文时，观察也不能触发旧 ACP 的 session/load。
+  const list = await f.json('sessions', { agentId: config.id, web: '1' })
+  assert.ok(list.sessions.some(row => row.sessionId === 'other'))
+  const history = await f.watch('other', config.id, t.signal, false, cwd)
+  const snapshot = await history(row => row.status !== 'opening')
+  assert.equal(snapshot.status, 'idle')
+  const other = await f.open('other')
+  const busy = await f.post(id)
+  assert.equal(busy.status, 409)
+  assert.equal((await busy.json()).code, 'antigravity/occupied')
+  assert.equal(f.launches.length, 2)
+  await f.action({ action: 'permission', sessionId: id, requestId: pending.requestId })
+  await read(row => row.log.some(entry => entry.kind === 'done' && entry.stopReason === 'cancelled'))
+  assert.equal(runtime.workspace(config.id, 'other'), cwd)
+  const resumed = await f.open(id)
+  const again = await f.open('other')
+  assert.equal(again.view, other.view)
+  again.close()
+  view.close()
+  other.close()
+  resumed.close()
+})
 
 test('Web 目录与历史不启动 ACP，首发按实际工作区登记，目录不泄露启动地址', async t => {
   const f = await fixture(t)

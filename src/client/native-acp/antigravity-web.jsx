@@ -14,6 +14,7 @@ const labels = {
     failed: 'Cannot reach Antigravity Web UI. Check sign-in and the local agy version, or switch to ACP in ACP Agents.' },
 }
 const HeaderOnly = createContext(false)
+const Reconnect = createContext(null)
 
 function HubFrame({ scope, visit, t, busy }) {
   const frame = useRef(null)
@@ -39,11 +40,10 @@ function HubFrame({ scope, visit, t, busy }) {
     const navigation = scope.uiWorkspace
     const selected = () => !owner.signal.aborted && navigation.selection.getSnapshot().sessionId === visit.id
     const timer = setTimeout(() => failed(), 60000)
-    function failed(message, status) {
+    function failed(message) {
       if (!selected()) return
       owner.abort()
-      if (status === 409) busy(visit.id)
-      else setError(message || t('failed'))
+      setError(message || t('failed'))
     }
     function select(id) {
       if (!selected()) return
@@ -53,6 +53,9 @@ function HubFrame({ scope, visit, t, busy }) {
     const theme = scope.get('theme')?.getTheme().active.colorScheme ?? 'light'
     const callbacks = {
       failed,
+      occupied() {
+        if (selected()) busy(visit.id)
+      },
       ready() { clearTimeout(timer); setLoading(false) },
       adopt(info) {
         if (!selected()) return
@@ -104,11 +107,10 @@ function Main({ scope, combined, t, children }) {
     return null
   }
   if (!visit) return children
-  if (blocked) return <>
+  if (blocked) return <Reconnect.Provider value={() => setBlocked(undefined)}>
     <ReadOnly scope={scope} id={blocked} reason={t('occupied')} />
-    <Button size="sm" variant="toolbar" onClick={() => setBlocked(undefined)}>{t('retry')}</Button>
     {children}
-  </>
+  </Reconnect.Provider>
   return <div className={conversation.root} data-antigravity-session={sessionId}>
     <HeaderOnly.Provider value={true}>{children}</HeaderOnly.Provider>
     <HubFrame key={source.sessionId(visit.info.sessionId)} {...{ scope, visit, t }} busy={setBlocked} />
@@ -145,6 +147,13 @@ export function installAntigravityWeb(ctx, combined, agents) {
       },
     }), { optionalInject: true })
     if (!agents.some(source => source.web)) return
+    const right = 'conversation.input.right'
+    scope.slots.inject(right, () => scope.slots.register({
+      name: right, id: 'antigravity-reconnect', locale,
+    }, function ReconnectButton({ t }) {
+      const retry = useContext(Reconnect)
+      return retry && <Button size="sm" variant="outline" onClick={retry}>{t('retry')}</Button>
+    }))
     adaptSlot(scope, 'main', entry => entry.options.key === 'conversation', (inject, Native) => ({
       inject, component: props => <Main {...{ scope, combined, t }}><Native {...props} /></Main>,
     }), { optionalInject: true })

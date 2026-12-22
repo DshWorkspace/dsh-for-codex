@@ -1,8 +1,9 @@
 /** 仅 Host 明确构造的错误可直接返回给网页。 */
 export class AcpHostError extends Error {
-  constructor(message, status = 502) {
+  constructor(message, status = 502, code) {
     super(message)
     this.status = status
+    if (code) this.code = code
   }
 }
 

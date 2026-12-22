@@ -12,7 +12,7 @@ import { webConversation } from './antigravity-web.mjs'
 import { AcpHostError } from './errors.mjs'
 
 const unavailable = () => new AcpHostError('Antigravity Web UI 启动失败，请检查 agy 是否支持 --hub 及本机登录。', 503)
-const occupied = () => new AcpHostError('此会话正由其他入口使用。请在原入口处理，结束后再打开。', 409)
+const occupied = () => new AcpHostError('此会话正由其他入口使用。请在原入口处理，结束后再打开。', 409, 'antigravity/occupied')
 const encoder = new TextEncoder()
 
 // --hub-port=0 在 agy 中表示固定的 4400，不能用来隔离同时打开的会话。

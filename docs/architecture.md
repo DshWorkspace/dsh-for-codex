@@ -84,6 +84,8 @@ Grok Agent Host 的 `turnSettled.stopReason` 和历史每轮的 `Run.interruptRe
 
 独立服务按需启动 `agy --hub`。本机目录从只读的 `conversation_summaries.db` 取得根会话，沿用父子关系、历史订阅和输入检索。打开本地聊天不会为其执行 `agy acp`。远程和后台写入按需启动 ACP，使用 `--process-per-session` 避免在交接后复用旧轮次。Hub 与 ACP 共享占用检查。待审批时最后一页离开可能释放 agy 的文件锁，服务继续保留进程和写入权，等原生摘要、步骤与历史确认空闲再回收。
 
+只将连接方式从 ACP 改为 Web UI 时，目录立即改读本机摘要。旧 ACP 保留原任务和审批，Hub 可以打开其他会话。旧连接退出时保留已核对的会话目录。若启动命令、参数、环境或 MCP 配置也有变化，仍须等待旧连接释放。打开 Hub 时，仅带 `antigravity/occupied` 的冲突进入只读历史，其他失败在聊天区显示原始原因和重试入口。
+
 官方 iframe 使用 DSH Browser 的沙箱和样式。主面板持有 iframe，DSH 会话作用域保留标题栏。浏览器只从当前窗口和目标 origin 接收扩展消息。首发前草稿沿用临时会话 ID，收到正式 ID 后先让 Host 核对工作目录和原生归属，再交接导航。首启引导跳回首页时通过官方窗口消息重新打开原会话。宿主不模拟键鼠发送，不自动回答，不直接调用内部 Language Server。该窗口消息接口来自已测试版本的官方扩展，变更时需重新验证。
 
 ### ACP 来源

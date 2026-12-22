@@ -12,7 +12,7 @@ import { AcpHostError, publicAcpError } from './errors.mjs'
 import { openAcpTransport } from './transport.mjs'
 import { antigravityHome } from './antigravity-history.mjs'
 import { createAntigravityHubs } from './antigravity-hub.mjs'
-import { openAntigravityWeb } from './antigravity-web.mjs'
+import { openAntigravityWeb, webConversations } from './antigravity-web.mjs'
 
 import { watchAntigravitySubagents } from './antigravity-subagents.mjs'
 import { sessionStream, watchAcpDirectory } from './session-stream.mjs'
@@ -87,9 +87,15 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) 
   function reconcileTransport() {
     // 等待已开始的原生写入准备和所有已提交轮次，包括其中尚未处理的审批。
     if (outdated() && !busy()) {
-      const { transport } = current
+      const { transport, enablingWeb } = current
       current = undefined
       transport.close(new AcpHostError(startup ? 'ACP Agent 启动配置已更新。' : '此 ACP Agent 已停用。', 503))
+      if (transport.attach || transport.antigravityHome || startup?.connection === 'agent-host') {
+        // 切到同一会话库的 Web UI 时，已核对的 Hub 会话仍可访问。新连接接替目录监听。
+        if (!enablingWeb) discovered.clear()
+        for (const record of records.values()) record.created = false
+        if (enablingWeb) directoryChanged()
+      }
     }
     if (!configuration && !current && pendingWrites === 0 && !hubs.active(source?.id)) remove()
     changes.dispatchEvent(new Event('change'))
@@ -108,6 +114,13 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) 
     }
     quota.configure(source?.brand || (current?.quota && !outdated()) ? startup : undefined)
     if (outdated()) for (const record of records.values()) record.pauseQueue()
+    if (current?.transport.antigravityHome && !current.startup.connection) {
+      // 旧进程只保留已接收的操作。目录和历史立即按 Web 模式读取，避免旧 ACP 缓存漏掉新会话，
+      // 或在正文尚未落盘时为观察者发起 session/load。切回 ACP 时恢复原目录。
+      const { transport } = current
+      current.enablingWeb = isDeepStrictEqual({ ...current.startup, connection: 'web-ui' }, startup)
+      transport.catalog = current.enablingWeb ? cwd => webConversations(transport.antigravityHome, cwd) : undefined
+    }
     reconcileTransport()
   }
 
@@ -185,10 +198,6 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) 
         session.disconnect(transport.signal.reason, retired)
         // 不支持主动关闭的来源只在连接断开后才有机会回收已加载的正文。
         history.releaseWhenIdle(session)
-      }
-      if (retired && (transport.attach || transport.antigravityHome || startup?.connection === 'agent-host')) {
-        discovered.clear()
-        for (const record of records.values()) record.created = false
       }
       if (!retired) reconcileTransport()
     }, { once: true })
@@ -309,7 +318,10 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) 
     get home() { return current?.transport.antigravityHome ?? (startup && antigravityHome(startup)) },
     openHub(id, cwd, signal) {
       if (!startup) return hubs.resume(source?.id, id, cwd, signal)
-      if (outdated()) throw new AcpHostError('来源仍在处理上一次配置的任务。', 409)
+      // Hub 独立启动。旧 ACP 收尾期间，由占用表保护具体会话。
+      if (outdated() && !current.enablingWeb) {
+        throw new AcpHostError('来源仍在处理上一次配置的任务。请等原任务结束后重新连接。', 409)
+      }
       return hubs.open(configuration, id, cwd, signal)
     },
     hubChanged() {
@@ -387,7 +399,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
           return await operation(request, signal, verifiedFiles)
         } catch (error) {
           const failure = publicAcpError(error)
-          return json({ error: failure.message }, failure.status)
+          return json({ error: failure.message, code: failure.code }, failure.status)
         }
       },
     }

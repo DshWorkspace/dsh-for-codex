@@ -84,7 +84,9 @@ export async function openAntigravityFrame(frame, source, info, theme, callbacks
   })
   if (!response.ok) {
     const failure = await response.json().catch(() => null)
-    return callbacks.failed(failure?.error, response.status)
+    // 配置切换也会返回 409。只有当前目标的占用冲突才允许回到只读历史。
+    if (failure?.code === 'antigravity/occupied') return callbacks.occupied()
+    return callbacks.failed(failure?.error)
   }
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
   let line = ''
@@ -115,7 +117,7 @@ export async function openAntigravityFrame(frame, source, info, theme, callbacks
         current = id
         callbacks.adopt(session)
       } catch (error) {
-        if (!signal.aborted && pending === id) callbacks.failed(error.message, error.status)
+        if (!signal.aborted && pending === id) callbacks.failed(error.message)
       } finally {
         if (pending === id) pending = undefined
       }

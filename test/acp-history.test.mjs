@@ -115,6 +115,7 @@ test('agy 历史使用首个原生请求的首 Token 和最后一次回复的完
 test('agy 整会话分叉不把本机步骤号当作分支锚点，终端占用时不写入', async t => {
   const f = await terminal(t, method => {
     assert.equal(method, 'session/fork')
+    assert.equal(f.history.writing(sessionId), true, '分叉尚未返回时 Hub 不能占用原会话')
     return { sessionId: 'branch' }
   })
   const caps = await f.transport.ready
@@ -132,6 +133,7 @@ test('agy 整会话分叉不把本机步骤号当作分支锚点，终端占用�
   }
   assert.equal(f.calls.length, 0)
   assert.equal((await f.act('fork')).session.sessionId, 'branch')
+  assert.equal(f.history.writing(sessionId), false)
   assert.deepEqual(f.calls, [['session/fork', { sessionId, cwd, mcpServers: [] }]])
 })
 
