@@ -83,7 +83,7 @@ function HubFrame({ scope, visit, t, busy }) {
   }, [visit, attempt])
 
   return <div className={browser.content}>
-    {!error && <iframe ref={frame} title="Antigravity" inert={loading} hidden={loading}
+    {!error && <iframe ref={frame} aria-label="Antigravity" inert={loading} hidden={loading}
       className={loading ? undefined : browser.frame} sandbox={WEB_BROWSER_SANDBOX} referrerPolicy="no-referrer" />}
     {(error || loading) && <div role={error ? 'alert' : 'status'} className={browser.restore}>
       <span className={browser.restoreLabel}>Antigravity</span>
