@@ -15,11 +15,13 @@ import { acpHistorySupport } from '../../shared/acp-history.js'
 import { waitForRead } from '../../shared/wait-for-read.js'
 import { usingSession } from '../native-dsh/harness-controllers.js'
 import { retentionFor, retainSession } from '../native-dsh/session-retention.js'
+import { savedAntigravitySessions } from './antigravity-extension/drafts.js'
 
 /** ACP 来源使用 Agent 原生 ID，聚合控制器负责添加浏览器展示前缀。 */
 export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   const web = agent.connection === 'web-ui' && hubParent(globalThis.location)
   const infos = new Map()
+  if (web) for (const info of savedAntigravitySessions(agent.id)) infos.set(info.sessionId, info)
   const bindings = new Map()
   const retention = new Map()
   const creating = new Map()
@@ -273,6 +275,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
         if (background && status !== 'running' && status !== 'idle') return
         if (log) {
           updateHistory(log, turns)
+          if (web && (status === 'idle' || status === 'running')) record.turns = turns
           if (turns.length) state.hasPrompts = true
         }
         if (latest?.running) state.running = true
@@ -450,6 +453,24 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     id: agent.id, name: agent.name, brand: agent.brand, connection: agent.connection, kind: 'acp', sessions, workspaces, capabilities,
     web: web && {
       info: id => infos.get(id),
+      // 共享当前视图已经读取的原生轮次索引，不为核对提交打开第二条历史流。
+      observeInputs(id, receive) {
+        if (isLocalSessionId(id)) return
+        const ref = retain(id, { source: 'mainView' })
+        const record = bindings.get(id)
+        let previous, count
+        const sync = () => {
+          const { turns } = record
+          // 增量回复复用同一轮次数组。只有新输入或完整历史替换需要再次核对。
+          if (!turns || previous === turns && count === turns.length) return
+          previous = turns
+          count = turns.length
+          receive(turns, id)
+        }
+        const stop = ref.binding.eventSource.subscribe(sync)
+        sync()
+        return () => { stop(); ref.release() }
+      },
       changed(rows) {
         let changed = false
         for (const { cascadeId, summary } of rows) {

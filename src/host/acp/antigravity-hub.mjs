@@ -10,6 +10,7 @@ import { antigravityPaths, readAntigravityHistory, sessionSummary, terminalOwnsS
 import { antigravityPendingStep } from './antigravity-outcome.mjs'
 import { runningSummary } from './antigravity-subagents.mjs'
 import { webConversation } from './antigravity-web.mjs'
+import { serveAntigravityExtension } from './antigravity-extension/proxy.mjs'
 import { AcpHostError } from './errors.mjs'
 
 const unavailable = () => new AcpHostError('Antigravity Web UI 启动失败，请检查 agy 是否支持 --hub 及本机登录。', 503)
@@ -127,10 +128,11 @@ export function createAntigravityHubs(subprocess, owner, acpBusy, changed) {
       }
       changed(hub)
     }, { once: true })
-    hub.ready = launch(subprocess, config, paths, cwd, lifetime).catch(() => {
-      lifetime.abort()
-      throw unavailable()
-    })
+    hub.ready = launch(subprocess, config, paths, cwd, lifetime)
+      .then(url => serveAntigravityExtension(url, lifetime.signal)).catch(() => {
+        lifetime.abort()
+        throw unavailable()
+      })
     return hub
   }
 

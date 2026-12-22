@@ -1,0 +1,290 @@
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import { test } from 'node:test'
+import { WebSocket, WebSocketServer } from 'ws'
+import { createAntigravityDrafts } from '../src/client/native-acp/antigravity-extension/drafts.js'
+import { serveAntigravityExtension } from '../src/host/acp/antigravity-extension/proxy.mjs'
+
+const cwd = '/测试'
+const blank = { cwd, sessionId: 'web-new-00000000-1111-2222-3333-444444444444' }
+const formal = { cwd, sessionId: 'first' }
+const turns = (...rows) => rows.map((text, index) => ({ userId: String(index * 3), content: [{ type: 'text', text }] }))
+
+function fixture() {
+  const data = new Map()
+  const storage = {
+    get length() { return data.size },
+    key: i => [...data.keys()][i],
+    getItem: key => data.get(key) ?? null,
+    setItem: (key, value) => data.set(key, value),
+    removeItem: key => data.delete(key),
+  }
+  return (info = formal, agent = 'agy', profile = 'a') => createAntigravityDrafts(agent, info, profile, storage)
+}
+
+test('草稿随工作区和来源恢复，首发交接前后断联都不会拿空历史清掉文本', () => {
+  const open = fixture()
+  const text = '保持中文\n\n与换行 📝'
+  const drafts = open(blank)
+  drafts.edit(text)
+  assert.equal(open(blank).current.text, text)
+  for (const other of [open(), open({ ...blank, cwd: '/other' }), open(blank, 'other'), open(blank, 'agy', 'b')]) {
+    assert.equal(other.current, undefined)
+  }
+  drafts.submit(text + '!')
+  assert.equal(open(blank).current, undefined)
+  assert.equal(open(blank).pending[0].text, text + '!')
+  drafts.adopt(formal)
+  assert.equal(open(blank).pending.length, 0)
+  const back = open()
+  back.history([])
+  assert.equal(back.pending[0].text, text + '!')
+  back.history(turns(text + '!'))
+  assert.equal(open().pending.length, 0)
+})
+
+test('旧消息不能确认新发送，同文连续发送逐次核对，迟到的历史只释放已送达副本', () => {
+  const open = fixture()
+  const drafts = open()
+  drafts.history(turns('同文'))
+  drafts.submit('同文')
+  drafts.submit('同文')
+  drafts.edit('下一条')
+  const back = open()
+  back.history(turns('同文'))
+  assert.equal(back.pending.length, 2)
+  back.history(turns('同文', '同文'))
+  assert.equal(open().pending.length, 1)
+  const again = open()
+  again.history(turns('同文', '同文'))
+  assert.equal(again.pending.length, 1)
+  again.history(turns('同文', '同文', '同文'))
+  assert.equal(open().pending.length, 0)
+  assert.equal(open().current.text, '下一条')
+  again.edit('')
+  assert.equal(open().current, undefined)
+})
+
+test('同一会话两个页面并发编辑不互相清除，回填失败后仍能取回和手动丢弃', () => {
+  const open = fixture()
+  const a = open(), b = open()
+  a.history([])
+  a.edit('a')
+  b.edit('b')
+  a.submit('a')
+  a.history(turns('a'))
+  assert.equal(open().current.text, 'b')
+  b.history(turns('a'))
+  b.submit('b')
+  const back = open()
+  back.edit('c')
+  assert.equal(back.pending[0].text, 'b')
+  back.discard(back.pending[0])
+  assert.equal(open().pending.length, 0)
+  assert.equal(open().current.text, 'c')
+})
+
+test('受管入口只改写嵌入聊天页，限制来源并转发 HTTP 和 WebSocket，关停释放连接', async t => {
+  const upstream = createServer((req, res) => {
+    if (req.url === '/auth') {
+      res.writeHead(req.headers.origin === base && req.headers.host === new URL(base).host ? 200 : 401)
+      return req.pipe(res)
+    }
+    const html = '<html><head></head><body>agy</body></html>'
+    res.writeHead(200, { 'Content-Type': 'text/html', 'Content-Length': Buffer.byteLength(html), 'Content-Security-Policy': "img-src 'self'" })
+    res.end(html)
+  })
+  const ws = new WebSocketServer({ server: upstream })
+  ws.on('connection', (peer, req) => peer.on('message', body => peer.send(req.headers.origin + ':' + body)))
+  upstream.listen(0, '127.0.0.1')
+  await once(upstream, 'listening')
+  t.after(() => { ws.close(); upstream.close() })
+  const base = 'http://127.0.0.1:' + upstream.address().port
+  const life = new AbortController()
+  t.after(() => life.abort())
+  const url = new URL(await serveAntigravityExtension(base + '/#only-fragment', life.signal))
+  assert.notEqual(url.origin, base)
+  assert.equal(url.hash, '#only-fragment')
+  const root = url.origin
+  const regular = await fetch(root).then(r => r.text())
+  assert.equal(regular, '<html><head></head><body>agy</body></html>')
+  const response = await fetch(root + '/c/one?extensionView=true&appName=DSH')
+  assert.equal(response.headers.get('content-security-policy'), "img-src 'self'")
+  const html = await response.text()
+  assert.ok(html.includes('agy') && html.length > regular.length && !html.includes('only-fragment'))
+  const post = origin => fetch(root + '/auth', { method: 'POST', headers: { origin }, body: 'fixture' })
+  assert.equal((await post('https://elsewhere.example')).status, 403)
+  assert.equal(await (await post(root)).text(), 'fixture')
+  const socket = new WebSocket(root.replace('http:', 'ws:'), { origin: root })
+  await once(socket, 'open')
+  socket.send('hello')
+  assert.equal(String((await once(socket, 'message'))[0]), base + ':hello')
+  const closed = once(socket, 'close')
+  life.abort()
+  await closed
+  await assert.rejects(fetch(root))
+})
+
+test('已有输入时不自动拼接，回填冲突不改变新稿，手动恢复收到确认后才移出待核对', () => {
+  const open = fixture()
+  const drafts = open()
+  drafts.history([])
+  drafts.submit('第一条')
+  drafts.edit('第二条')
+  const back = open()
+  const writes = []
+  const emit = (type, text) => back.receive({ type, text }, value => writes.push(value))
+  emit('editor', '第二条')
+  assert.deepEqual(writes, [])
+  back.request(back.pending[0])
+  emit('conflict', '第一条')
+  assert.equal(open().pending[0].text, '第一条')
+  emit('edit', '第二条已更新')
+  assert.deepEqual(open().getSnapshot().review.map(row => row.text), ['第一条'])
+  emit('edit', '')
+  back.request(back.pending[0])
+  assert.equal(open().pending.length, 1)
+  emit('restored', '第一条')
+  assert.equal(open().pending.length, 0)
+  assert.equal(open().current.text, '第一条')
+  const reload = open()
+  reload.receive({ type: 'editor', text: '' }, value => writes.push(value))
+  assert.equal(writes.at(-1), '第一条')
+  reload.receive({ type: 'conflict', text: '第一条' })
+  assert.equal(reload.getSnapshot().review[0].text, '第一条')
+})
+
+test('两个标签页发出相同文本，只有一条回执时不能释放两个副本', () => {
+  const open = fixture()
+  const a = open(), b = open()
+  for (const tab of [a, b]) {
+    tab.history([])
+    tab.submit('同一句')
+  }
+  for (const tab of [a, b]) tab.history(turns('同一句'))
+  const next = open()
+  next.history(turns('同一句'))
+  assert.equal(next.pending.length, 1)
+  next.history(turns('同一句', '同一句'))
+  assert.equal(open().pending.length, 0)
+})
+
+test('两页同时从同一份未发稿继续编辑，旧页面手动清空不能删掉新稿', () => {
+  const open = fixture()
+  open().edit('old')
+  const newer = open(), stale = open()
+  newer.edit('new')
+  stale.edit('')
+  assert.equal(open().current.text, 'new')
+})
+
+test('无历史基线、历史被改写或只有不匹配的输入时，保留待核对副本', () => {
+  const open = fixture()
+  const drafts = open()
+  drafts.submit('缺失基线')
+  drafts.history(turns('缺失基线'))
+  drafts.submit('不应命中')
+  drafts.history(turns('旧消息', '不应命中').map(row => ({ ...row, userId: 'other' })))
+  assert.equal(open().pending.length, 2)
+  drafts.history(turns('缺失基线', '其他消息'))
+  assert.equal(open().pending.length, 2)
+})
+
+test('本地存储禁止写入时提示失败，当前页仍可查看未确认消息', () => {
+  const drafts = createAntigravityDrafts('agy', blank, 'profile', {
+    length: 0, setItem() { throw new Error('storage denied') },
+  })
+  drafts.submit('保留我')
+  assert.equal(drafts.getSnapshot().failed, true)
+  assert.equal(drafts.getSnapshot().review[0].text, '保留我')
+})
+
+test('页面端口随会话解绑，旧窗口的编辑和回填结果不影响新会话', async t => {
+  const { connectAntigravityExtension } = await import('../src/client/native-acp/antigravity-extension/channel.js')
+  const open = fixture()
+  const drafts = open()
+  const ports = []
+  const origin = 'http://localhost:3190'
+  const frame = { contentWindow: { postMessage({ path }, target, [port]) {
+    assert.equal(target, origin)
+    ports.push({ path, port })
+    t.after(() => port.close())
+  } } }
+  const bind = connectAntigravityExtension(frame, origin, drafts, t.signal)
+  bind('first')
+  const old = ports[0].port
+  drafts.edit('draft')
+  old.postMessage({ type: 'editor', text: '' })
+  assert.deepEqual((await once(old, 'message'))[0], { type: 'restore', text: 'draft' })
+  drafts.adopt({ ...formal, sessionId: 'second' })
+  bind('second')
+  old.postMessage({ type: 'edit', text: 'from the old page' })
+  assert.equal(ports[1].path, '/c/second')
+  const { port } = ports[1]
+  port.postMessage({ type: 'edit', text: 'second' })
+  port.postMessage({ type: 'editor', text: '' })
+  assert.deepEqual((await once(port, 'message'))[0], { type: 'restore', text: 'second' })
+  assert.equal(drafts.current.text, 'second')
+  assert.equal(open().current.text, 'draft')
+})
+
+test('主输入框保留中文及换行，忽略输入法确认、其他编辑器及换页清空，点击和快捷键提交均不丢稿', async t => {
+  const { observeComposer } = await import('../src/host/acp/antigravity-extension/composer.js')
+  const doc = new EventTarget()
+  const field = { isConnected: true, matches: () => true, contains: el => el === field, closest: () => field }
+  const state = text => ({ toJSON: () => ({ root: { type: 'root', children: [{ type: 'paragraph',
+    children: text ? [{ type: 'text', text }] : [] }] } }) })
+  let editorState = state(''), changed
+  field.__lexicalEditor = {
+    registerUpdateListener(fn) { changed = fn; return () => { changed = undefined } },
+    getEditorState: () => editorState, isComposing: () => false,
+  }
+  doc.querySelectorAll = () => [field]
+  const globals = { document: doc, MutationObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: fn => setImmediate(fn), cancelAnimationFrame: clearImmediate }
+  let composer
+  t.after(() => composer?.close())
+  for (const [name, value] of Object.entries(globals)) {
+    const before = Object.getOwnPropertyDescriptor(globalThis, name)
+    Object.defineProperty(globalThis, name, { configurable: true, value })
+    t.after(() => before ? Object.defineProperty(globalThis, name, before) : delete globalThis[name])
+  }
+  const messages = []
+  let active = true
+  composer = observeComposer(() => active, (type, text) => messages.push([type, text]))
+  await new Promise(resolve => setImmediate(resolve))
+  const update = (text, ...tags) => {
+    editorState = state(text)
+    changed({ editorState, tags: new Set(tags), dirtyElements: new Set(['root']), dirtyLeaves: new Set() })
+  }
+  const key = (target, changes = {}) => {
+    const event = Object.assign(new Event('keydown'), { key: 'Enter', ...changes })
+    Object.defineProperty(event, 'target', { value: target })
+    doc.dispatchEvent(event)
+  }
+  update('一\n二')
+  key(field, { isComposing: true })
+  key({})
+  key(field, { shiftKey: true })
+  assert.deepEqual(messages, [['editor', ''], ['edit', '一\n二']])
+  key(field)
+  update('')
+  update('三')
+  const click = new Event('click')
+  Object.defineProperty(click, 'target', { value: { closest: () => field } })
+  doc.dispatchEvent(click)
+  update('')
+  update('四')
+  update('', 'input-draft-sync')
+  update('手动清空')
+  key(field, { key: 'Backspace' })
+  update('')
+  update('回车换行')
+  key(field)
+  update('回车\n换行')
+  active = false
+  update('其他会话')
+  assert.deepEqual(messages.slice(2), [['submit', '一\n二'], ['edit', '三'], ['submit', '三'], ['edit', '四'], ['edit', '手动清空'], ['edit', ''],
+    ['edit', '回车换行'], ['submit', '回车换行'], ['continued', '回车换行'], ['edit', '回车\n换行']])
+})

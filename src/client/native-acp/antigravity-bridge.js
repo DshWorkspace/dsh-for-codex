@@ -1,6 +1,7 @@
 import { isLocalSessionId } from '../../shared/local-session.js'
 import { hubParent } from '../../shared/acp-presets.js'
 import { readWorkspaceCache, writeWorkspaceCache, workspaceCacheKey } from '../native-dsh/workspace-cache.js'
+import { connectAntigravityExtension } from './antigravity-extension/channel.js'
 import { acpRequest, acpUrl } from './transport.js'
 
 const api = '/gemini_coder.agent_ui_toolkit.iframe.'
@@ -9,7 +10,7 @@ const outgoing = api + 'AntigravityApi/'
 const storedKeys = new Set(['agy.onboarding.lastLoginUsername', 'agy.onboarding.lastLoginIsGcpTos',
   'agy.homeGreeting.next', 'projectsGroupBy', 'aux-pane-v2-session'])
 
-// 只保存官方首启和界面偏好。认证通知、按键、正文和启动地址均不写入 DSH 存储。
+// 官方存储只接受首启和界面偏好。文本草稿使用独立的页面通道，认证、按键和启动地址不落盘。
 function preferences(agentId) {
   const key = workspaceCacheKey(globalThis.__DSH_CODEX_WEB_MODE__, 'agy-ui.' + agentId)
   let values = readWorkspaceCache(key) ?? {}
@@ -64,6 +65,7 @@ export function installAntigravityBridge(frame, origin, storage, callbacks, sign
   window.addEventListener('message', event => {
     if (event.origin !== origin || event.source !== frame.contentWindow || !event.source) return
     const data = event.data
+    if (data?.type === 'dsh-agy-ready') return callbacks.extensionReady?.()
     if (data?.source !== 'antigravity-iframe' || data.type !== 'postmessage-rpc'
       || data.channel !== 'agy-ext-extension-api' || data.error != null
       || typeof data.rpcPath !== 'string' || !data.rpcPath.startsWith(incoming)) return
@@ -118,6 +120,8 @@ function navigateFrame(frame, agentId, sessionId, theme, { url, view, workspaceU
   target.search = new URLSearchParams({ extensionView: 'true', extensionVariant: 'vs-code', useWebSocket: 'true', platform: 'web',
     appName: 'DSH', hostTheme: theme, enableMicrophone: 'false', workspaceUri })
   signal.throwIfAborted()
+  if (callbacks.drafts) target.searchParams.set('dshParent', location.origin)
+  const bind = callbacks.drafts && connectAntigravityExtension(frame, target.origin, callbacks.drafts, signal)
   const previous = readyFrames.get(frame)
   readyFrames.delete(frame)
   // 官方新建按钮已经回到首页。跨工作区时必须重新传入草稿的 workspaceUri。
@@ -136,6 +140,7 @@ function navigateFrame(frame, agentId, sessionId, theme, { url, view, workspaceU
     clearTimeout(fallback)
     switching = false
     rememberPage()
+    bind?.(current)
     callbacks.ready()
   }
   function load() {
@@ -154,7 +159,9 @@ function navigateFrame(frame, agentId, sessionId, theme, { url, view, workspaceU
       if (!session || signal.aborted || pending !== id) return
       current = id
       rememberPage()
+      callbacks.drafts?.adopt(session)
       callbacks.adopt(session)
+      bind?.(current)
     } catch (error) {
       if (!signal.aborted && pending === id) callbacks.failed(error.message)
     } finally {
@@ -162,9 +169,13 @@ function navigateFrame(frame, agentId, sessionId, theme, { url, view, workspaceU
     }
   }
   const open = installAntigravityBridge(frame, target.origin, preferences(agentId), {
+    extensionReady() {
+      if (initialized && !switching) bind?.(current, true)
+    },
     ready() {
       if (initialized) return
       initialized = true
+      bind?.(current)
       callbacks.ready()
     },
     navigate(path) {
@@ -183,14 +194,23 @@ function navigateFrame(frame, agentId, sessionId, theme, { url, view, workspaceU
         if (onboarding && current) open(current)
         else if (current) {
           current = pending = undefined
+          // 先让 DSH 取得新建身份，不能把上一条会话的草稿填进已回到首页的编辑器。
+          rememberPage()
           callbacks.draft()
+          return
         }
-        if (!current && !pending) rememberPage()
+        if (!current && !pending) {
+          rememberPage()
+          bind?.(current, onboarding)
+        }
         onboarding = false
       }
       const id = /^\/c\/([\w-]+)$/u.exec(path)?.[1]
-      if (id && id === current) rememberPage()
-      else if (id) void claim(id)
+      if (id && id === current) {
+        rememberPage()
+        bind?.(current, onboarding)
+        onboarding = false
+      } else if (id) void claim(id)
     },
     sent(id) { if (initialized && !switching && !current) void claim(id) },
     changed(rows) {
