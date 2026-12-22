@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:net'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 import { isLocalSessionId } from '../../shared/local-session.js'
 import { waitForRead } from '../../shared/wait-for-read.js'
 import { isWorkspaceDirectory } from '../workspace-paths.mjs'
@@ -56,7 +57,7 @@ async function launch(subprocess, config, paths, cwd, lifetime) {
 }
 
 // 不在普通目录、查询字符串或 WebSocket 重放缓存中传递启动地址。断开只释放这一份视图。
-function streamHub(hub, url, signal, release) {
+function streamHub(hub, view, url, signal, release) {
   let dispose
   const end = AbortSignal.any([signal, hub.lifetime.signal])
   return new Response(new ReadableStream({
@@ -73,63 +74,57 @@ function streamHub(hub, url, signal, release) {
       }
       if (end.aborted) return close()
       end.addEventListener('abort', close, { once: true })
-      controller.enqueue(encoder.encode(JSON.stringify({ url, view: hub.view, workspaceUri: pathToFileURL(hub.cwd).href }) + '\n'))
+      controller.enqueue(encoder.encode(JSON.stringify({ url, view: view.id, workspaceUri: pathToFileURL(view.session.cwd).href }) + '\n'))
     },
     cancel() { dispose() },
   }), { headers: { 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' } })
 }
 
-/** 一个 Profile 共用占用表。同一数据目录即使配了两个来源也不能有两个 DSH 写入者。
- * 目录和活动步骤由 agy 写入。关闭最后一页会释放 presence，不能据此结束进程。 */
+// agy 会缓存已加载的历史。交还写入权时只记住进度，不保留正文、订阅或会话占用。
+function progress(row) {
+  return row && [row.step_count, row.last_modified_time]
+}
+
+/** 每个来源按需保留一个可接收新会话的进程。写入权仍由整个 Profile 按数据目录和会话仲裁。
+ * 配置或缓存失效时，原进程只保留尚未释放的会话，不能中断另一页的工作。 */
 export function createAntigravityHubs(subprocess, owner, acpBusy, changed) {
+  const configurations = new Map()
+  const current = new Map()
   const views = new Map()
   const sessions = new Map()
   const key = (home, id) => home + '\0' + id
 
-  function claim(hub, id) {
-    if (hub.ids.has(id)) return
-    const address = key(hub.home, id)
-    if (sessions.has(address) || acpBusy(hub.home, id)) throw occupied()
-    sessions.set(address, hub)
-    hub.ids.add(id)
-    changed(hub)
+  function stale(hub, id) {
+    return hub.released.has(id) && !isDeepStrictEqual(hub.released.get(id), progress(sessionSummary(hub.home, id)))
   }
 
-  // 同一页面内导航后，先前的任务可能仍在后台。等待所有关联会话都明确结束。
-  function releaseIdle(hub) {
-    if (hub.refs || hub.timer || hub.lifetime.signal.aborted) return
-    hub.timer = setTimeout(async () => {
-      hub.timer = undefined
-      if (hub.refs || hub.lifetime.signal.aborted) return
-      for (const id of hub.ids) {
-        if (isLocalSessionId(id)) continue
-        if (!hub.watching.has(id)) {
-          hub.watching.add(id)
-          watchAntigravity(hub.home, id, () => releaseIdle(hub), hub.lifetime.signal)
-        }
-        if (runningSummary(sessionSummary(hub.home, id)) || antigravityPendingStep(hub.home, id)) return
-        // 摘要可能在等待后台工具时暂时变为空闲。与只读会话共用同一套轮次判定。
-        const history = await readAntigravityHistory(hub.home, id, undefined, hub.lifetime.signal).catch(() => undefined)
-        if (history?.status === 'running' || hub.refs || hub.lifetime.signal.aborted) return
-      }
-      hub.lifetime.abort()
-    }, 5000)
-    hub.timer.unref()
+  function retire(hub) {
+    current.delete(hub.source)
+    if (!hub.sessions.size) hub.lifetime.abort()
   }
 
-  function create(config, paths, cwd, id) {
+  function configure(source, startup) {
+    const config = startup?.connection === 'web-ui' ? startup : undefined
+    if (isDeepStrictEqual(configurations.get(source), config)) return
+    if (config) configurations.set(source, config)
+    else configurations.delete(source)
+    const hub = current.get(source)
+    if (hub) retire(hub)
+  }
+
+  function create(source, config, paths, cwd) {
     const lifetime = new AbortController()
-    const hub = { lifetime, home: paths.home, source: config.id, cwd, ids: new Set(), watching: new Set(),
-      refs: 0, view: randomUUID() }
-    claim(hub, id)
-    views.set(hub.view, hub)
+    const hub = { lifetime, home: paths.home, source, config, sessions: new Set(), released: new Map() }
+    current.set(source, hub)
     const close = () => lifetime.abort()
     owner.addEventListener('abort', close, { once: true })
     lifetime.signal.addEventListener('abort', () => {
       owner.removeEventListener('abort', close)
-      clearTimeout(hub.timer)
-      views.delete(hub.view)
-      for (const id of hub.ids) sessions.delete(key(hub.home, id))
+      if (current.get(source) === hub) current.delete(source)
+      for (const session of hub.sessions) {
+        session.idle?.abort()
+        sessions.delete(key(hub.home, session.id))
+      }
       changed(hub)
     }, { once: true })
     hub.ready = launch(subprocess, config, paths, cwd, lifetime).catch(() => {
@@ -139,68 +134,143 @@ export function createAntigravityHubs(subprocess, owner, acpBusy, changed) {
     return hub
   }
 
-  async function attach(hub, source, cwd, signal) {
-    if (hub.source !== source || hub.cwd !== cwd) throw occupied()
-    clearTimeout(hub.timer)
-    hub.timer = undefined
-    hub.refs++
-    const release = () => { hub.refs--; releaseIdle(hub) }
+  function claim(hub, id, cwd) {
+    const address = key(hub.home, id)
+    let session = sessions.get(address)
+    if (!session) {
+      session = { id, hub, cwd, refs: 0 }
+      sessions.set(address, session)
+      hub.sessions.add(session)
+      hub.released.delete(id)
+      changed(hub)
+    } else if (session.hub !== hub || session.cwd !== cwd) throw occupied()
+    session.idle?.abort()
+    session.idle = undefined
+    session.refs++
+    return session
+  }
+
+  // 切换页内路由后 presence 可能延迟数十秒释放。文件锁释放没有内容变更通知，
+  // 必须再核对；正在执行或等待审批的会话则由原生文件变化唤醒。
+  function release(session) {
+    if (--session.refs || session.hub.lifetime.signal.aborted) return
+    const { hub, id } = session
+    const idle = session.idle = new AbortController()
+    let timer, watching = false
+    function schedule() {
+      if (timer || idle.signal.aborted) return
+      timer = setTimeout(check, 5000)
+      timer.unref()
+    }
+    async function check() {
+      timer = undefined
+      if (!isLocalSessionId(id)) {
+        const row = sessionSummary(hub.home, id)
+        if (runningSummary(row) || antigravityPendingStep(hub.home, id)) return watch()
+        try {
+          if (await terminalOwnsSession(hub.home, id)) return schedule()
+          const history = await readAntigravityHistory(hub.home, id, undefined, idle.signal)
+          if (idle.signal.aborted) return
+          if (history?.status === 'running') return watch()
+        } catch {
+          // 暂时无法核对锁或历史时不能把写入权交给 ACP。
+          return schedule()
+        }
+        const latest = sessionSummary(hub.home, id)
+        if (runningSummary(latest) || !isDeepStrictEqual(progress(row), progress(latest))) return schedule()
+        if (current.get(hub.source) === hub) hub.released.set(id, progress(row))
+      }
+      idle.abort()
+      sessions.delete(key(hub.home, id))
+      hub.sessions.delete(session)
+      if (!hub.sessions.size && current.get(hub.source) !== hub) hub.lifetime.abort()
+      else changed(hub)
+    }
+    function watch() {
+      if (watching || idle.signal.aborted) return
+      watching = true
+      watchAntigravity(hub.home, id, schedule, idle.signal)
+      // 补齐首次读取与建立监听之间的变更。
+      schedule()
+    }
+    idle.signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
+    schedule()
+  }
+
+  async function attach(hub, id, cwd, signal) {
+    const view = { id: randomUUID(), session: claim(hub, id, cwd) }
+    views.set(view.id, view)
+    const close = () => {
+      if (views.delete(view.id)) release(view.session)
+    }
     try {
       const url = await waitForRead(hub.ready, signal)
-      return streamHub(hub, url, signal, release)
+      return streamHub(hub, view, url, signal, close)
     } catch (error) {
-      release()
+      close()
       throw error
     }
   }
 
-  async function open(config, id, cwd, signal) {
-    const paths = antigravityPaths(config)
-    if (!paths || config.connection !== 'web-ui') throw new AcpHostError('此来源尚未启用 Web UI。', 409)
+  async function open(source, id, cwd, signal) {
+    const config = configurations.get(source)
+    const paths = config && antigravityPaths(config)
+    if (!paths) throw new AcpHostError('此来源尚未启用 Web UI。', 409)
     const address = key(paths.home, id)
-    const existing = sessions.get(address)
-    if (existing) return attach(existing, config.id, cwd, signal)
-    if (!isLocalSessionId(id)) {
-      const info = webConversation(sessionSummary(paths.home, id))
-      if (!info || info.cwd !== cwd) throw new AcpHostError('找不到该工作区中的 Antigravity 主会话。', 404)
-      if (await terminalOwnsSession(paths.home, id) && !sessions.has(address)) throw occupied()
+    if (!sessions.has(address)) {
+      if (!isLocalSessionId(id)) {
+        if (webConversation(sessionSummary(paths.home, id))?.cwd !== cwd) {
+          throw new AcpHostError('找不到该工作区中的 Antigravity 主会话。', 404)
+        }
+        if (await terminalOwnsSession(paths.home, id) && !sessions.has(address)) throw occupied()
+      }
+      if (!await isWorkspaceDirectory(cwd)) throw new AcpHostError('Antigravity 工作目录不可用。', 400)
     }
-    if (!await isWorkspaceDirectory(cwd)) throw new AcpHostError('Antigravity 工作目录不可用。', 400)
     signal.throwIfAborted()
-    const hub = sessions.get(address) ?? create(config, paths, cwd, id)
-    return attach(hub, config.id, cwd, signal)
+    if (configurations.get(source) !== config) throw new AcpHostError('Antigravity 来源配置已更新，请重新连接。', 409)
+    const existing = sessions.get(address)
+    if (existing) {
+      if (existing.hub.source !== source || !isDeepStrictEqual(existing.hub.config, config)) throw occupied()
+      return attach(existing.hub, id, cwd, signal)
+    }
+    let hub = current.get(source)
+    if (acpBusy(paths.home, id)) throw occupied()
+    if (hub && stale(hub, id)) {
+      retire(hub)
+      hub = undefined
+    }
+    return attach(hub ?? create(source, config, paths, cwd), id, cwd, signal)
   }
 
   // 停用或删除配置后只允许找回原服务中的已有会话。不能用旧参数启动新的进程。
   function draining(source) {
     const rows = []
-    for (const hub of views.values()) {
-      if (hub.source !== source) continue
-      for (const id of hub.ids) {
-        if (isLocalSessionId(id)) continue
-        const info = webConversation(sessionSummary(hub.home, id))
-        if (info) rows.push({ ...info, hubActive: true })
-      }
+    for (const { hub, id } of sessions.values()) {
+      if (hub.source !== source || isLocalSessionId(id)) continue
+      const info = webConversation(sessionSummary(hub.home, id))
+      if (info) rows.push({ ...info, hubActive: true })
     }
     return rows
   }
 
   function resume(source, id, cwd, signal) {
-    for (const hub of views.values()) {
-      if (source === hub.source && hub.ids.has(id) && !isLocalSessionId(id)) return attach(hub, source, cwd, signal)
+    for (const session of sessions.values()) {
+      if (source === session.hub.source && session.id === id && !isLocalSessionId(id)) {
+        return attach(session.hub, id, cwd, signal)
+      }
     }
     throw new AcpHostError('原 Antigravity 会话已释放。', 404)
   }
 
-  async function track(source, view, id) {
-    const hub = views.get(view)
+  async function track(source, token, id) {
+    const view = views.get(token)
+    const hub = view?.session.hub
     if (!hub || hub.source !== source || !/^[\w-]+$/.test(id) || isLocalSessionId(id)) {
       throw new AcpHostError('Antigravity 页面已失效。', 409)
     }
     // 首发 URL 通知可能比摘要提交早。先订阅再读取，同一个请求只等本次 ID 的落盘。
     const ready = Promise.withResolvers()
     const waiter = new AbortController()
-    // 一旦收到身份，关页不能撤销服务端的归属核对。否则可能在首次落盘前回收运行中的 Hub。
     const lifetime = AbortSignal.any([hub.lifetime.signal, waiter.signal, AbortSignal.timeout(15000)])
     function inspect() {
       const row = sessionSummary(hub.home, id)
@@ -209,24 +279,34 @@ export function createAntigravityHubs(subprocess, owner, acpBusy, changed) {
       if (session) ready.resolve(session)
       else ready.reject(new AcpHostError('无法核对 Antigravity 主会话的工作区。', 409))
     }
-    hub.refs++
+    // 已提交的首发即使关页也必须核对。多个通知交错时，只有最新导航接替该视图的引用。
+    const previous = view.session
+    previous.refs++
+    view.pending = waiter
     try {
       watchAntigravity(hub.home, id, inspect, lifetime)
       inspect()
       const info = await waitForRead(ready.promise, lifetime)
       lifetime.throwIfAborted()
-      if (info.cwd !== hub.cwd) throw new AcpHostError('Antigravity 已切换工作区，请从侧栏重新打开。', 409)
-      claim(hub, id)
+      if (info.cwd !== previous.cwd) throw new AcpHostError('Antigravity 已切换工作区，请从侧栏重新打开。', 409)
+      if (stale(hub, id)) {
+        throw new AcpHostError('Antigravity 历史已更新，请从侧栏重新打开。', 409)
+      }
+      if (!sessions.has(key(hub.home, id)) && acpBusy(hub.home, id)) throw occupied()
+      const next = claim(hub, id, info.cwd)
+      if (views.has(token) && view.pending === waiter) {
+        release(view.session)
+        view.session = next
+      } else release(next)
       return info
     } finally {
       waiter.abort()
-      hub.refs--
-      releaseIdle(hub)
+      release(previous)
     }
   }
 
-  return { open, track, draining, resume,
+  return { configure, open, track, draining, resume,
     owns: (home, id) => sessions.has(key(home, id)),
-    active: source => Array.from(views.values()).some(view => view.source === source),
+    active: source => Array.from(sessions.values()).some(session => session.hub.source === source),
   }
 }

@@ -1,6 +1,6 @@
 # 在 DSH 中使用 Antigravity 官方聊天界面
 
-2026-12-21 已确认。范围为本机 DSH Web 的聚合页和独立 agy 页。参见[官方 Web UI 接入实测](2026-12-21-antigravity-web-ui-investigation.md)。
+2026-12-21 已确认。进程、页面复用和逐会话交接以[2026-12-22 的更新](2026-12-22-antigravity-hub-reuse-design.md)为准。范围为本机 DSH Web 的聚合页和独立 agy 页。参见[官方 Web UI 接入实测](2026-12-21-antigravity-web-ui-investigation.md)。
 
 ## 已确认的选择
 

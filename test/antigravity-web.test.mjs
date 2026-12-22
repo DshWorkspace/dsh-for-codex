@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { PassThrough } from 'node:stream'
@@ -8,6 +8,7 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import protobuf from 'protobufjs'
+import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock'
 import { Context } from '@deepseek-ai/cordis'
 import { LocalSubprocessRuntime } from '@deepseek-ai/dsh-subprocess-local'
 import { acpRequests, fixtureAgent, prompt } from './support/acp-agent.mjs'
@@ -105,7 +106,7 @@ async function fixture(t) {
       const stdout = new PassThrough()
       const done = Promise.withResolvers()
       options.signal.addEventListener('abort', () => { stdout.end(); done.resolve({}) })
-      launches.push(options)
+      launches.push({ ...options, exit: () => done.resolve({}) })
       stdout.write('old http://127.0.0.1:1/#wrong\n')
       stdout.write('Only local http://localhost:' + port + '/#test-')
       stdout.write('startup\n')
@@ -120,9 +121,9 @@ async function fixture(t) {
   })
   const post = (sessionId, fields, signal) => requests.fetch('hub', {}, { method: 'POST', signal,
     body: JSON.stringify({ agentId: 'fixture', sessionId, cwd, ...fields }) })
-  async function open(sessionId) {
+  async function open(sessionId, fields) {
     const controller = new AbortController()
-    const response = await post(sessionId, {}, controller.signal)
+    const response = await post(sessionId, fields, controller.signal)
     assert.equal(response.status, 200)
     assert.equal(response.headers.get('Cache-Control'), 'no-store')
     const reader = response.body.getReader()
@@ -166,13 +167,14 @@ test('从 ACP 切到 Web UI 时保留原审批，允许其他会话和草稿立�
   const busy = await f.post(id)
   assert.equal(busy.status, 409)
   assert.equal((await busy.json()).code, 'antigravity/occupied')
-  assert.equal(f.launches.length, 2)
+  assert.equal(f.launches.length, 1)
   await f.action({ action: 'permission', sessionId: id, requestId: pending.requestId })
   await read(row => row.log.some(entry => entry.kind === 'done' && entry.stopReason === 'cancelled'))
   assert.equal(runtime.workspace(config.id, 'other'), cwd)
   const resumed = await f.open(id)
   const again = await f.open('other')
-  assert.equal(again.view, other.view)
+  assert.notEqual(again.view, other.view)
+  assert.equal(again.url, other.url)
   again.close()
   view.close()
   other.close()
@@ -260,7 +262,8 @@ test('同一会话并发只启动一次，关页等待审批时保留 Hub，收�
   const f = await fixture(t)
   f.add('pending')
   const [one, two] = await Promise.all([f.open('pending'), f.open('pending')])
-  assert.equal(one.view, two.view)
+  assert.notEqual(one.view, two.view)
+  assert.equal(one.url, two.url)
   assert.equal(f.launches.length, 1)
   f.db.exec('UPDATE conversation_summaries SET not_fully_idle=1')
   one.close()
@@ -276,7 +279,7 @@ test('同一会话并发只启动一次，关页等待审批时保留 Hub，收�
   assert.deepEqual(draining.sessions.map(row => row.sessionId), ['pending'])
   assert.equal((await f.post('web-new-' + randomUUID())).status, 404)
   const again = await f.open('pending')
-  assert.equal(again.view, one.view)
+  assert.equal(again.url, one.url)
   assert.equal(f.runtime.active, true)
   again.close()
   f.db.exec('UPDATE conversation_summaries SET not_fully_idle=0')
@@ -301,4 +304,157 @@ test('刚首发就切走，归属核对仍等原生摘要，重连不另开 Hub'
   assert.equal(initial.url, again.url)
   assert.equal(f.launches.length, 1)
   again.close()
+})
+
+test('并发跨工作区共用进程，配置换代后旧视图仅保留原会话，进程退出可重启', async t => {
+  const f = await fixture(t)
+  f.add('one')
+  f.add('two', '', process.cwd())
+  f.add('three')
+  const [one, two] = await Promise.all([f.open('one'), f.open('two', { cwd: process.cwd() })])
+  assert.equal(one.url, two.url)
+  assert.notEqual(one.view, two.view)
+  assert.equal(two.workspaceUri, pathToFileURL(process.cwd()).href)
+  assert.equal(f.launches.length, 1)
+  assert.equal((await f.post('one', { cwd: process.cwd() })).status, 409)
+  f.runtime.setAgents([{ ...f.config, name: 'renamed' }])
+  const again = await f.open('one')
+  assert.equal(again.url, one.url)
+  f.runtime.setAgents([{ ...f.config, env: { ...f.config.env, LANG: 'C' } }])
+  const next = await f.open('three')
+  assert.equal(f.launches.length, 2)
+  assert.equal(f.launches[0].signal.aborted, false)
+  assert.equal(f.launches[1].env.LANG, 'C')
+  f.launches[1].exit()
+  await delay(0)
+  const retried = await f.open('three')
+  assert.equal(f.launches.length, 3)
+  for (const view of [one, two, again, next, retried]) view.close()
+})
+
+test('关页逐条释放，原生锁保留占用，外部续聊换进程时不影响其他会话', { timeout: 20000 }, async t => {
+  const f = await fixture(t)
+  const active = async () => (await f.json('sessions', { agentId: 'fixture', web: '1' }))
+    .sessions.filter(row => row.hubActive).map(row => row.sessionId).sort()
+  for (const id of ['one', 'two', 'three', 'four']) f.add(id)
+  const [one, two, three, four, secondTab] = await Promise.all(['one', 'two', 'three', 'four', 'two'].map(id => f.open(id)))
+  let lock
+  if (process.platform !== 'win32') {
+    await mkdir(join(f.home, 'presence'))
+    lock = await open(join(f.home, 'presence', 'three.lock'), 'w')
+    t.after(() => lock.close())
+    await tryLockExclusive(lock.fd)
+  }
+  one.close()
+  two.close()
+  three.close()
+  four.close()
+  await delay(5500)
+  assert.deepEqual(await active(), lock ? ['three', 'two'] : ['two'])
+  await lock?.close()
+  const same = await f.open('four')
+  assert.equal(same.url, one.url)
+  assert.equal(f.launches.length, 1)
+  f.db.exec("UPDATE conversation_summaries SET step_count=4 WHERE conversation_id='one'")
+  const newer = await f.open('one')
+  assert.equal(f.launches.length, 2)
+  assert.equal(f.launches[0].signal.aborted, false)
+  const back = await f.open('two')
+  assert.equal(back.url, two.url)
+  for (const view of [same, secondTab, back, newer]) view.close()
+  await delay(5600)
+  assert.deepEqual(await active(), [])
+  assert.equal(f.runtime.active, false)
+  assert.equal(f.launches[0].signal.aborted, true)
+  assert.equal(f.launches[1].signal.aborted, false)
+  const warm = await f.open('one')
+  assert.equal(warm.url, newer.url)
+  assert.equal(f.launches.length, 2)
+  warm.close()
+})
+
+test('侧栏通过同一页面切换历史，只认目标导航，切换未完成或进程变化则重新直达', async t => {
+  const previous = { window: globalThis.window, document: globalThis.document }
+  const events = globalThis.window = new EventTarget()
+  globalThis.document = { baseURI: 'http://localhost/' }
+  t.after(() => Object.assign(globalThis, previous))
+  let url = 'http://localhost:3333/#test'
+  const loads = [], requested = [], ready = [], adopted = [], drafts = []
+  const frame = {
+    contentWindow: { postMessage(message) {
+      if (message.channel === 'agy-ext-antigravity-api') requested.push(message.payload.cascadeId)
+    } },
+    set src(value) { loads.push(new URL(value)) },
+  }
+  const receive = (method, payload) => events.dispatchEvent(Object.assign(new Event('message'), {
+    source: frame.contentWindow, origin: new URL(url).origin,
+    data: { source: 'antigravity-iframe', type: 'postmessage-rpc', channel: 'agy-ext-extension-api',
+      requestId: 1, rpcPath: '/gemini_coder.agent_ui_toolkit.iframe.ExtensionApi/' + method, payload },
+  }))
+  const navigate = id => receive('OnDidChangeUrl', { path: '/c/' + id })
+  t.mock.method(globalThis, 'fetch', (_, { signal, body }) => {
+    const { view, sessionId, cwd } = JSON.parse(body)
+    if (view) return Response.json({ session: { sessionId } })
+    return new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(new TextEncoder().encode(JSON.stringify({ url, view: sessionId, workspaceUri: pathToFileURL(cwd).href }) + '\n'))
+      signal.addEventListener('abort', () => controller.close())
+    } }))
+  })
+  let owner
+  const connections = []
+  async function select(id, cwd = process.cwd()) {
+    owner?.abort()
+    owner = new AbortController()
+    connections.push(openAntigravityFrame(frame, { id: 'fixture' }, { sessionId: id, cwd }, 'light', {
+      ready: () => ready.push(id), adopt: row => adopted.push(row.sessionId), draft: () => drafts.push(id), failed: assert.fail,
+    }, owner.signal))
+    await delay(0)
+  }
+  t.after(() => { owner?.abort(); return Promise.all(connections) })
+  await select('one')
+  receive('OnAntigravityReady')
+  navigate('one')
+  await select('two')
+  assert.deepEqual(requested, ['two'])
+  assert.equal(loads.length, 1)
+  navigate('one')
+  receive('OnDidSendChatMessage', { cascadeId: 'one' })
+  await delay(0)
+  assert.deepEqual(ready, ['one'])
+  assert.deepEqual(adopted, [])
+  navigate('two')
+  assert.deepEqual(ready, ['one', 'two'])
+  await select('three')
+  await select('four')
+  navigate('three')
+  receive('OnAntigravityReady')
+  navigate('four')
+  assert.deepEqual(requested, ['two', 'three'])
+  assert.deepEqual(loads.map(url => url.pathname), ['/c/one', '/c/four'])
+  assert.deepEqual(ready, ['one', 'two', 'four'])
+  url = 'http://localhost:3334/#replacement'
+  await select('five')
+  assert.equal(loads.at(-1).pathname, '/c/five')
+  assert.equal(loads.at(-1).port, '3334')
+  receive('OnAntigravityReady')
+  navigate('five')
+  await select('web-new-' + randomUUID())
+  assert.equal(loads.at(-1).pathname, '/')
+  receive('OnAntigravityReady')
+  receive('OnDidStartConversation', { cascadeId: 'new' })
+  navigate('new')
+  await delay(0)
+  assert.deepEqual(adopted, ['new'])
+  assert.equal(loads.length, 4)
+  receive('OnDidChangeUrl', { path: '/' })
+  assert.equal(drafts.length, 1)
+  await select('web-new-' + randomUUID())
+  assert.equal(loads.length, 4)
+  const other = join(process.cwd(), 'other')
+  await select('six', other)
+  navigate('six')
+  receive('OnDidChangeUrl', { path: '/' })
+  await select('web-new-' + randomUUID(), other)
+  assert.equal(loads.length, 5)
+  assert.equal(loads.at(-1).searchParams.get('workspaceUri'), pathToFileURL(other).href)
 })

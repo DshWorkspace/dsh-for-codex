@@ -75,6 +75,9 @@ export function installAntigravityBridge(frame, origin, storage, callbacks, sign
   return id => request('OpenConversation', { cascadeId: id })
 }
 
+// 只在官方页面已经确认导航后才允许下次复用。切换中途再次点选，直接按最新目标加载。
+const readyFrames = new WeakMap()
+
 /** Hub 返回的 URL 只在当前页面使用。保持响应打开以便 Host 跟踪视图释放和进程退出。 */
 export async function openAntigravityFrame(frame, source, info, theme, callbacks, signal) {
   const agentId = source.id
@@ -96,59 +99,110 @@ export async function openAntigravityFrame(frame, source, info, theme, callbacks
       if (done) throw new Error()
       line += value
     }
-    const { url, view, workspaceUri } = JSON.parse(line.split('\n', 1)[0])
-    const target = new URL(url)
-    if (!hubParent(target) || target.protocol !== 'http:' || !target.port || !target.hash) throw new Error()
-    const first = isLocalSessionId(info.sessionId) ? undefined : info.sessionId
-    if (first) target.pathname = '/c/' + first
-    // 1.6.1 的通用扩展视图缺少权限选择器，使用官方 VS Code 面板布局，宿主仍标为 DSH。
-    target.search = new URLSearchParams({ extensionView: 'true', extensionVariant: 'vs-code', useWebSocket: 'true', platform: 'web',
-      appName: 'DSH', hostTheme: theme, enableMicrophone: 'false', workspaceUri })
-    let onboarding = false
-    let current = first
-    let pending
-    const claim = async id => {
-      if (signal.aborted || !id || current === id || pending === id || !/^[\w-]+$/u.test(id)) return
-      pending = id
-      try {
-        // 交接时只发标识。切走后仍让服务记录已启动的任务，但旧页面不能再改变选中项。
-        const { session } = await acpRequest('hub', {}, undefined, { agentId, view, sessionId: id })
-        if (!session || signal.aborted || pending !== id) return
-        current = id
-        callbacks.adopt(session)
-      } catch (error) {
-        if (!signal.aborted && pending === id) callbacks.failed(error.message)
-      } finally {
-        if (pending === id) pending = undefined
-      }
-    }
-    const open = installAntigravityBridge(frame, target.origin, preferences(agentId), {
-      ready: callbacks.ready,
-      navigate(path) {
-        if (path === '/onboarding') onboarding = true
-        if (path === '/') {
-          // 首次引导会丢掉 /c/<id>。只恢复用户原来打开的目标，不重发任何输入。
-          if (onboarding && current) open(current)
-          else if (current) {
-            current = pending = undefined
-            callbacks.draft()
-          }
-          onboarding = false
-        }
-        const id = /^\/c\/([\w-]+)$/u.exec(path)?.[1]
-        if (id) void claim(id)
-      },
-      sent(id) { void claim(id) },
-      changed(rows) {
-        if (!Array.isArray(rows)) return
-        callbacks.changed(rows)
-      },
-    }, signal)
-    signal.throwIfAborted()
-    frame.src = target.href
+    const entry = JSON.parse(line.split('\n', 1)[0])
+    navigateFrame(frame, agentId, info.sessionId, theme, entry, callbacks, signal)
     while (!(await reader.read()).done) signal.throwIfAborted()
     if (!signal.aborted) callbacks.failed()
   } finally {
     await reader.cancel().catch(() => {})
+  }
+}
+
+// 页面和视图的生命周期独立。每次选中都使用新视图，只有已经就绪的同一个 Hub 才能原页切换。
+function navigateFrame(frame, agentId, sessionId, theme, { url, view, workspaceUri }, callbacks, signal) {
+  const target = new URL(url)
+  if (!hubParent(target) || target.protocol !== 'http:' || !target.port || !target.hash) throw new Error()
+  const first = isLocalSessionId(sessionId) ? undefined : sessionId
+  if (first) target.pathname = '/c/' + first
+  // 1.6.1 的通用扩展视图缺少权限选择器，使用官方 VS Code 面板布局，宿主仍标为 DSH。
+  target.search = new URLSearchParams({ extensionView: 'true', extensionVariant: 'vs-code', useWebSocket: 'true', platform: 'web',
+    appName: 'DSH', hostTheme: theme, enableMicrophone: 'false', workspaceUri })
+  signal.throwIfAborted()
+  const previous = readyFrames.get(frame)
+  readyFrames.delete(frame)
+  // 官方新建按钮已经回到首页。跨工作区时必须重新传入草稿的 workspaceUri。
+  const reuse = previous?.url === url && (first !== undefined || !previous.id && previous.workspaceUri === workspaceUri)
+  let initialWorkspace = reuse ? previous.workspaceUri : workspaceUri
+  let onboarding = false
+  let current = first
+  let pending
+  let switching = reuse
+  let initialized = reuse
+  let fallback
+  function rememberPage() {
+    readyFrames.set(frame, { url, workspaceUri: initialWorkspace, id: current })
+  }
+  function arrived() {
+    clearTimeout(fallback)
+    switching = false
+    rememberPage()
+    callbacks.ready()
+  }
+  function load() {
+    switching = initialized = false
+    initialWorkspace = workspaceUri
+    frame.src = target.href
+  }
+  signal.addEventListener('abort', () => clearTimeout(fallback), { once: true })
+  const claim = async id => {
+    if (signal.aborted || !id || current === id || pending === id || !/^[\w-]+$/u.test(id)) return
+    readyFrames.delete(frame)
+    pending = id
+    try {
+      // 交接时只发标识。切走后仍让服务记录已启动的任务，但旧页面不能再改变选中项。
+      const { session } = await acpRequest('hub', {}, undefined, { agentId, view, sessionId: id })
+      if (!session || signal.aborted || pending !== id) return
+      current = id
+      rememberPage()
+      callbacks.adopt(session)
+    } catch (error) {
+      if (!signal.aborted && pending === id) callbacks.failed(error.message)
+    } finally {
+      if (pending === id) pending = undefined
+    }
+  }
+  const open = installAntigravityBridge(frame, target.origin, preferences(agentId), {
+    ready() {
+      if (initialized) return
+      initialized = true
+      callbacks.ready()
+    },
+    navigate(path) {
+      if (!initialized) return
+      // OpenConversation 的调用回执不能证明导航成功。旧页面迟到的 URL 和发送事件不做交接。
+      if (switching) {
+        if (path === '/c/' + current) arrived()
+        return
+      }
+      if (path === '/onboarding') {
+        onboarding = true
+        readyFrames.delete(frame)
+      }
+      if (path === '/') {
+        // 首次引导会丢掉 /c/<id>。只恢复用户原来打开的目标，不重发任何输入。
+        if (onboarding && current) open(current)
+        else if (current) {
+          current = pending = undefined
+          callbacks.draft()
+        }
+        if (!current && !pending) rememberPage()
+        onboarding = false
+      }
+      const id = /^\/c\/([\w-]+)$/u.exec(path)?.[1]
+      if (id && id === current) rememberPage()
+      else if (id) void claim(id)
+    },
+    sent(id) { if (initialized && !switching && !current) void claim(id) },
+    changed(rows) {
+      if (!Array.isArray(rows)) return
+      callbacks.changed(rows)
+    },
+  }, signal)
+  if (!reuse) load()
+  else if (previous.id === first) arrived()
+  else {
+    // 版本变化或页面未响应时仅重载目标，不重发用户输入。
+    fallback = setTimeout(load, 5000)
+    open(first)
   }
 }

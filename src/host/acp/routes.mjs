@@ -112,6 +112,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) 
         ...(connection === 'agent-host' && { connection, profileId, sourceId: next.id }),
         ...(connection === 'web-ui' && { connection }) }
     }
+    if (source) hubs.configure(source.id, startup)
     quota.configure(source?.brand || (current?.quota && !outdated()) ? startup : undefined)
     if (outdated()) for (const record of records.values()) record.pauseQueue()
     if (current?.transport.antigravityHome && !current.startup.connection) {
@@ -322,7 +323,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) 
       if (outdated() && !current.enablingWeb) {
         throw new AcpHostError('来源仍在处理上一次配置的任务。请等原任务结束后重新连接。', 409)
       }
-      return hubs.open(configuration, id, cwd, signal)
+      return hubs.open(source.id, id, cwd, signal)
     },
     hubChanged() {
       changes.dispatchEvent(new Event('directory'))

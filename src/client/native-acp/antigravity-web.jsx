@@ -18,8 +18,9 @@ const Reconnect = createContext(null)
 
 function HubFrame({ scope, visit, t, busy }) {
   const frame = useRef(null)
-  const [error, setError] = useState()
-  const [loading, setLoading] = useState(true)
+  const [status, setStatus] = useState()
+  const error = status?.visit === visit && status.error
+  const loading = status?.visit !== visit
   const [attempt, retry] = useState(0)
   const { sessions } = visit.source
   const row = useSyncExternalStore(sessions.list.subscribe, () => sessions.list.getSnapshot().byId[visit.raw])
@@ -43,7 +44,7 @@ function HubFrame({ scope, visit, t, busy }) {
     function failed(message) {
       if (!selected()) return
       owner.abort()
-      setError(message || t('failed'))
+      setStatus({ visit, error: message || t('failed') })
     }
     function select(id) {
       if (!selected()) return
@@ -56,7 +57,11 @@ function HubFrame({ scope, visit, t, busy }) {
       occupied() {
         if (selected()) busy(visit.id)
       },
-      ready() { clearTimeout(timer); setLoading(false) },
+      ready() {
+        if (!selected()) return
+        clearTimeout(timer)
+        setStatus({ visit })
+      },
       adopt(info) {
         if (!selected()) return
         source.web.adopt(visit.raw, info, select)
@@ -65,7 +70,8 @@ function HubFrame({ scope, visit, t, busy }) {
       async draft() {
         if (!selected()) return
         const id = await source.sessions.create({ cwd: visit.info.cwd })
-        if (selected()) { visit.raw = id; select(id) }
+        // 新草稿独立取得视图，让原会话即使尚未首发也能交还给其他入口。
+        if (selected()) navigation.openSession(source.sessionId(id))
       },
       changed(rows) {
         if (selected()) source.web.changed(rows)
@@ -77,14 +83,13 @@ function HubFrame({ scope, visit, t, busy }) {
   }, [visit, attempt])
 
   return <div className={browser.content}>
-    {!error && <iframe ref={frame} title="Antigravity" className={browser.frame}
-      sandbox={WEB_BROWSER_SANDBOX} referrerPolicy="no-referrer" />}
+    {!error && <iframe ref={frame} title="Antigravity" inert={loading} hidden={loading}
+      className={loading ? undefined : browser.frame} sandbox={WEB_BROWSER_SANDBOX} referrerPolicy="no-referrer" />}
     {(error || loading) && <div role={error ? 'alert' : 'status'} className={browser.restore}>
       <span className={browser.restoreLabel}>Antigravity</span>
       <p className={browser.restoreTitle}>{error ?? t('loading')}</p>
       {error && <Button variant="outline" onClick={() => {
-        setError(undefined)
-        setLoading(true)
+        setStatus(undefined)
         retry(value => value + 1)
       }}>{t('retry')}</Button>}
     </div>}
@@ -113,7 +118,7 @@ function Main({ scope, combined, t, children }) {
   </Reconnect.Provider>
   return <div className={conversation.root} data-antigravity-session={sessionId}>
     <HeaderOnly.Provider value={true}>{children}</HeaderOnly.Provider>
-    <HubFrame key={source.sessionId(visit.info.sessionId)} {...{ scope, visit, t }} busy={setBlocked} />
+    <HubFrame key={source.id} {...{ scope, visit, t }} busy={setBlocked} />
   </div>
 }
 
