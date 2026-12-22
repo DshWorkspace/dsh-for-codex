@@ -6,8 +6,9 @@ import { fileURLToPath } from 'node:url'
 import { transformSync } from 'esbuild'
 import {
   bindPredictionKeyboard, canDisplayPrediction, createSessionPredictionTracker, isInputStateEmpty,
-  isMobilePredictionDevice, isPredictionEligible, normalizePredictionCache, updatePredictionCache,
+  isMobilePredictionDevice, isPredictionEligible,
 } from '../src/client/native-dsh/composer-predictions-state.js'
+import { normalizePredictionEntry } from '../src/shared/composer-predictions.js'
 
 function baseContext(overrides = {}) {
   return {
@@ -188,26 +189,13 @@ test('打开历史会话与冷会话不触发预测，实时新轮次完成后�
   assert.equal(observed.at(-1), null)
 })
 
-test('预测持久化缓存支持跨挂载复用、淘汰上限以及在接受/忽略/新轮次/压缩时清除', () => {
-  const dirty = normalizePredictionCache({
-    good: { turnId: 't1', text: '  保留  ', updatedAt: 10 },
-    bad1: { turnId: '', text: 'x' },
-    bad2: { turnId: 't2', text: '   ' },
-    bad3: null,
-  })
-  assert.deepEqual(dirty, { good: { turnId: 't1', text: '保留', updatedAt: 10 } })
+test('预测缓存支持异步从 Host 恢复、跨挂载复用以及在接受/忽略/新轮次/压缩时精确清除', () => {
+  assert.deepEqual(normalizePredictionEntry({ turnId: 't1', text: '  保留  ', updatedAt: 10 }), { turnId: 't1', text: '保留', updatedAt: 10 })
+  assert.equal(normalizePredictionEntry({ turnId: '', text: 'x' }), null)
+  assert.equal(normalizePredictionEntry({ turnId: 't2', text: '   ' }), null)
+  assert.equal(normalizePredictionEntry(null), null)
 
-  let cache = {}
-  for (let i = 0; i < 105; i++) {
-    cache = updatePredictionCache(cache, `s-${i}`, { turnId: `t-${i}`, text: `msg-${i}`, updatedAt: i })
-  }
-  assert.equal(Object.keys(cache).length, 100)
-  assert.equal('s-0' in cache, false)
-  assert.equal('s-104' in cache, true)
-  cache = updatePredictionCache(cache, 's-104', null)
-  assert.equal('s-104' in cache, false)
-
-  // 重新打开会话时若同轮次已有缓存，直接展示且不发起新请求；新轮次/dismiss/压缩才清除。
+  // 重新打开会话时若 Host 异步返回同轮次缓存，直接展示且不发起新请求；dispose 不清除 Host 缓存。
   const calls = []
   const cachedWrites = []
   const coldState = baseContext({
@@ -218,32 +206,45 @@ test('预测持久化缓存支持跨挂载复用、淘汰上限以及在接受/�
   })
   const tracker = createSessionPredictionTracker({
     threadId: 'thread-cached',
-    initialCached: { turnId: 'turn-1', text: '已缓存建议' },
-    onCacheChange: next => cachedWrites.push(next),
+    onCacheChange: (next, clearedTurnId) => cachedWrites.push([next, clearedTurnId]),
     requestPrediction: params => { calls.push(params); return { suggestion: '不应调用' } },
     onChange: () => {},
   })
   assert.equal(canDisplayPrediction(coldState), true)
   assert.equal(isPredictionEligible(coldState), false)
   tracker.evaluate(coldState)
+  assert.equal(tracker.getActive(), null)
+  tracker.hydrateCached({ turnId: 'turn-1', text: '已缓存建议' })
   assert.equal(calls.length, 0)
   assert.deepEqual(tracker.getActive(), { text: '已缓存建议', turnId: 'turn-1' })
 
+  // 迟到的旧轮次缓存不会被采纳。
+  const trackerOld = createSessionPredictionTracker({
+    threadId: 'thread-old',
+    requestPrediction: params => { calls.push(params); return { suggestion: '不应调用' } },
+    onChange: () => {},
+  })
+  trackerOld.evaluate(coldState)
+  trackerOld.hydrateCached({ turnId: 'turn-0', text: '旧建议' })
+  assert.equal(trackerOld.getActive(), null)
+
   // dispose 仅隐藏展示，不清持久缓存。
   tracker.dispose()
-  assert.deepEqual(cachedWrites, [])
+  assert.deepEqual(cachedWrites, [[{ text: '已缓存建议', turnId: 'turn-1' }, undefined]])
 
-  // dismiss 会清除持久缓存。
+  // dismiss 会携带 turnId 通知清除持久缓存，且之后迟到的 hydrate 不会让它复活。
   const tracker2 = createSessionPredictionTracker({
     threadId: 'thread-cached',
     initialCached: { turnId: 'turn-1', text: '已缓存建议' },
-    onCacheChange: next => cachedWrites.push(next),
+    onCacheChange: (next, clearedTurnId) => cachedWrites.push([next, clearedTurnId]),
     requestPrediction: params => { calls.push(params); return { suggestion: '不应调用' } },
     onChange: () => {},
   })
   tracker2.evaluate(coldState)
   tracker2.dismiss()
-  assert.deepEqual(cachedWrites, [null])
+  tracker2.hydrateCached({ turnId: 'turn-1', text: '不应复活' })
+  assert.equal(tracker2.getActive(), null)
+  assert.deepEqual(cachedWrites.at(-1), [null, 'turn-1'])
 })
 
 test('打开时已在运行中的会话在当前轮次完成后正常触发预测', async () => {
@@ -432,6 +433,8 @@ test('installComposerPredictions 注册设置开关并按预测状态动态挂�
     export async function requestComposerPrediction(params) {
       return { suggestion: '下一步跑构建', sourceTurnId: params.expectedTurnId }
     }
+    export async function readComposerPrediction() { return { prediction: null } }
+    export async function clearComposerPrediction() { return { cleared: true } }
     export async function writeCodexCapability(_, body) { return body }
   `)}`
 

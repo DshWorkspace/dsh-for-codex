@@ -15,46 +15,6 @@ export function isInputStateEmpty(inputState) {
   return inputState.phase === 'plain' && !inputState.draft && !(inputState.attachmentIds?.length > 0)
 }
 
-const maxCachedPredictions = 100
-
-/** 规范化持久化预测表，仅保留结构合法的条目。 */
-export function normalizePredictionCache(saved) {
-  if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {}
-  const result = {}
-  for (const [sessionId, entry] of Object.entries(saved)) {
-    if (!entry || typeof entry !== 'object') continue
-    if (typeof entry.turnId !== 'string' || !entry.turnId) continue
-    if (typeof entry.text !== 'string' || !entry.text.trim()) continue
-    result[sessionId] = {
-      turnId: entry.turnId,
-      text: entry.text.trim(),
-      updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : 0,
-    }
-  }
-  return result
-}
-
-/** 写入或移除单条会话预测，超出上限时淘汰最旧记录。 */
-export function updatePredictionCache(cache, sessionId, entry, now = Date.now) {
-  const next = { ...cache }
-  if (!entry) {
-    if (!(sessionId in next)) return cache
-    delete next[sessionId]
-    return next
-  }
-  next[sessionId] = {
-    turnId: entry.turnId,
-    text: entry.text.trim(),
-    updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : now(),
-  }
-  const keys = Object.keys(next)
-  if (keys.length > maxCachedPredictions) {
-    keys.sort((a, b) => (next[a].updatedAt ?? 0) - (next[b].updatedAt ?? 0))
-    for (const key of keys.slice(0, keys.length - maxCachedPredictions)) delete next[key]
-  }
-  return next
-}
-
 /** 判断会话当前是否允许展示已缓存的预测（不要求实时连接仍为 idle，允许后台卸载和历史态复用）。 */
 export function canDisplayPrediction({
   enabled, sessionState, planActive, queuedCount, pendingInteractions, modelSelection, inputState, goalActive,
@@ -80,7 +40,7 @@ export function isPredictionEligible(context) {
 
 /**
  * 跟踪单条 Codex 会话的实时轮次完成并管理预测生命周期。
- * 已获得的预测会通过可选缓存持久保留：切走、会话后台卸载、输入后删空都只隐藏而不丢失；
+ * 已获得的预测会通过可选缓存（内存 + Host 持久化）保留：切走、刷新、会话后台卸载、输入后删空都只隐藏而不丢失；
  * 仅在用户接受、Esc 忽略、新轮次开始、或会话归档/移除/压缩时真正清除。
  */
 export function createSessionPredictionTracker({
@@ -95,10 +55,12 @@ export function createSessionPredictionTracker({
   let seenOpen = false
   let baselineTurnId
   let sawRunning = false
+  let dismissedManually = false
   let requestedTurnId = initialCached?.turnId
   let cached = initialCached?.text && initialCached?.turnId ? { text: initialCached.text, turnId: initialCached.turnId } : null
   let visible = null
   let inFlight = null
+  let lastContext = null
   let disposed = false
 
   function publish(next) {
@@ -108,9 +70,10 @@ export function createSessionPredictionTracker({
   }
 
   function setCached(next) {
+    const previousTurnId = cached?.turnId
     if (cached?.text === next?.text && cached?.turnId === next?.turnId) return
     cached = next
-    onCacheChange?.(next)
+    onCacheChange?.(next, next === null ? previousTurnId : undefined)
   }
 
   function cancelInFlight() {
@@ -138,8 +101,29 @@ export function createSessionPredictionTracker({
     return false
   }
 
+  function hydrateCached(entry) {
+    if (disposed || !entry?.text || !entry?.turnId) return
+    if (cached || inFlight || sawRunning || dismissedManually) return
+    const next = { text: entry.text.trim(), turnId: entry.turnId }
+    if (!next.text) return
+    if (!seenOpen) {
+      cached = next
+      requestedTurnId = next.turnId
+      return
+    }
+    const latest = lastContext?.readLatest?.() ?? lastContext
+    const currentTurnId = latest?.sessionState?.live?.lastTurnId
+    if (!latest || shouldInvalidateCache(latest.sessionState) || latest.sessionState?.running) return
+    if (currentTurnId && currentTurnId !== next.turnId) return
+    cached = next
+    requestedTurnId = next.turnId
+    onCacheChange?.(next)
+    if (canDisplay(latest)) publish(next)
+  }
+
   function evaluate(context) {
     if (disposed) return
+    lastContext = context
     const { sessionState } = context
     if (!sessionState) {
       cancelInFlight()
@@ -173,6 +157,7 @@ export function createSessionPredictionTracker({
 
     if (sessionState.running && sessionState.live?.activeTurnId) {
       sawRunning = true
+      dismissedManually = false
       clearAll()
       return
     }
@@ -205,6 +190,7 @@ export function createSessionPredictionTracker({
 
     requestedTurnId = turnId
     sawRunning = false
+    dismissedManually = false
     cancelInFlight()
     const controller = new AbortController()
     inFlight = { turnId, controller }
@@ -214,7 +200,7 @@ export function createSessionPredictionTracker({
         inFlight = null
         const text = typeof result?.suggestion === 'string' && result.suggestion.trim() ? result.suggestion.trim() : null
         if (!text) return
-        // 先核对轮次未过期并写入持久缓存；即便用户在等待结束时恰好正在输入，删空后仍可立即复用。
+        // 先核对轮次未过期并写入缓存；即便用户在等待结束时恰好正在输入，删空后仍可立即复用。
         const latest = context.readLatest?.() ?? context
         if (shouldInvalidateCache(latest.sessionState) || latest.sessionState?.running || latest.sessionState?.live?.lastTurnId !== turnId) return
         const next = { text, turnId }
@@ -228,7 +214,11 @@ export function createSessionPredictionTracker({
 
   return {
     evaluate,
-    dismiss: clearAll,
+    hydrateCached,
+    dismiss() {
+      dismissedManually = true
+      clearAll()
+    },
     getActive: () => visible,
     getCached: () => cached,
     dispose() {

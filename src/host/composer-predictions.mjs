@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline'
 import { connect as tlsConnect } from 'node:tls'
 import {
   buildPredictionPrompt, defaultPredictionSettings, isPredictionSettingValue,
-  parsePredictionText, predictionsEndpoint, predictionSettingsEndpoint,
+  normalizePredictionEntry, parsePredictionText, predictionCacheEndpoint, predictionsEndpoint, predictionSettingsEndpoint,
 } from '../shared/composer-predictions.js'
 import { subagentParentThreadId } from '../shared/codex-subagents.js'
 import { planModeOf } from '../shared/plan-mode.js'
@@ -229,6 +229,36 @@ export function createComposerPredictions(socketPath, ownerSignal, cacheDirector
     cacheDirectory && join(cacheDirectory, 'web-prediction-settings.json'),
     'preferences',
   )
+  const savedPredictions = createDefaultPreference(
+    cacheDirectory && join(cacheDirectory, 'web-predictions.json'),
+    'predictions',
+  )
+
+  function predictionMap(value) {
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+  }
+
+  async function readSavedPrediction(threadId) {
+    const map = predictionMap(await savedPredictions.get())
+    return Object.hasOwn(map, threadId) ? normalizePredictionEntry(map[threadId]) : null
+  }
+
+  async function savePrediction(threadId, entry) {
+    const normalized = normalizePredictionEntry(entry)
+    if (!normalized) return
+    await savedPredictions.update(previous => ({ ...predictionMap(previous), [threadId]: normalized }))
+  }
+
+  async function clearSavedPrediction(threadId, turnId) {
+    await savedPredictions.update(previous => {
+      const map = predictionMap(previous)
+      if (!Object.hasOwn(map, threadId)) return map
+      if (turnId && map[threadId]?.turnId !== turnId) return map
+      const next = { ...map }
+      delete next[threadId]
+      return next
+    })
+  }
 
   let cachedConfig
   let inFlightConfig
@@ -253,6 +283,19 @@ export function createComposerPredictions(socketPath, ownerSignal, cacheDirector
       signal.throwIfAborted()
       return { ...normalize(previous), ...patch }
     })
+  })
+
+  const cacheRoute = createCodexCapabilityRoute(predictionCacheEndpoint, undefined, async query => {
+    const threadId = typeof query.threadId === 'string' ? query.threadId.trim() : ''
+    if (!threadId) throw invalidCapabilityRequest('缺少线程标识。')
+    return { prediction: await readSavedPrediction(threadId) }
+  }, async (body, signal) => {
+    const threadId = typeof body.threadId === 'string' ? body.threadId.trim() : ''
+    const turnId = typeof body.turnId === 'string' ? body.turnId.trim() : ''
+    if (!threadId) throw invalidCapabilityRequest('缺少线程标识。')
+    signal.throwIfAborted()
+    await clearSavedPrediction(threadId, turnId || undefined)
+    return { cleared: true }
   })
 
   async function readConfig(codexHome, signal) {
@@ -377,7 +420,11 @@ export function createComposerPredictions(socketPath, ownerSignal, cacheDirector
       sampleRequestId = undefined
       if (signal.aborted) return { suggestion: null }
       const suggestion = parsePredictionText(response?.text)
-      return { suggestion, ...(suggestion && { sourceTurnId: response?.sourceTurnId ?? expectedTurnId }) }
+      const sourceTurnId = response?.sourceTurnId ?? expectedTurnId
+      if (suggestion) {
+        await savePrediction(threadId, { turnId: sourceTurnId, text: suggestion, updatedAt: now() })
+      }
+      return { suggestion, ...(suggestion && { sourceTurnId }) }
     } catch (error) {
       if (signal.aborted || error instanceof CodexRpcError) return { suggestion: null }
       return { suggestion: null }
@@ -404,5 +451,5 @@ export function createComposerPredictions(socketPath, ownerSignal, cacheDirector
     },
   }
 
-  return { settingsRoute, route, getSettings }
+  return { settingsRoute, cacheRoute, route, getSettings }
 }

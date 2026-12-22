@@ -2,16 +2,15 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import cssRow from '@deepseek-ai/dsh-client-ui-chat/src/client/settings/PreferenceRow.module.css'
 import { Button, ShortcutKeys, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useId, useState } from 'react'
-import { defaultPredictionSettings, predictionSettingsEndpoint } from '../../shared/composer-predictions.js'
-import { requestComposerPrediction, writeCodexCapability } from '../api.js'
+import { defaultPredictionSettings, normalizePredictionEntry, predictionSettingsEndpoint } from '../../shared/composer-predictions.js'
+import { clearComposerPrediction, readComposerPrediction, requestComposerPrediction, writeCodexCapability } from '../api.js'
 import { codexSettingsItem, createCodexPreference } from './codex-settings.jsx'
 import {
   bindPredictionKeyboard, canDisplayPrediction, createSessionPredictionTracker, isInputStateEmpty,
-  isMobilePredictionDevice, isPredictionEligible, normalizePredictionCache, updatePredictionCache,
+  isMobilePredictionDevice, isPredictionEligible,
 } from './composer-predictions-state.js'
 import css from './composer-predictions.module.css'
 
-const predictionCacheKey = 'dsh.codex.composer-predictions.v1'
 const placeholderSlot = 'conversation.input.placeholder'
 const locale = 'codex.composer-predictions'
 const labels = {
@@ -77,13 +76,7 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
   void preference.load()
 
   const predictions = createSnapshotStore(new Map())
-  const predictionCache = createSnapshotStore({}, { persist: { name: predictionCacheKey } })
-  const readCachedPrediction = sessionId => normalizePredictionCache(predictionCache.getSnapshot())[sessionId] ?? null
-  const writeCachedPrediction = (sessionId, entry) => {
-    const current = normalizePredictionCache(predictionCache.getSnapshot())
-    const updated = updatePredictionCache(current, sessionId, entry)
-    if (updated !== current) predictionCache.set(updated)
-  }
+  const memoryCache = new Map()
   const setSessionPrediction = (sessionId, next) => {
     const current = predictions.getSnapshot()
     const previous = current.get(sessionId) ?? null
@@ -176,15 +169,32 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
             readLatest: readContext,
           })
 
+          const cacheAbort = new AbortController()
           const tracker = createSessionPredictionTracker({
             threadId,
             requestPrediction: requestComposerPrediction,
             onChange: next => setSessionPrediction(sessionId, next),
-            initialCached: readCachedPrediction(sessionId),
-            onCacheChange: next => writeCachedPrediction(sessionId, next),
+            initialCached: memoryCache.get(threadId) ?? null,
+            onCacheChange: (next, clearedTurnId) => {
+              if (next) {
+                memoryCache.set(threadId, next)
+              } else {
+                memoryCache.delete(threadId)
+                void clearComposerPrediction(threadId, clearedTurnId, ownerSignal).catch(() => {})
+              }
+            },
             isEligible: isPredictionEligible,
             canDisplay: canDisplayPrediction,
           })
+          if (!memoryCache.has(threadId)) {
+            void readComposerPrediction(threadId, AbortSignal.any([cacheAbort.signal, ownerSignal]))
+              .then(result => {
+                if (cacheAbort.signal.aborted) return
+                const entry = normalizePredictionEntry(result?.prediction)
+                if (entry) tracker.hydrateCached(entry)
+              })
+              .catch(() => {})
+          }
 
           const sync = () => tracker.evaluate(readContext())
           const unsubscribers = [
@@ -214,6 +224,7 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
 
           sync()
           return () => {
+            cacheAbort.abort()
             unbindKeys()
             for (const stop of unsubscribers) stop()
             tracker.dispose()

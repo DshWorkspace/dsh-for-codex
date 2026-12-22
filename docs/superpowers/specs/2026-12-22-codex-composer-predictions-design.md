@@ -44,6 +44,7 @@ Host 侧复用本机 Codex 登录文件（`CODEX_HOME/auth.json`）只读获取�
 新增受保护路由：
 
 - `GET / POST /api/codex/prediction-settings`：读写 Profile 的 `{ enabled: boolean }` 偏好（默认 `{ enabled: true }`）。
+- `GET / POST /api/codex/predictions-cache`：读取或清除 Host 端持久化的单条会话预测（Profile 目录下 `web-predictions.json`，按原生 `threadId -> { turnId, text, updatedAt }` 原子存储；`POST` 传入 `turnId` 时仅在轮次匹配时删除，避免误删更新轮次）。
 - `POST /api/codex/predictions`：接收 `{ threadId, expectedTurnId }`，校验开关、ChatGPT 登录态、远程配置、已加载非归档持久主会话、空闲状态、非 Plan 模式、未压缩状态、提供商与模型资格后，通过现有 `openCodexReader`（保持 DSH 自身 `clientInfo`，不伪装 Desktop）调用 `thread/sample`：
   - `threadId`、`expectedTurnId`、`prompt`、`effort`、`disableMcp: true`
   - `threadSource: 'composer_predictions'`、`turnTrigger: 'composer_predictions'`
@@ -57,7 +58,7 @@ Host 侧复用本机 Codex 登录文件（`CODEX_HOME/auth.json`）只读获取�
 - **占位显示**：注册到 DSH 原生 `conversation.input.placeholder` 链式插槽。仅当当前会话存在有效预测、输入框为空且可编辑时渲染预测文本与按键提示；其余情况返回 `null`，沿用 DSH 原生占位文案。
 - **按键提示**：桌面端在右侧显示 `Tab`，移动端（依据触屏模态 / `pointer: coarse`）显示 `Space`，复用 DSH 原生 `ShortcutKeys`（默认 `variant="plain"`，无深色 tooltip 底色）。
 - **单行超长截断布局**：DSH 原生 `.placeholder` 使用块级单行省略；本功能在占位容器内采用极简 flex 行布局（`width: 100%`、`justify-content: space-between`，正文单行省略，右侧键帽 `flex: none`），颜色、字号与按键外观全复用原生，确保按键右对齐且超长预测仍保留末尾 `Tab` / `Space` 可见。
-- **持久化与缓存保留**：已获得的预测按 `sessionId -> { turnId, text, updatedAt }` 持久化保存在浏览器（`dsh.codex.composer-predictions.v1`，最多保留最近 100 条）。切走会话、刷新页面、会话后台自动卸载为 `notLoaded`、输入文字后删空、或临时切进 Plan 模式再切回时均保留同一轮次的预测（仅暂时隐藏，恢复空输入可编辑状态后重新显示），且打开已有同轮预测的会话时不再重复请求。
+- **持久化与缓存保留**：已获得的预测由 Host 在 `POST /api/codex/predictions` 成功时直接原子写入 Profile 的 `web-predictions.json`（按原生 `threadId` 键存储，独立模式与聚合模式以及跨设备/浏览器共用，不占浏览器 `localStorage` 配额也不设 100 条上限），浏览器仅保留同标签页内存缓存并按需通过 `GET /api/codex/predictions-cache` 恢复。切走会话、刷新页面、会话后台自动卸载为 `notLoaded`、输入文字后删空、或临时切进 Plan 模式再切回时均保留同一轮次的预测（仅暂时隐藏，恢复空输入可编辑状态后重新显示），且打开已有同轮预测的会话时不再重复请求。
 - **键盘交互**：在空输入框、存在有效预测、非输入法组合态且无补全菜单消费该键时：
   - 桌面端无修饰键 `Tab`：将预测文本写入草稿并保持聚焦可编辑（不自动发送），清除当前预测及缓存；
   - 移动端无修饰键 `Space`：将预测文本写入草稿并保持聚焦可编辑（不自动发送），清除当前预测及缓存；

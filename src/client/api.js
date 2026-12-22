@@ -107,6 +107,16 @@ export function requestComposerPrediction(parameters, signal) {
   return writeAction('predictions', parameters, signal)
 }
 
+/** 读取 Host 端持久化的单条 Codex 会话预测文本。 */
+export function readComposerPrediction(threadId, signal) {
+  return readPage('predictions-cache', { threadId }, signal)
+}
+
+/** 清除 Host 端持久化的单条 Codex 会话预测文本（传 turnId 时避免误删更新轮次）。 */
+export function clearComposerPrediction(threadId, turnId, signal) {
+  return writeAction('predictions-cache', { threadId, ...(turnId && { turnId }) }, signal)
+}
+
 export function writePermissionAction(parameters, signal) {
   return writeAction('permission-action', parameters, signal)
 }

@@ -175,6 +175,50 @@ test('POST /api/codex/predictions 传递公开 composer_predictions 参数、缓
   assert.equal(native.calls.filter(c => c.method === 'thread/sample').length, sampleCountBefore)
 })
 
+test('predictions-cache 跨实例持久化保存并按 turnId 精确清除', async t => {
+  await mkdir('.runtime', { recursive: true })
+  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'pred-cache-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+
+  const native = await nativeRpc(t, method => {
+    if (method === 'thread/read') {
+      return { thread: { id: 't1', status: { type: 'idle' }, source: 'cli', modelProvider: 'openai', model: 'gpt-6.3-astra' } }
+    }
+    if (method === 'thread/queue/list') return { data: [] }
+    if (method === 'thread/sample') {
+      return { text: JSON.stringify({ suggestion: '继续验证' }), sourceTurnId: 'turn-2' }
+    }
+    throw new Error('unexpected ' + method)
+  })
+
+  const first = createComposerPredictions(native.socketPath, native.signal, dir, {
+    readAuth: async () => ({ cacheKey: 'k1', accessToken: 'tok' }),
+    fetchJson: async () => sampleConfig,
+    now: () => 123456,
+  })
+  const sampled = await (await post(first.route, { threadId: 't1', expectedTurnId: 'turn-2' })).json()
+  assert.deepEqual(sampled, { suggestion: '继续验证', sourceTurnId: 'turn-2' })
+
+  // 模拟 Host 重启后新建实例读取持久化文件。
+  const reloaded = createComposerPredictions(native.socketPath, native.signal, dir)
+  const readRes = await reloaded.cacheRoute.fetch(new Request('http://localhost/api/codex/predictions-cache?threadId=t1'))
+  assert.equal(readRes.status, 200)
+  assert.deepEqual(await readRes.json(), { prediction: { turnId: 'turn-2', text: '继续验证', updatedAt: 123456 } })
+
+  // 传旧 turnId 不会误删更新的 turn-2。
+  await post(reloaded.cacheRoute, { threadId: 't1', turnId: 'turn-1' })
+  const stillThere = await reloaded.cacheRoute.fetch(new Request('http://localhost/api/codex/predictions-cache?threadId=t1'))
+  assert.deepEqual(await stillThere.json(), { prediction: { turnId: 'turn-2', text: '继续验证', updatedAt: 123456 } })
+
+  // 传匹配 turnId 时精确清除。
+  await post(reloaded.cacheRoute, { threadId: 't1', turnId: 'turn-2' })
+  const cleared = await reloaded.cacheRoute.fetch(new Request('http://localhost/api/codex/predictions-cache?threadId=t1'))
+  assert.deepEqual(await cleared.json(), { prediction: null })
+
+  // 缺少 threadId 返回 400。
+  assert.equal((await reloaded.cacheRoute.fetch(new Request('http://localhost/api/codex/predictions-cache'))).status, 400)
+})
+
 test('预测请求在途被浏览器中止时向 App Server 发送 thread/sample/cancel', { timeout: 10_000 }, async t => {
   await mkdir('.runtime', { recursive: true })
   const dir = await mkdtemp(join(process.cwd(), '.runtime', 'pred-cancel-'))

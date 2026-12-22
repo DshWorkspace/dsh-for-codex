@@ -129,6 +129,7 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
     createAuxiliaryStructuredRoute(socketPath, ownerSignal),
     historyPreferences.route,
     predictions.settingsRoute,
+    predictions.cacheRoute,
     predictions.route,
     createThreadActionRoute(socketPath, ownerSignal, submit, backgroundTerminals, permissions, titles, models),
     commands,

@@ -1,7 +1,16 @@
 export const predictionSettingsEndpoint = 'prediction-settings'
 export const predictionsEndpoint = 'predictions'
+export const predictionCacheEndpoint = 'predictions-cache'
 
 export const defaultPredictionSettings = Object.freeze({ enabled: true })
+
+export function normalizePredictionEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  const turnId = typeof entry.turnId === 'string' ? entry.turnId.trim() : ''
+  const text = typeof entry.text === 'string' ? entry.text.trim() : ''
+  if (!turnId || !text) return null
+  return { turnId, text, updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : 0 }
+}
 
 export const predictionOutputSchema = Object.freeze({
   type: 'object',
