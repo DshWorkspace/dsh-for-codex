@@ -94,7 +94,7 @@ Hub 与 ACP 按数据目录和会话 ID 共享占用检查。每个打开请求�
 
 [agy Web UI 的 DSH 扩展](superpowers/specs/2026-12-22-antigravity-web-ui-extension-design.md)随插件交付。独立服务为每个受管 Hub 提供一个同寿命的回环代理，只向固定上游转发 HTTP 与 WebSocket，校验入口和来源后映射地址。仅在 DSH 嵌入的聊天页载入页面脚本。脚本和父页面校验来源与窗口，按当前路由绑定独立的 MessageChannel。扩展布局使用内存路由，页内切换后 iframe 地址可能保持不变。绑定和使用通道时按官方 `GetUrl` 使用的路由状态核对目标。切换和重新加载使旧通道失效。代理保留官方认证和 CSP，不解析消息帧。
 
-agy 1.6.1 的扩展布局会优先向编辑器发送 `OpenFile` 和 `OpenArtifact`。页面扩展在点击或键盘激活时从 React 上下文取得 `windowNavigationFeature`，仅移除这两项宿主回调，解绑时恢复。官方导航逻辑自行打开 agy 内置侧栏并处理文件权限、行号和 Artifact。DSH 的窗口消息桥仍拒绝文件请求。该适配依赖官方页面的 React 实现，升级后需在真实页面验证。
+agy 1.6.1 的扩展布局会优先向编辑器发送 `OpenFile`、`OpenArtifact` 和 `AddAgentEdit`。页面扩展在点击或键盘激活时从 React 上下文取得 `windowNavigationFeature`，移除这三项宿主回调，并恢复扩展布局默认关闭的 `reviewTab`，解绑时还原。官方导航逻辑自行打开 agy 内置侧栏并处理文件权限、行号、Artifact 和本轮变更审阅。DSH 的窗口消息桥仍拒绝文件请求。该适配依赖官方页面的 React 实现，升级后需在真实页面验证。
 
 草稿功能只观察主聊天框的 Lexical 编辑状态。DSH 按 Profile、来源及会话在浏览器本地保存纯文本。首发前按工作区找回本地占位身份，正式归属确认后移交本次首发。发送前保留文本及原生轮次位置，通过已有 ACP 历史投影核对新增的用户输入。重复文本逐条核对，断联后不重发。官方输入框为空时通过纯文本粘贴回填未发稿并核对结果，不读写系统剪贴板。未确认的提交、回填冲突和存储错误由 DSH 标题栏提示。
 

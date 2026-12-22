@@ -137,7 +137,7 @@ function pageGlobals(t, globals) {
   }
 }
 
-test('同一 agy 页面切换后按实际路由绑定内置侧栏，只接管文件和产物，解绑保留官方更新', async t => {
+test('同一 agy 页面按实际路由绑定文件、产物和本轮 Review，解绑保留官方更新', async t => {
   const origin = 'http://localhost:3190'
   const parent = { postMessage() {} }
   const frame = new EventTarget()
@@ -156,10 +156,13 @@ test('同一 agy 页面切换后按实际路由绑定内置侧栏，只接管文
       data: { type: 'dsh-agy-bind', path } }))
     return port
   }
-  const navigation = { delegatesToHost: true, openFile() {}, openArtifact() {}, openDiff() {}, openExternalUrl() {} }
+  const navigation = { delegatesToHost: true, openFile() {}, openArtifact() {}, addAgentEdit() {}, openDiff() {}, openExternalUrl() {} }
   const initial = { ...navigation }
-  const provider = value => ({ memoizedProps: { value: { getCache: new Map([['windowNavigationFeature', value]]) } } })
-  const target = { __reactFiber$test: { return: provider(navigation) } }
+  const provider = (value, reviewTab) => ({ memoizedProps: { value: { getCache: new Map([
+    ['windowNavigationFeature', value], ['reviewTab', reviewTab],
+  ]) } } })
+  const review = { isEnabled: false }
+  const target = { __reactFiber$test: { return: provider(navigation, review) } }
   const activate = (type = 'click', key) => {
     const event = Object.assign(new Event(type), { key })
     Object.defineProperty(event, 'target', { value: target })
@@ -169,24 +172,32 @@ test('同一 agy 页面切换后按实际路由绑定内置侧栏，只接管文
   route.pathname = '/c/second'
   activate()
   assert.deepEqual(navigation, initial)
+  assert.equal(review.isEnabled, false)
   assert.equal(bind('/c/first').onmessage, undefined)
   const port = bind('/c/second')
   activate()
   assert.equal(navigation.openFile, undefined)
   assert.equal(navigation.openArtifact, undefined)
+  assert.equal(navigation.addAgentEdit, undefined)
+  assert.equal(review.isEnabled, true)
   assert.equal(navigation.openDiff, initial.openDiff)
   assert.equal(navigation.openExternalUrl, initial.openExternalUrl)
   const next = { ...initial }
-  target.__reactFiber$test.return.alternate = provider(next)
+  const enabled = { isEnabled: true }
+  target.__reactFiber$test.return.alternate = provider(next, enabled)
   activate('keydown', 'Enter')
   assert.equal(next.openFile, undefined)
   assert.equal(next.openArtifact, undefined)
+  assert.equal(next.addAgentEdit, undefined)
+  assert.equal(enabled.isEnabled, true)
   const updated = () => {}
   next.openArtifact = updated
   await port.onmessage({ data: { type: 'release' } })
   activate()
   assert.deepEqual(navigation, initial)
   assert.deepEqual(next, { ...initial, openArtifact: updated })
+  assert.equal(review.isEnabled, false)
+  assert.equal(enabled.isEnabled, true)
 })
 
 test('已有输入时不自动拼接，回填冲突不改变新稿，手动恢复收到确认后才移出待核对', () => {
