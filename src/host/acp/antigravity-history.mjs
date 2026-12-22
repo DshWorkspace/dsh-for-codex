@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { open } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { dirname, isAbsolute, join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock'
 import { acpAgentBrand } from '../../shared/acp-presets.js'
@@ -11,24 +10,13 @@ import { replayEntry } from './history-read.mjs'
 import { antigravityDiagnostic, antigravityError, antigravityOutcome, antigravityPendingStep,
   antigravityRunningSchedules, antigravityTimings } from './antigravity-outcome.mjs'
 import { antigravityLaunch, antigravityMessage, antigravityNotification, antigravityTasks } from './antigravity-tasks.mjs'
-import { runningSummary } from './antigravity-subagents.mjs'
+import { antigravityDirectories, runningSummary } from './antigravity-directory.mjs'
 import { antigravityAnswers, antigravityQuestions } from './antigravity-questions.mjs'
 
 /** 只解析本机 agy 的数据目录。CLI 自身的日志目录 cli_dir_name 不影响会话库。 */
 export function antigravityPaths({ command, args = [], env = {} }) {
   if (acpAgentBrand(command) !== 'antigravity' || args[0] !== 'acp') return
-  const home = (process.platform === 'win32' ? env.USERPROFILE : env.HOME) || homedir()
-  let gemini = join(home, '.gemini')
-  let app = 'antigravity-cli'
-  for (let i = 1; i < args.length; i++) {
-    const flag = /^--(gemini[-_]dir|app[-_]data[-_]dir)(?:=(.*))?$/.exec(args[i])
-    if (!flag) continue
-    const value = flag[2] ?? args[++i]
-    if (!value) return
-    if (flag[1].startsWith('app')) app = value
-    else if (isAbsolute(value)) gemini = value
-  }
-  return { gemini, app, home: join(gemini, app) }
+  return antigravityDirectories(args.slice(1), env, true)
 }
 
 export function antigravityHome(config) {

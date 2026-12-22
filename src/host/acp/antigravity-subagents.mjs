@@ -2,11 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
-import { watchNativeFiles } from '../history-watch.mjs'
-
-export function runningSummary(row) {
-  return !row?.killed && (Boolean(row?.not_fully_idle) || row?.status === 'CASCADE_RUN_STATUS_RUNNING')
-}
+import { runningSummary, watchSummaryFiles } from './antigravity-directory.mjs'
 
 /** 目录只读关系和状态，不查询正文、预览或原始摘要。旧版缺少附加状态时仍能确认父级。 */
 function children(home) {
@@ -68,20 +64,14 @@ export async function antigravitySessions(home, rows, records, cwd, previous) {
 
 /** 每个 agy 连接共用一次目录监听。普通正文引起的时间戳变化不触发全量 ACP 分页。 */
 export function watchAntigravitySubagents(home, signal, notify, includeRoots = false) {
-  const path = join(home, 'conversation_summaries.db')
   const membership = () => children(home)?.map(row =>
     [row.conversation_id, row.parent_conversation_id, row.agent_name, runningSummary(row)])
   let previous = !includeRoots && membership()
-  let timer
-  watchNativeFiles([path, path + '-wal'], () => {
-    timer ??= setTimeout(() => {
-      timer = undefined
-      if (includeRoots) return notify()
-      const current = membership()
-      if (!current || isDeepStrictEqual(current, previous)) return
-      previous = current
-      notify()
-    }, 100)
-  }, signal)
-  signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
+  watchSummaryFiles(home, signal, () => {
+    if (includeRoots) return notify()
+    const current = membership()
+    if (!current || isDeepStrictEqual(current, previous)) return
+    previous = current
+    notify()
+  })
 }

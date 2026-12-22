@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { createServer } from 'node:net'
-import { createInterface } from 'node:readline'
+import { localPort, readHubUrl } from './antigravity-extension/launch.mjs'
 import { pathToFileURL } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { isLocalSessionId } from '../../shared/local-session.js'
@@ -8,24 +7,13 @@ import { waitForRead } from '../../shared/wait-for-read.js'
 import { isWorkspaceDirectory } from '../workspace-paths.mjs'
 import { antigravityPaths, readAntigravityHistory, sessionSummary, terminalOwnsSession, watchAntigravity } from './antigravity-history.mjs'
 import { antigravityPendingStep } from './antigravity-outcome.mjs'
-import { runningSummary } from './antigravity-subagents.mjs'
-import { webConversation } from './antigravity-web.mjs'
+import { runningSummary, webConversation } from './antigravity-directory.mjs'
 import { serveAntigravityExtension } from './antigravity-extension/proxy.mjs'
 import { AcpHostError } from './errors.mjs'
 
 const unavailable = () => new AcpHostError('Antigravity Web UI 启动失败，请检查 agy 是否支持 --hub 及本机登录。', 503)
 const occupied = () => new AcpHostError('此会话正由其他入口使用。请在原入口处理，结束后再打开。', 409, 'antigravity/occupied')
 const encoder = new TextEncoder()
-
-// --hub-port=0 在 agy 中表示固定的 4400，不能用来隔离同时打开的会话。
-async function localPort() {
-  await using server = createServer()
-  await new Promise((resolve, reject) => {
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', resolve)
-  })
-  return server.address().port
-}
 
 /** 只接受本次子进程给出的回环入口。stdout 含有网页启动凭据，不能将原行或解析错误写入日志。 */
 async function launch(subprocess, config, paths, cwd, lifetime) {
@@ -38,23 +26,7 @@ async function launch(subprocess, config, paths, cwd, lifetime) {
   })
   const exit = () => lifetime.abort(unavailable())
   void child.done.then(exit, exit)
-  const ready = Promise.withResolvers()
-  const lines = createInterface({ input: child.stdout })
-  const fail = () => ready.reject(unavailable())
-  lines.on('error', fail)
-  lines.once('close', fail)
-  lines.on('line', line => {
-    const match = /http:\/\/(?:localhost|127\.0\.0\.1):\d+\/[^\s\x1b]+/.exec(line)
-    if (!match || !URL.canParse(match[0])) return
-    const url = new URL(match[0])
-    if (url.port === String(port) && url.hash) ready.resolve(url.href)
-  })
-  try {
-    return await waitForRead(ready.promise, AbortSignal.any([lifetime.signal, AbortSignal.timeout(60000)]))
-  } finally {
-    lines.close()
-    child.stdout.resume()
-  }
+  return readHubUrl(child.stdout, port, lifetime.signal)
 }
 
 // 不在普通目录、查询字符串或 WebSocket 重放缓存中传递启动地址。断开只释放这一份视图。

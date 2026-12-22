@@ -42,6 +42,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "build:agy-hub": "node scripts/build-agy-hub.mjs",
     "prepack": "npm run build",
     "package:plugin": "node scripts/package.mjs",
     "package:dev": "node scripts/package.mjs --dev",

@@ -82,6 +82,8 @@ Grok Agent Host 的 `turnSettled.stopReason` 和历史每轮的 `Run.interruptRe
 
 ### Antigravity Web UI
 
+独立命令 [agy-hub](superpowers/specs/2026-12-23-agy-hub-design.md) 与嵌入页共用本机回环代理、Hub 地址核对、原生摘要和目录监听。独立命令自行启动子进程，单文件构建包含独立页面脚本，无需 DSH 或 ACP 服务。只有独立模式提供启动凭据交换和只读目录流，按原生 ID 补充官方侧栏，保留官方交互和正文。嵌入页仍由 DSH 管理会话列表。
+
 [官方聊天区接入](superpowers/specs/2026-12-21-antigravity-web-ui-design.md)沿用同一个来源和会话 ID。新建 Antigravity 预设将 `connection` 设为 `web-ui`。旧配置不变。仅 `localhost` 和 `127.0.0.1` 的 DSH 页面使用官方聊天，其他页面仍使用 ACP。精确的 POST 入口由 DSH 限定为 Host 所有者，并在转发前核对回环 Origin 与 Host。包含启动凭据的地址只随当前视图的响应交付，不写入会话目录或偏好。
 
 独立服务按 Profile 和来源[复用一个常驻 Hub](superpowers/specs/2026-12-22-antigravity-hub-reuse-design.md)。首次打开本机聊天时启动 `agy --hub`，仅浏览目录不会启动进程。本机目录从只读的 `conversation_summaries.db` 取得根会话，沿用父子关系、历史订阅和输入检索。打开本地聊天不会为其执行 `agy acp`。远程和后台写入按需启动 ACP，使用 `--process-per-session` 避免在交接后复用旧轮次。

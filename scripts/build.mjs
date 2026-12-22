@@ -1,3 +1,4 @@
+import { buildAgyHub } from './build-agy-hub.mjs'
 import { build } from 'esbuild'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -111,3 +112,5 @@ export function createSessionMediaReferences(fileSystem) {
   const require = id => id === '@deepseek-ai/dsh-fs' ? fileSystem : hostRequire(id)` },
   footer: { js: '  return module.exports.SessionMediaReferences\n}' },
 })
+
+await buildAgyHub(outdir)

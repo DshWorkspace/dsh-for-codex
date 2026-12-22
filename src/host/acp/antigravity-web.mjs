@@ -1,40 +1,15 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
-import { fileURLToPath } from 'node:url'
 import { antigravityPaths } from './antigravity-history.mjs'
-import { runningSummary } from './antigravity-subagents.mjs'
+import { mainSummaries, webConversation } from './antigravity-directory.mjs'
 import { AcpHostError } from './errors.mjs'
 import { openAcpTransport } from './transport.mjs'
-
-// Hub 的本机目录只需要摘要。子会话仍由 antigravitySessions 从已校验的父会话展开。
-export function webConversation(row) {
-  if (!row || row.parent_conversation_id || !/^[\w-]+$/.test(row.conversation_id)) return
-  let directories
-  try {
-    directories = JSON.parse(row.workspace_uris).map(uri => fileURLToPath(uri))
-  } catch {
-    return
-  }
-  const [cwd, ...additionalDirectories] = directories
-  if (!cwd) return
-  const time = Date.parse(row.last_modified_time)
-  return {
-    sessionId: row.conversation_id, cwd, title: row.title || row.preview || undefined, running: runningSummary(row),
-    ...(additionalDirectories.length && { additionalDirectories }),
-    ...(Number.isFinite(time) && { updatedAt: new Date(time).toISOString() }),
-  }
-}
 
 export function webConversations(home, cwd) {
   const path = join(home, 'conversation_summaries.db')
   if (!existsSync(path)) return []
   try {
-    using db = new DatabaseSync(path, { readOnly: true })
-    // 与 agy 自己的 session/list 对齐。没有生成标题的记录使用原生短预览。
-    const rows = db.prepare(`SELECT conversation_id, coalesce(nullif(title, ''), preview) AS title,
-      workspace_uris, status, not_fully_idle, killed, last_modified_time
-      FROM conversation_summaries WHERE coalesce(parent_conversation_id, '') = ''`).all()
+    const rows = mainSummaries(home)
     return rows.map(webConversation).filter(row => row && (!cwd || row.cwd === cwd))
   } catch {
     throw new AcpHostError('无法读取 Antigravity 本机会话目录，请核对 agy 版本及数据目录。', 503)
