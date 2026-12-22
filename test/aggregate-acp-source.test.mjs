@@ -201,6 +201,33 @@ for (const local of [true, false]) {
   })
 }
 
+test('未打开官方页面的聚合侧栏从 Hub 目录恢复等待，处理后同一轮回到运行中', async t => {
+  const previous = globalThis.location
+  globalThis.location = new URL('http://localhost:3190/')
+  t.after(() => { globalThis.location = previous })
+  const { source, aggregate } = await fixture(t, false, { antigravity: true, sessionCapabilities: { list: {} } },
+    { id: 'my-agy', name: 'My Agent', brand: 'antigravity', connection: 'web-ui' })
+  const row = { ...info, running: true, hubActive: true, webWaiting: 'approval' }
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ sessions: [row] }))
+  const current = () => aggregate.sessions.list.getSnapshot().byId['my-agy:' + rawId]
+  const refresh = source.sessions.refresh()
+  // 目录请求在途时旧页面还可能发来变更。后台交互仍应随这次清单切换到正确类型。
+  source.web.changed([{ cascadeId: rawId, summary: { waitingSteps: [1] } }])
+  await refresh
+  assert.equal(current().webWaiting, 'approval')
+  assert.equal(current().running, true)
+  assert.equal(current().hubActive, true)
+  source.web.changed([{ cascadeId: rawId, summary: {} }])
+  assert.equal(current().webWaiting, 'approval')
+  row.webWaiting = 'question'
+  await source.sessions.refresh()
+  assert.equal(current().webWaiting, 'question')
+  delete row.webWaiting
+  await source.sessions.refresh()
+  assert.equal(current().webWaiting, undefined)
+  assert.equal(current().running, true)
+})
+
 test('自定义 ACP 来源在握手宣告额度后才请求，普通刷新不重复读，撤销能力后清空', async t => {
   const { source } = await fixture(t)
   const { accountQuota, capabilities } = source

@@ -104,10 +104,11 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     for (const info of infos.values()) {
       const { sessionId: id, cwd, parentId, updatedAt, blank, running, worktree, model } = info
       const title = (parentId && infos.get(parentId)?.childLabels?.[id]) || info.title
+      const waiting = web && running && (info.webWaiting || (info.waiting && (info.openQuestion ? 'question' : 'approval')))
       const row = byId[id] = {
         id, cwd, ...(worktree && { worktree }), ...(model && { model }), ...(title && { title }), displayTitle: title || directoryTitle(cwd),
         ...(info.hubActive && { hubActive: true }),
-        ...(info.waiting && running && { webWaiting: info.openQuestion ? 'question' : 'approval' }),
+        ...(waiting && { webWaiting: waiting }),
         updatedAt: Date.parse(updatedAt) || 0, blank: Boolean(blank), running: Boolean(running),
         retainedBy: retention.get(id)?.getSnapshot().retainedBy ?? {},
       }
@@ -154,7 +155,9 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     const previous = infos.get(sessionId)
     const next = { ...previous, ...info, ...observed }
     if (info && !Object.hasOwn(info, 'title')) delete next.title
-    if (!next.running) delete next.waiting
+    // 正文和 iframe 都可能早于原生审批回执。目录确认的等待优先，处理后不再沿用旧页面标记。
+    if (web && next.webWaiting) next.running = true
+    if (!next.running || next.webWaiting) delete next.waiting
     // 目录请求和实时快照可能乱序到达，保留已经显示的较新时间。
     const previousTime = Date.parse(previous?.updatedAt)
     const nextTime = Date.parse(next.updatedAt)
@@ -226,9 +229,11 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
         const ids = new Set()
         for (const info of result.sessions) {
           ids.add(info.sessionId)
-          if (infos.get(info.sessionId) === before.get(info.sessionId)) remember(info.sessionId, {
-            ...info, hubActive: info.hubActive === true,
-          })
+          const current = infos.get(info.sessionId)
+          const hub = { hubActive: info.hubActive === true, webWaiting: info.webWaiting }
+          if (current === before.get(info.sessionId)) remember(info.sessionId, info, hub)
+          // 正文流可能在清单返回前更新运行时间，但只有目录能报告后台 Hub 的交互和撤销。
+          else if (web && current) remember(info.sessionId, undefined, hub)
         }
         if (result.capabilities?.sessionCapabilities?.list) {
           for (const [id, info] of before) {
@@ -450,7 +455,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
         for (const { cascadeId, summary } of rows) {
           const info = infos.get(cascadeId)
           const waiting = Boolean(summary?.waitingSteps?.length)
-          if (info && !info.parentId && Boolean(info.waiting) !== waiting) {
+          if (info && !info.parentId && !info.webWaiting && Boolean(info.waiting) !== waiting) {
             infos.set(cascadeId, { ...info, waiting })
             changed = true
           }

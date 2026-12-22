@@ -258,6 +258,69 @@ test('只有定时器占用时 Web 目录显示空闲，原生摘要未变化的
   assert.equal((await list()).running, false)
 })
 
+test('切走后仅步骤库变化也能通知目录区分 MCP 审批、提问和普通生成', { timeout: 5000 }, async t => {
+  const f = await fixture(t)
+  f.add(sessionId)
+  f.add('other')
+  f.db.exec('UPDATE conversation_summaries SET not_fully_idle=1')
+  using db = new DatabaseSync(join(f.home, 'conversations', sessionId + '.db'))
+  db.exec('PRAGMA journal_mode=WAL; CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);'
+    + 'INSERT INTO steps VALUES (0, 14, 3, NULL), (1, 15, 8, NULL)')
+  const view = await f.open(sessionId)
+  view.close()
+  const list = async () => (await f.json('sessions', { agentId: 'fixture', web: '1' })).sessions
+  const catalog = await f.fetch('watch', { agentId: 'fixture', catalog: 1 }, { signal: t.signal })
+  const reader = catalog.body.getReader()
+  t.after(() => reader.cancel())
+  const current = async () => {
+    const rows = await list()
+    assert.equal(rows.find(row => row.sessionId === 'other').webWaiting, undefined)
+    assert.doesNotMatch(JSON.stringify(rows), /private-argument|call_mcp_tool/)
+    return rows.find(row => row.sessionId === sessionId)
+  }
+  await reader.read()
+  assert.equal((await current()).webWaiting, undefined)
+  // agy 1.6.1 的 metadata.toolCall 只需工具名，不能把参数送进目录。
+  const tool = name => protobuf.Writer.create().uint32(34).fork()
+    .uint32(18).string(name).uint32(26).string('private-argument').ldelim().finish()
+  const add = db.prepare('INSERT INTO steps VALUES (?, 132, 9, ?)')
+  db.exec('UPDATE steps SET status=3 WHERE idx=1')
+  add.run(2, tool('call_mcp_tool'))
+  await reader.read()
+  assert.equal((await current()).webWaiting, 'approval')
+  add.run(3, tool('ask_question'))
+  await reader.read()
+  assert.equal((await current()).webWaiting, 'question')
+  db.exec('UPDATE steps SET status=7 WHERE idx=3')
+  await reader.read()
+  assert.equal((await current()).webWaiting, 'approval')
+  db.exec('UPDATE steps SET status=7 WHERE idx=2')
+  await reader.read()
+  const resumed = await current()
+  assert.equal(resumed.running, true)
+  assert.equal(resumed.webWaiting, undefined)
+})
+
+test('Hub 只为本来源持有的会话恢复已有审批，进程退出后撤下等待标记', async t => {
+  const f = await fixture(t)
+  f.add(sessionId)
+  f.runtime.setAgents([f.config, { ...f.config, id: 'another' }])
+  using db = new DatabaseSync(join(f.home, 'conversations', sessionId + '.db'))
+  db.exec('CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER);'
+    + 'INSERT INTO steps VALUES (0, 14, 3), (1, 15, 3), (2, 132, 9)')
+  const current = async (agentId = 'fixture') => (await f.json('sessions', { agentId, web: '1' })).sessions[0]
+  assert.equal((await current()).webWaiting, undefined)
+  await f.open(sessionId)
+  assert.equal((await current()).webWaiting, 'approval')
+  assert.equal((await current()).running, true)
+  const other = await current('another')
+  assert.equal(other.hubActive, true)
+  assert.equal(other.webWaiting, undefined)
+  f.launches[0].exit()
+  await delay(0)
+  assert.equal((await current()).webWaiting, undefined)
+})
+
 test('同一会话并发只启动一次，关页等待审批时保留 Hub，收尾后回收', { timeout: 18000 }, async t => {
   const f = await fixture(t)
   f.add('pending')

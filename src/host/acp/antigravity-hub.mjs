@@ -142,6 +142,22 @@ export function createAntigravityHubs(subprocess, owner, acpBusy, changed) {
       sessions.set(address, session)
       hub.sessions.add(session)
       hub.released.delete(id)
+      if (!isLocalSessionId(id)) {
+        // 页面切走后不再有 iframe 通知。按 Hub 持有的会话订阅一次，和空闲交接共用监听。
+        session.watcher = new AbortController()
+        const signal = AbortSignal.any([session.watcher.signal, hub.lifetime.signal])
+        watchAntigravity(hub.home, id, (_, database) => {
+          if (database) {
+            const waiting = interaction(hub.home, id)
+            if (waiting !== session.waiting) {
+              session.waiting = waiting
+              changed(hub)
+            }
+          }
+          session.wake?.()
+        }, signal)
+        session.waiting = interaction(hub.home, id)
+      }
       changed(hub)
     } else if (session.hub !== hub || session.cwd !== cwd) throw occupied()
     session.idle?.abort()
@@ -150,13 +166,26 @@ export function createAntigravityHubs(subprocess, owner, acpBusy, changed) {
     return session
   }
 
+  function interaction(home, id) {
+    const pending = antigravityPendingStep(home, id)
+    if (pending === 'approval' || pending === 'question') return pending
+  }
+
+  // 目录也可能被已加载的只读历史覆盖。只在确认归属后合入当前交互，不传递操作句柄。
+  function catalogInfo(home, info, source) {
+    const session = sessions.get(key(home, info.sessionId))
+    if (!session) return info
+    const waiting = session.hub.source === source && session.waiting
+    return { ...info, hubActive: true, ...(waiting && { running: true, webWaiting: waiting }) }
+  }
+
   // 切换页内路由后 presence 可能延迟数十秒释放。文件锁释放没有内容变更通知，
   // 必须再核对；正在执行或等待审批的会话则由原生文件变化唤醒。
   function release(session) {
     if (--session.refs || session.hub.lifetime.signal.aborted) return
     const { hub, id } = session
     const idle = session.idle = new AbortController()
-    let timer, watching = false
+    let timer
     function schedule() {
       if (timer || idle.signal.aborted) return
       timer = setTimeout(check, 5000)
@@ -166,12 +195,12 @@ export function createAntigravityHubs(subprocess, owner, acpBusy, changed) {
       timer = undefined
       if (!isLocalSessionId(id)) {
         const row = sessionSummary(hub.home, id)
-        if (runningSummary(row) || antigravityPendingStep(hub.home, id)) return watch()
+        if (runningSummary(row) || antigravityPendingStep(hub.home, id)) return
         try {
           if (await terminalOwnsSession(hub.home, id)) return schedule()
           const history = await readAntigravityHistory(hub.home, id, undefined, idle.signal)
           if (idle.signal.aborted) return
-          if (history?.status === 'running') return watch()
+          if (history?.status === 'running') return
         } catch {
           // 暂时无法核对锁或历史时不能把写入权交给 ACP。
           return schedule()
@@ -181,19 +210,17 @@ export function createAntigravityHubs(subprocess, owner, acpBusy, changed) {
         if (current.get(hub.source) === hub) hub.released.set(id, progress(row))
       }
       idle.abort()
+      session.watcher?.abort()
       sessions.delete(key(hub.home, id))
       hub.sessions.delete(session)
       if (!hub.sessions.size && current.get(hub.source) !== hub) hub.lifetime.abort()
       else changed(hub)
     }
-    function watch() {
-      if (watching || idle.signal.aborted) return
-      watching = true
-      watchAntigravity(hub.home, id, schedule, idle.signal)
-      // 补齐首次读取与建立监听之间的变更。
-      schedule()
-    }
-    idle.signal.addEventListener('abort', () => clearTimeout(timer), { once: true })
+    session.wake = schedule
+    idle.signal.addEventListener('abort', () => {
+      clearTimeout(timer)
+      session.wake = undefined
+    }, { once: true })
     schedule()
   }
 
@@ -248,7 +275,7 @@ export function createAntigravityHubs(subprocess, owner, acpBusy, changed) {
     for (const { hub, id } of sessions.values()) {
       if (hub.source !== source || isLocalSessionId(id)) continue
       const info = webConversation(sessionSummary(hub.home, id))
-      if (info) rows.push({ ...info, hubActive: true })
+      if (info) rows.push(catalogInfo(hub.home, info, source))
     }
     return rows
   }
@@ -305,7 +332,7 @@ export function createAntigravityHubs(subprocess, owner, acpBusy, changed) {
     }
   }
 
-  return { configure, open, track, draining, resume,
+  return { configure, open, track, draining, resume, catalogInfo,
     owns: (home, id) => sessions.has(key(home, id)),
     active: source => Array.from(sessions.values()).some(session => session.hub.source === source),
   }

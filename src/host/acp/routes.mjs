@@ -240,8 +240,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) 
         sessions.set(sessionId, record.catalogInfo)
       }
     }
-    const rowsForClient = Array.from(sessions.values(), row => hubs.owns(transport.antigravityHome, row.sessionId)
-      ? { ...row, hubActive: true } : row)
+    const rowsForClient = Array.from(sessions.values(), row => hubs.catalogInfo(transport.antigravityHome, row, localWeb && source.id))
     return { sessions: rowsForClient, capabilities }
   }
 

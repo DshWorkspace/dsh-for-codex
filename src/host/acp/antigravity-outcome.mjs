@@ -13,7 +13,8 @@ message Reply { string text = 1; repeated bytes tools = 7; string visible = 8; }
 message Failure { Detail detail = 3; }
 message Detail { string message = 2; }
 message Time { int64 seconds = 1; int32 nanos = 2; }
-message Metadata { Time created = 1; Time completed = 8; string execution = 12; Source source = 20; }
+message Metadata { Time created = 1; Tool tool = 4; Time completed = 8; string execution = 12; Source source = 20; }
+message Tool { string name = 2; }
 message Source { uint32 step = 2; uint32 generation = 3; }
 message Generation { Chat chat = 1; repeated uint32 steps = 2; string execution = 4; }
 message Chat { Time firstToken = 11; }
@@ -155,14 +156,28 @@ export function antigravityBaseline(home, sessionId) {
   }))
 }
 
-/** agy 1.6.1 在生成正文（8）和等待工具审批（9）时，步骤先于 transcript 落盘。
- * 同次回复可能并行调用多个工具，只核对最近一次输入或模型回复以来的步骤。 */
+/** agy 1.6.1 在生成正文（8）和等待用户交互（9）时，步骤先于 transcript 落盘。
+ * 同批并行工具按 DSH 的问答优先级显示。两种在途状态都阻止会话交接。 */
 export function antigravityPendingStep(home, sessionId) {
-  return readSteps(home, sessionId, db => Boolean(db.prepare(`
-    SELECT 1 FROM steps
-    WHERE idx >= (SELECT max(idx) FROM steps WHERE step_type IN (?, ?))
-      AND status IN (8, 9) LIMIT 1
-  `).get(user, planner)))
+  return readSteps(home, sessionId, db => {
+    const pending = db.prepare(`
+      SELECT idx, status FROM steps
+      WHERE idx >= (SELECT max(idx) FROM steps WHERE step_type IN (?, ?))
+        AND status IN (8, 9)
+    `).all(user, planner)
+    const waiting = pending.filter(row => row.status === 9)
+    if (!waiting.length) return pending.length ? 'generating' : false
+    try {
+      const lookup = db.prepare('SELECT metadata FROM steps WHERE idx = ?')
+      for (const { idx } of waiting) {
+        const data = lookup.get(idx).metadata
+        if (data && metadata.decode(data).tool?.name === 'ask_question') return 'question'
+      }
+    } catch {
+      // 旧库缺少工具元数据仍然能确认有等待步骤，不能因此释放写入权。
+    }
+    return 'approval'
+  })
 }
 
 /** 只核实本轮最后一步。重复内容按输入位置区分，已发送但尚未进入原生日志的插话阻止结算。 */
