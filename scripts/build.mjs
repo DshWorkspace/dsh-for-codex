@@ -10,12 +10,13 @@ const outdir = process.argv[2] ?? 'dist'
 const { name } = JSON.parse(await readFile(new URL('../package.json', import.meta.url)))
 const scheduleFork = new URL('../forks/dsh-schedule-for-codex/', import.meta.url)
 const scheduleLicense = (await readFile(new URL('LICENSE', scheduleFork), 'utf8')).trimEnd()
+const primitives = '@deepseek-ai/dsh-client-ui-primitives'
 const clientLicenses = await Promise.all([
   '@deepseek-ai/dsh-client-ui-approval', '@deepseek-ai/dsh-client-ui-attachment', '@deepseek-ai/dsh-client-ui-chat',
   '@deepseek-ai/dsh-client-ui-conversation', '@deepseek-ai/dsh-client-ui-session-status',
   '@deepseek-ai/dsh-client-ui-message-feedback', '@deepseek-ai/dsh-client-ui-tool', '@deepseek-ai/dsh-client-ui-trajectory',
   '@deepseek-ai/dsh-client-ui-workspace', '@deepseek-ai/dsh-experimental-client-ui-stats',
-  '@deepseek-ai/dsh-client-ui-sidebar-browser',
+  '@deepseek-ai/dsh-client-ui-sidebar-browser', primitives,
 ].map(async name => {
   const notice = await readFile(new URL('./LICENSE', import.meta.resolve(`${name}/package.json`)), 'utf8')
   return `/*! ${name}\n${notice.trimEnd()}\n*/`
@@ -31,8 +32,12 @@ const client = await build({
   format: 'cjs',
   jsx: 'automatic',
   loader: { '.svg': 'dataurl' },
-  // DSH 时间模块从 rrule 的 CommonJS 入口读取默认导出。
-  alias: { rrule: 'rrule/dist/es5/rrule.js' },
+  alias: {
+    // DSH 时间模块从 rrule 的 CommonJS 入口读取默认导出。
+    rrule: 'rrule/dist/es5/rrule.js',
+    // 原生组件由宿主提供，源码里的行内图标样式随插件编译。
+    [primitives + '/src']: fileURLToPath(new URL('./src/', import.meta.resolve(primitives + '/package.json'))),
+  },
   plugins: [await dshTrajectorySource(), await patchedDshSource('@deepseek-ai/dsh-client-ui-conversation', './dsh-queue.patch'),
     await patchedDshSource('@deepseek-ai/dsh-client-ui-attachment', './dsh-message-image.patch'),
     await patchedDshSource('@deepseek-ai/dsh-experimental-client-ui-stats', './dsh-stats.patch')],
@@ -45,7 +50,7 @@ const client = await build({
     '@tanstack/react-virtual',
     '@deepseek-ai/cordis',
     '@deepseek-ai/dsh-client-store',
-    '@deepseek-ai/dsh-client-ui-primitives',
+    primitives,
   ],
   banner: {
     js: `${clientLicenses.join('\n')}\nwindow.__ModuleLoader__.load({ id: ${JSON.stringify(name)}, factory: (require) => { const module = { exports: {} };`,

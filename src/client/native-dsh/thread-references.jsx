@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import { ReferenceChip, UserMessageBubble, IconPaperPlaneOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import userText from '@deepseek-ai/dsh-client-ui-primitives/src/client/user-text.module.css'
 import { ToolRow } from '@deepseek-ai/dsh-client-ui-tool/src/client/tool/components/ToolRow.tsx'
 import css from '@deepseek-ai/dsh-client-ui-chat/src/client/chat/MessageItem.module.css'
 import { SavedPrompt } from '../../../forks/dsh-schedule-for-codex/client/DeliveryHistory.tsx'
@@ -43,7 +44,7 @@ function IncomingMessage({ data, list, displaySessionId, open, label }) {
   const title = useThreadTitle(list, displaySessionId(threadId), threadId)
   return <div className={css.userRow} data-codex-delegation="received">
     <div className={css.referenceSummary}>
-      <CodexBrandMark size={14} /> {label('from')}{' '}
+      <CodexBrandMark className={userText.refIcon} />{label('from')}{' '}
       <ReferenceChip appearance="session" label={title} title={threadId} onActivate={() => open(threadId)} />
       {' '}{label('received')}
     </div>
