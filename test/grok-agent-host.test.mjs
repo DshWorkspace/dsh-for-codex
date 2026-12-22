@@ -454,6 +454,49 @@ test('Grok 恢复的草稿在首条消息被接收后立即退出草稿并记录
   assert.equal(saved.firstPromptId, 'first')
 })
 
+test('外部 Grok 只为实际回显的网页首条正文拟标题，并同步到会话和目录', { timeout: 8000 }, async t => {
+  const { action, watch, json, requests, push } = await setup(t, { getTitle: () => ({ title: '生成的标题' }) })
+  const { session: { sessionId } } = await action({ action: 'new', cwd })
+  const next = await watch(sessionId)
+  const input = prompt(sessionId, 'first', '请分析')
+  input.content.push({ type: 'image', mimeType: 'image/png', data: 'YWJj' }, { type: 'text', text: '这张图' })
+  await action(input)
+  await next(state => state.queue.length === 1)
+  assert.ok(!requests.some(req => req.method === 'GetSessionTitle'))
+  const userMessage = requests.find(req => req.method === 'SendAction').params.action.userMessageAction.userMessage
+  push('AttachSession', { turnStarted: { turnId: 'queued' } })
+  push('AttachSession', { interactionUpdate: { userMessageAppended: { userMessage } } })
+  await next(state => state.info.title === '生成的标题')
+  assert.deepEqual(requests.filter(req => req.method === 'GetSessionTitle').map(req => req.params),
+    [{ sessionId, firstPrompt: '请分析这张图' }])
+  assert.deepEqual(requests.filter(req => req.method === 'SetSessionTitle').map(req => req.params),
+    [{ sessionId, title: '生成的标题' }])
+  assert.equal((await json('sessions', { agentId })).sessions[0].title, '生成的标题')
+})
+
+test('Grok 拟标题期间手动改名优先，生成请求不会阻塞消息流', { timeout: 8000 }, async t => {
+  const started = Promise.withResolvers()
+  const result = Promise.withResolvers()
+  const { action, watch, json, requests, push } = await setup(t, { getTitle() {
+    started.resolve()
+    return result.promise
+  } })
+  const { session: { sessionId } } = await action({ action: 'new', cwd })
+  const next = await watch(sessionId)
+  await action(prompt(sessionId, 'first', '分析这个项目'))
+  push('AttachSession', { turnStarted: { turnId: 'queued' } })
+  push('AttachSession', { interactionUpdate: { userMessageAppended: { userMessage: { messageId: 'first' } } } })
+  await started.promise
+  push('AttachSession', { interactionUpdate: { textDelta: { text: '正在分析' } } })
+  await next(state => state.log.at(-1)?.update?.content?.text === '正在分析')
+  await action({ action: 'rename', sessionId, title: '手动标题' })
+  result.resolve({ title: '迟到的自动标题' })
+  await next(state => state.info.title === '手动标题')
+  await action(prompt(sessionId, 'follow-up', '继续'))
+  assert.equal((await json('sessions', { agentId })).sessions[0].title, '手动标题')
+  assert.deepEqual(requests.filter(req => req.method === 'SetSessionTitle').map(req => req.params.title), ['手动标题'])
+})
+
 test('受管 Grok 等待 CLI 交付订阅登录后只用原生接口创建会话', { timeout: 8000 }, async t => {
   const { action, requests, cli } = await setup(t, { managed: true })
   const { session } = await action({ action: 'new', cwd })

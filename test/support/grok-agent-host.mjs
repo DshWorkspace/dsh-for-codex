@@ -21,7 +21,7 @@ function frame(value) {
 }
 
 export async function setup(t, { managed = false, signedIn = !managed, catalog, checkpoints, queued, interactions,
-  mcp, keepInteractions } = {}) {
+  mcp, keepInteractions, getTitle } = {}) {
   await mkdir('.runtime', { recursive: true })
   const dir = await mkdtemp(join(cwd, '.runtime', 'native-'))
   const socket = join(dir, 'grok.sock')
@@ -52,7 +52,7 @@ export async function setup(t, { managed = false, signedIn = !managed, catalog, 
     if (streaming) {
       watches.set(method, stream)
       if (method === 'AttachSession') {
-        if (managed) return push(method, { conversationState: {} })
+        if (managed || params.sessionId !== id) return push(method, { conversationState: {} })
         const data = Buffer.concat([frame({ eventId: '3', conversationState: {} }),
           frame({ eventId: '3', turnStarted: { turnId: 'external' } }),
           frame({ eventId: '4', interactionUpdate: { userMessageAppended: { userMessage: { text: 'terminal', messageId: 'user-1' } } } }),
@@ -65,7 +65,8 @@ export async function setup(t, { managed = false, signedIn = !managed, catalog, 
       return
     }
     switch (method) {
-      case 'GetDaemonInfo': return reply({ processPid: process.pid, apiSchemaRevision: '1', capabilities: ['agent_host_read_session.v1'] })
+      case 'GetDaemonInfo': return reply({ processPid: process.pid, apiSchemaRevision: '1',
+        capabilities: ['agent_host_read_session.v1', ...(getTitle ? ['session_title_query.v2'] : [])] })
       case 'RegisterAgentHostClient': return reply({})
       case 'ListMcpServers': return reply({ servers: mcp.servers })
       case 'ListSessions': return reply({ sessions: catalog ?? [row] })
@@ -82,6 +83,13 @@ export async function setup(t, { managed = false, signedIn = !managed, catalog, 
           { modelId: 'grok-4.5' },
         ] })
       case 'SetSessionModel': return reply({})
+      case 'GetSessionTitle':
+        assert.equal(headers[':path'], '/grok.agenthost.v1.GrokAgentHostService/GetSessionTitle')
+        return reply(await getTitle(params))
+      case 'SetSessionTitle':
+        row = { ...row, title: params.title }
+        push('WatchSessions', { updated: { session: row } })
+        return reply({})
       case 'CreateSession':
         row = { sessionId: params.sessionId, workspace: params.sessionOptions }
         return reply({})

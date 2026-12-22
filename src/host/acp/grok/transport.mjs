@@ -52,6 +52,7 @@ export function openGrokTransport(subprocess, config, owner, directoryChanged) {
   const clientInstanceId = randomUUID()
   const configured = new Map()
   const home = grokHome(config.env)
+  const daemonTitles = (config.env.GROK_AGENT_HOST_SESSION_TITLER ?? process.env.GROK_AGENT_HOST_SESSION_TITLER)?.trim() === 'daemon'
   let hosts, policy, catalog
   function changed(peer, row) {
     if (signal.aborted) return
@@ -111,6 +112,12 @@ export function openGrokTransport(subprocess, config, owner, directoryChanged) {
     if (!checkpoint?.conversationState) throw unavailable()
     return grokHistory(peer, sessionId, checkpoint.conversationState, undefined, stop)
   }
+  // 手动改名直接作用于当前持有者。自动标题只允许写回原 daemon 上仍未命名的会话。
+  async function setTitle(sessionId, cwd, title, origin) {
+    const { peer, row } = await hosts.locate(sessionId, cwd)
+    if (origin && (peer !== origin || row.title)) return
+    return peer.call('SetSessionTitle', { sessionId, title })
+  }
   async function attach(record) {
     const { sessionId, cwd } = record.info
     const { peer, row } = await hosts.locate(sessionId, cwd)
@@ -127,6 +134,16 @@ export function openGrokTransport(subprocess, config, owner, directoryChanged) {
     }
     const { state, log, live } = await attachGrok(record, peer, signal, client, verify, record.nativeInputs)
     if (own) live.approval = configured.get(sessionId)
+    // Grok 默认由客户端发起拟标题。GetSessionTitle 只返回建议，显式交给 daemon 时不重复请求。
+    if (!daemonTitles && record.info.blank && !log.length && !row.title && peer.caps.includes('session_title_query.v2')) {
+      live.titleFirstPrompt = async firstPrompt => {
+        if (record.info.title) return
+        const { title } = await peer.call('Grok.GetSessionTitle', { sessionId, firstPrompt })
+        if (!title?.trim() || record.info.title) return
+        const written = await setTitle(sessionId, cwd, title, peer)
+        if (written && !record.info.title) record.updateInfo({ title })
+      }
+    }
     // 工作模式随首条消息才交给 daemon。空草稿重新附着时保留网页已选的值。
     if (log.length || !record.info.blank) draftModes.delete(record)
     live.mode = draftModes.get(record) ?? (modes.indexOf(grokMode(state.mode)) + 1 || undefined)
@@ -178,9 +195,9 @@ export function openGrokTransport(subprocess, config, owner, directoryChanged) {
       }
       return {}
     }
+    if (method === 'session/set_title') return setTitle(sessionId, cwd, title)
     const { peer } = await hosts.locate(sessionId, cwd)
     switch (method) {
-      case 'session/set_title': return peer.call('SetSessionTitle', { sessionId, title })
       case 'session/archive':
       case 'session/unarchive': return peer.call('SetSessionArchived', { sessionId, archived: method === 'session/archive' })
       case 'session/delete': {

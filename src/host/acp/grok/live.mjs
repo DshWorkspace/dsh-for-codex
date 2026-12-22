@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { acpMessageText } from '../../../shared/acp-messages.js'
 import { AcpHostError } from '../errors.mjs'
 import { grokHistory, loadReadContents } from './history.mjs'
 import { userEntry, stepEntry, turnOutcome } from './projection.mjs'
@@ -28,8 +29,7 @@ function queueRows({ turns = [], queueRevision }, submitted) {
     const user = action?.userMessageAction?.userMessage
     if (!user) return []
     const original = submitted.get(user.messageId)
-    const text = original?.filter(part => part.type === 'text').map(part => part.text).join('')
-    const entry = userEntry(user, undefined, text === user.text ? original : undefined)
+    const entry = userEntry(user, undefined, original && acpMessageText(original) === user.text ? original : undefined)
     return [{ itemId: JSON.stringify([turnId, queueRevision]), turnId, held, requestId: user.messageId, content: entry.content }]
   })
 }
@@ -258,11 +258,18 @@ export async function attachGrok(record, peer, parent, clientInstanceId, verify,
       const user = update.userMessageAppended?.userMessage
       const read = update.toolCallCompleted?.toolCall?.readToolCall?.result?.success
       if (read?.contentBlobId) await loadReadContents(peer, sessionId, [read], signal)
-      const entry = user ? userEntry(user, time, submitted.get(user.messageId)) : stepEntry(update, time)
+      const original = user && submitted.get(user.messageId)
+      const entry = user ? userEntry(user, time, original) : stepEntry(update, time)
       if (entry) {
         if (user) {
           if (user.turnSteer) turnSteers++
           observedInput = user.messageId
+          // 排队回执还可能被撤销。只在首条正式输入回显时取网页提交的正文，终端输入由终端负责。
+          if (!user.turnSteer && live.titleFirstPrompt) {
+            const firstPrompt = original && acpMessageText(original).trim()
+            if (firstPrompt) void live.titleFirstPrompt(firstPrompt).catch(() => {})
+            live.titleFirstPrompt = undefined
+          }
           if (live.pending?.requestId === observedInput) live.pending = undefined
           entry.nativeTurn = turnId
           if (startedAt && entry.kind === 'prompt') entry.time = startedAt

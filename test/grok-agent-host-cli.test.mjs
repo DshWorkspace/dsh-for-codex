@@ -32,6 +32,7 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     const location = await serviceLocation(profile)
     const clients = []
     const writeFileCall = path => ({ name: 'Write', arguments: JSON.stringify({ path, contents: 'accepted' }) })
+    const titlePrompts = []
     let nextCall = writeFileCall(file)
     let pauseReply
     let searches = 0
@@ -40,8 +41,14 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
       if (req.url === '/v1/responses') searches++
       if (req.url !== '/v1/chat/completions') { res.writeHead(404); return res.end() }
       const input = await new Response(req).json()
-      const tool = input.tools?.some(entry => entry.function?.name === nextCall?.name) && nextCall
-      if (tool) nextCall = undefined
+      let tool
+      if (input.tools?.some(entry => entry.function?.name === 'session_title')) {
+        titlePrompts.push(input.messages.at(-1).content)
+        tool = { name: 'session_title', arguments: JSON.stringify({ session_title: 'Grok 自动标题' }) }
+      } else if (nextCall && input.tools?.some(entry => entry.function?.name === nextCall.name)) {
+        tool = nextCall
+        nextCall = undefined
+      }
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       const deltas = tool ? [{ tool_calls: [{ index: 0, id: randomUUID(), type: 'function', function: tool }] }]
         : [{ content: 'native' }, { content: ' answer' }]
@@ -76,6 +83,7 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     const url = 'http://127.0.0.1:' + server.address().port + '/v1'
     await writeFile(join(home, 'config.toml'), [
       '[cli]', 'auto_update=false', '[models]', 'default="local-probe"', 'remote_fetch=false', 'web_search="local-search"',
+      'session_summary="local-probe"',
       '[model.local-search]', 'model="local-search"', 'base_url="' + url + '"', 'api_backend="responses"', 'api_key="dummy"',
       '[model.local-probe]', 'model="local-probe"', 'base_url="' + url + '"', 'api_backend="chat_completions"',
       'api_key="dummy"', 'context_window=128000', '[ui]', 'permission_mode="ask"',
@@ -142,6 +150,9 @@ test('Grok Agent Host 跨 Web 重启保留审批和队列，历史重开、按�
     await stop()
     const third = await open()
     const directory = await third.json('sessions', { agentId })
+    assert.equal(titlePrompts.length, 1)
+    assert.match(JSON.stringify(titlePrompts[0]), /create the file/u)
+    assert.equal(directory.sessions.find(row => row.sessionId === sessionId).title, 'Grok 自动标题')
     assert.deepEqual(directory.sessions.filter(row => row.blank).map(row => row.sessionId), [draft.sessionId])
     const reloaded = await third.watch(sessionId, agentId, third.owner.signal, false, cwd)
     const snapshot = await reloaded(state => state.status === 'idle')
