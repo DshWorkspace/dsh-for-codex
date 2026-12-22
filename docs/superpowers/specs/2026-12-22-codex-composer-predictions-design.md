@@ -27,25 +27,32 @@ Host 侧复用本机 Codex 登录文件（`CODEX_HOME/auth.json`）只读获取�
 
 ## 触发条件与排除规则
 
-仅当浏览器在**当前实时订阅期间**观察到目标 Codex 主会话的一个轮次从运行态进入 `completed` 终态，且最新轮次包含有效助手答复时，才发起一次 `live` 预测。打开历史会话、切换会话、重连补齐或加载更早轮次均不触发。
+采用 **Host 端驱动**的后台实时触发机制，配合现有 `live-watch` SSE 推送给前端：
+
+- **跟踪范围**：仅跟踪在 DSH 中**打开过（建立 `live-watch`）或发送过消息**的 Codex 持久主会话。不跟踪未在 DSH 交互过的纯外部 CLI / VSCode 会话。
+- **状态跃迁触发**：Host 维护一条轻量的 App Server 旁路通知连接（首次跟踪会话时懒启动），仅在已跟踪会话观察到真实的 `active → idle` 状态跃迁时入队采样。启动时已存在的历史会话、冷会话（`notLoaded`）绝不触发。
+- **并发与排队**：同时最多执行 **4** 个 `thread/sample` 请求，超出部分进入 FIFO 队列等待空位。
+- **取消策略**：切走会话或用户临时输入草稿**不取消**已在途或排队的后台预测，生成后直接写入 `web-predictions.json` 供切回或删空后复用；仅在新轮次开始（`active`）、会话归档/删除、检测到压缩、或关闭「输入预测」开关时取消对应作业（向 App Server 发送 `thread/sample/cancel`）并移除排队项。
+- **轮次核对与去重**：出队执行时先确认 `thread/read` 状态仍为 `idle`（若极少数情况已被卸载为 `notLoaded`，严格跳过且绝不调用 `thread/resume`），再读取最新轮次确认 `status === 'completed'` 且含有效最终助手回复；若该 `turnId` 已在持久化缓存中或已采样过则跳过。
 
 满足以下任一条件时直接跳过：
 
 1. 「输入预测」开关关闭；
 2. 非 Codex 持久主会话（子智能体、临时会话、归档会话、只读会话、本地未建线程草稿）；
 3. 冷会话（App Server 中线程状态为 `notLoaded` 时直接跳过，绝不为了预测触发 `thread/resume`）；
-4. **已压缩的会话**：浏览器已知轮次中出现过 `contextCompaction`，或 Host 侧通过线程历史与 rollout 核对发现该会话存在压缩记录（`compacted` / `context_compacted` / `contextCompaction`）时，整条会话跳过预测；
-5. 会话非空闲、存在排队消息（`inbox['next-turn']` 非空）、存在未决审批或问答、或处于 Plan 模式；
+4. **已压缩的会话**：Host 侧通过线程历史与 rollout 核对（或浏览器已知轮次）发现该会话存在压缩记录（`compacted` / `context_compacted` / `contextCompaction`）时，整条会话跳过预测；
+5. 会话非空闲、存在排队消息、存在未决审批或问答（展示侧）、或处于 Plan 模式；
 6. 提供商不是 `openai`，或当前会话模型位于 `unsupported_models` 列表中；
-7. 输入框非空、处于发送锁定或工作区选择状态。
+7. 展示侧：输入框非空、处于发送锁定或工作区选择状态时暂时隐藏已获得的预测。
 
 ## Host 接口与 App Server 调用
 
 新增受保护路由：
 
-- `GET / POST /api/codex/prediction-settings`：读写 Profile 的 `{ enabled: boolean }` 偏好（默认 `{ enabled: true }`）。
-- `GET / POST /api/codex/predictions-cache`：读取或清除 Host 端持久化的单条会话预测（Profile 目录下 `web-predictions.json`，按原生 `threadId -> { turnId, text, updatedAt }` 原子存储；`POST` 传入 `turnId` 时仅在轮次匹配时删除，避免误删更新轮次）。
-- `POST /api/codex/predictions`：接收 `{ threadId, expectedTurnId }`，校验开关、ChatGPT 登录态、远程配置、已加载非归档持久主会话、空闲状态、非 Plan 模式、未压缩状态、提供商与模型资格后，通过现有 `openCodexReader`（保持 DSH 自身 `clientInfo`，不伪装 Desktop）调用 `thread/sample`：
+- `GET / POST /api/codex/prediction-settings`：读写 Profile 的 `{ enabled: boolean }` 偏好（默认 `{ enabled: true }`）。关闭开关时会中止当前在途与排队的所有后台预测作业。
+- `GET / POST /api/codex/predictions-cache`：读取或清除 Host 端持久化的单条会话预测（Profile 目录下 `web-predictions.json`，按原生 `threadId -> { turnId, text, updatedAt }` 原子存储；`POST` 传入 `turnId` 时仅在轮次匹配时删除，并向同一会话的所有实时订阅者广播清除事件）。
+- `live-watch` SSE 推送：建立会话监听时登记跟踪并立即推送当前持久预测 `{ type: 'prediction', prediction }`；后台预测生成或清除时实时推送更新。
+- `POST /api/codex/predictions`：保留手动触发兼容入口，与后台自动采样共用同一套校验、`thread/sample` 调用与持久化写入逻辑。
   - `threadId`、`expectedTurnId`、`prompt`、`effort`、`disableMcp: true`
   - `threadSource: 'composer_predictions'`、`turnTrigger: 'composer_predictions'`
   - `responsesapiClientMetadata: { prediction_source_thread_id: threadId, prediction_source_turn_id: expectedTurnId, prediction_trigger: 'live' }`

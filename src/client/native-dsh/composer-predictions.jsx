@@ -3,11 +3,11 @@ import cssRow from '@deepseek-ai/dsh-client-ui-chat/src/client/settings/Preferen
 import { Button, ShortcutKeys, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useId, useState } from 'react'
 import { defaultPredictionSettings, normalizePredictionEntry, predictionSettingsEndpoint } from '../../shared/composer-predictions.js'
-import { clearComposerPrediction, readComposerPrediction, requestComposerPrediction, writeCodexCapability } from '../api.js'
+import { clearComposerPrediction, readComposerPrediction, writeCodexCapability } from '../api.js'
 import { codexSettingsItem, createCodexPreference } from './codex-settings.jsx'
 import {
   bindPredictionKeyboard, canDisplayPrediction, createSessionPredictionTracker, isInputStateEmpty,
-  isMobilePredictionDevice, isPredictionEligible,
+  isMobilePredictionDevice,
 } from './composer-predictions-state.js'
 import css from './composer-predictions.module.css'
 
@@ -153,6 +153,7 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
           const questions = session.projections?.faceOf('codexQuestions')
           const mcpRequests = session.projections?.faceOf('codexMcpRequests')
           const modelSelection = session.projections?.faceOf('modelSelection')
+          const codexPrediction = session.projections?.faceOf('codexPrediction')
           const goalDraft = session.goalDraft
 
           const readContext = () => ({
@@ -171,8 +172,6 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
 
           const cacheAbort = new AbortController()
           const tracker = createSessionPredictionTracker({
-            threadId,
-            requestPrediction: requestComposerPrediction,
             onChange: next => setSessionPrediction(sessionId, next),
             initialCached: memoryCache.get(threadId) ?? null,
             onCacheChange: (next, clearedTurnId) => {
@@ -180,13 +179,19 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
                 memoryCache.set(threadId, next)
               } else {
                 memoryCache.delete(threadId)
-                void clearComposerPrediction(threadId, clearedTurnId, ownerSignal).catch(() => {})
+                if (clearedTurnId) {
+                  void clearComposerPrediction(threadId, clearedTurnId, ownerSignal).catch(() => {})
+                }
               }
             },
-            isEligible: isPredictionEligible,
             canDisplay: canDisplayPrediction,
           })
-          if (!memoryCache.has(threadId)) {
+
+          const syncPrediction = () => {
+            const incoming = codexPrediction?.getSnapshot()
+            if (incoming !== undefined) tracker.setPrediction(incoming)
+          }
+          if (!memoryCache.has(threadId) && codexPrediction?.getSnapshot() === undefined) {
             void readComposerPrediction(threadId, AbortSignal.any([cacheAbort.signal, ownerSignal]))
               .then(result => {
                 if (cacheAbort.signal.aborted) return
@@ -206,6 +211,7 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
             questions?.subscribe(sync),
             mcpRequests?.subscribe(sync),
             modelSelection?.subscribe(sync),
+            codexPrediction?.subscribe(syncPrediction),
             goalDraft?.subscribe(sync),
             input?.state?.subscribe(sync),
           ].filter(Boolean)
@@ -223,6 +229,7 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
           })
 
           sync()
+          syncPrediction()
           return () => {
             cacheAbort.abort()
             unbindKeys()

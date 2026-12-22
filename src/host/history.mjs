@@ -91,10 +91,14 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
   const titles = createThreadTitles(socketPath, ownerSignal, submit, cacheDirectory, dshTitles)
   const historyPreferences = createHistoryPreferences(cacheDirectory)
   const predictions = createComposerPredictions(socketPath, ownerSignal, cacheDirectory)
+  const scheduleTitle = (thread, clientUserMessageId, startedTurnId, steered) => {
+    predictions.trackThread(thread?.id, 'active')
+    return titles.schedule(thread, clientUserMessageId, startedTurnId, steered)
+  }
   const submitFirst = createFirstSubmission(socketPath, submit, permissions, openProject, models, onDraftAccepted)
   const readDraftPlanMode = threadId => planModeOf(permissions.readDraftSettings(threadId))
   const enablePlan = (threadId, signal) => selectPlanMode(socketPath, signal, threadId, 'plan', false, permissions.observeDraftSettings, models.directory)
-  const prompts = createPromptActions(socketPath, permissions, enablePlan, steers, titles.schedule, models)
+  const prompts = createPromptActions(socketPath, permissions, enablePlan, steers, scheduleTitle, models)
   const { watchCompact, ...commands } = createCommandActionRoute(socketPath, ownerSignal, submit, permissions, submitFirst,
     models, steers, files?.resolve, prompts, available)
   const route = (path, read) => ({
@@ -134,14 +138,14 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
     createThreadActionRoute(socketPath, ownerSignal, submit, backgroundTerminals, permissions, titles, models),
     commands,
     createConversationActionRoute(socketPath, ownerSignal, submit, permissions, openProject, enablePlan, steers,
-      files?.resolve, submitFirst, titles.schedule, models, prompts),
+      files?.resolve, submitFirst, scheduleTitle, models, prompts),
     questions.route,
     questions.approvalRoute,
     questions.mcpRoute,
     createAsyncQuestionActionRoute(socketPath, ownerSignal, submit, steers, models),
     createImageViewRoute(imageViews),
     createWatchRoute(socketPath, ownerSignal, questions, backgroundTerminals, readDraftPlanMode, steers, historyPreferences.get,
-      titles.watchHistory, models, imageViews, watchCompact, inputs),
+      titles.watchHistory, models, imageViews, watchCompact, inputs, predictions.watch),
     createOlderHistoryRoute(socketPath, ownerSignal, historyPreferences.get),
     route('history-items', (query, signal) => {
       const itemIds = query.getAll('itemId')

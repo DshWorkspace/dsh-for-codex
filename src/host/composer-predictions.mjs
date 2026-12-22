@@ -15,6 +15,7 @@ import { CodexRpcError, openCodexReader } from './app-server.mjs'
 import { createCodexCapabilityRoute, invalidCapabilityRequest } from './codex-capability-route.mjs'
 import { createDefaultPreference } from './default-preference.mjs'
 import { isJsonRequest, json, readJsonBody, requestSignal } from './json-route.mjs'
+import { readLatestTurn } from './live-history.mjs'
 import { openRollout } from './rollout-file.mjs'
 import { readConversationQueue } from './thread-runtime.mjs'
 
@@ -23,8 +24,15 @@ const configSuccessTtlMs = 15 * 60_000
 const configFailureTtlMs = 2 * 60_000
 const configTimeoutMs = 10_000
 const sampleTimeoutMs = 30_000
+const defaultMaxConcurrency = 4
+const defaultWatcherReconnectDelayMs = 3_000
 const compactionLinePattern = /"(?:compacted|context_compacted)"/
 const settingFields = Object.keys(defaultPredictionSettings)
+
+function hasAssistantReply(turn) {
+  return Boolean(turn?.items?.some(item =>
+    item.type === 'agentMessage' && item.phase !== 'commentary' && typeof item.text === 'string' && item.text.trim()))
+}
 
 function isSubagentThread(thread) {
   if (!thread) return false
@@ -225,6 +233,8 @@ export function createComposerPredictions(socketPath, ownerSignal, cacheDirector
   const random = options.random ?? Math.random
   const now = options.now ?? Date.now
   const checkCompaction = options.hasThreadCompaction ?? hasThreadCompaction
+  const maxConcurrency = options.maxConcurrency ?? defaultMaxConcurrency
+  const watcherReconnectDelayMs = options.watcherReconnectDelayMs ?? defaultWatcherReconnectDelayMs
   const stored = createDefaultPreference(
     cacheDirectory && join(cacheDirectory, 'web-prediction-settings.json'),
     'preferences',
@@ -233,6 +243,31 @@ export function createComposerPredictions(socketPath, ownerSignal, cacheDirector
     cacheDirectory && join(cacheDirectory, 'web-predictions.json'),
     'predictions',
   )
+
+  const trackedThreads = new Set()
+  const lastStatuses = new Map()
+  const sampledTurns = new Map()
+  const activeJobs = new Map()
+  const queuedThreads = []
+  const queuedSet = new Set()
+  const observers = new Set()
+  let watcherStarted = false
+  let watcherConnection = null
+  let reconnectTimer = null
+
+  ownerSignal?.addEventListener('abort', () => {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
+    cancelAllJobs()
+    watcherConnection?.close()
+    watcherConnection = null
+  }, { once: true })
+
+  function notifyObservers(threadId, prediction) {
+    for (const observer of observers) {
+      if (observer.threadId !== threadId || observer.signal.aborted) continue
+      observer.send({ type: 'prediction', prediction })
+    }
+  }
 
   function predictionMap(value) {
     return value && typeof value === 'object' && !Array.isArray(value) ? value : {}
@@ -245,19 +280,147 @@ export function createComposerPredictions(socketPath, ownerSignal, cacheDirector
 
   async function savePrediction(threadId, entry) {
     const normalized = normalizePredictionEntry(entry)
-    if (!normalized) return
+    if (!normalized) return null
     await savedPredictions.update(previous => ({ ...predictionMap(previous), [threadId]: normalized }))
+    sampledTurns.set(threadId, normalized.turnId)
+    notifyObservers(threadId, normalized)
+    return normalized
   }
 
   async function clearSavedPrediction(threadId, turnId) {
+    let removed = false
     await savedPredictions.update(previous => {
       const map = predictionMap(previous)
       if (!Object.hasOwn(map, threadId)) return map
       if (turnId && map[threadId]?.turnId !== turnId) return map
+      removed = true
       const next = { ...map }
       delete next[threadId]
       return next
     })
+    if (removed) notifyObservers(threadId, null)
+  }
+
+  function removeFromQueue(threadId) {
+    if (!queuedSet.delete(threadId)) return
+    const index = queuedThreads.indexOf(threadId)
+    if (index >= 0) queuedThreads.splice(index, 1)
+  }
+
+  function cancelJob(threadId, clearCache = false) {
+    removeFromQueue(threadId)
+    const active = activeJobs.get(threadId)
+    if (active) {
+      activeJobs.delete(threadId)
+      active.controller.abort()
+    }
+    if (clearCache) void clearSavedPrediction(threadId).catch(() => {})
+  }
+
+  function cancelAllJobs() {
+    queuedThreads.length = 0
+    queuedSet.clear()
+    for (const active of activeJobs.values()) active.controller.abort()
+    activeJobs.clear()
+  }
+
+  function drainQueue() {
+    while (activeJobs.size < maxConcurrency && queuedThreads.length > 0 && !ownerSignal?.aborted) {
+      const threadId = queuedThreads.shift()
+      queuedSet.delete(threadId)
+      if (!trackedThreads.has(threadId) || activeJobs.has(threadId)) continue
+      const controller = new AbortController()
+      const jobSignal = ownerSignal ? AbortSignal.any([controller.signal, ownerSignal]) : controller.signal
+      const job = { controller }
+      activeJobs.set(threadId, job)
+      void samplePrediction(threadId, undefined, jobSignal, { background: true })
+        .catch(() => {})
+        .finally(() => {
+          if (activeJobs.get(threadId) === job) activeJobs.delete(threadId)
+          drainQueue()
+        })
+    }
+  }
+
+  function enqueueBackgroundSample(threadId) {
+    if (ownerSignal?.aborted || !trackedThreads.has(threadId)) return
+    if (activeJobs.has(threadId) || queuedSet.has(threadId)) return
+    queuedSet.add(threadId)
+    queuedThreads.push(threadId)
+    drainQueue()
+  }
+
+  function handleNotification(message) {
+    const { method, params } = message
+    const threadId = params?.threadId
+    if (!threadId || !trackedThreads.has(threadId)) return
+    if (method === 'thread/status/changed') {
+      const next = params.status?.type
+      const previous = lastStatuses.get(threadId)
+      if (next) lastStatuses.set(threadId, next)
+      if (next === 'active') {
+        cancelJob(threadId, true)
+      } else if (previous === 'active' && next === 'idle') {
+        enqueueBackgroundSample(threadId)
+      }
+      return
+    }
+    if (method === 'thread/archived' || method === 'thread/deleted') {
+      cancelJob(threadId, true)
+    }
+  }
+
+  function ensureWatcher() {
+    if (watcherStarted || ownerSignal?.aborted) return
+    watcherStarted = true
+    const run = async () => {
+      while (!ownerSignal?.aborted) {
+        let connection
+        try {
+          connection = await openCodexReader(socketPath, ownerSignal ?? new AbortController().signal, handleNotification)
+          watcherConnection = connection
+          await connection.closed
+        } catch {
+          // App Server 暂不可用或重启时按固定间隔重连，不影响主请求路径。
+        } finally {
+          if (watcherConnection === connection) watcherConnection = null
+          connection?.close()
+        }
+        if (ownerSignal?.aborted) break
+        await new Promise(resolve => {
+          const timer = setTimeout(() => { reconnectTimer = null; resolve() }, watcherReconnectDelayMs)
+          reconnectTimer = timer
+        })
+      }
+    }
+    void run()
+  }
+
+  /** 登记在 DSH 中打开过或发送过消息的会话，仅对这些会话响应 active -> idle 自动采样。 */
+  function trackThread(threadId, initialStatus) {
+    if (typeof threadId !== 'string' || !threadId.trim() || ownerSignal?.aborted) return
+    const id = threadId.trim()
+    trackedThreads.add(id)
+    if (initialStatus === 'active') {
+      lastStatuses.set(id, 'active')
+      cancelJob(id, true)
+    } else if (initialStatus && !lastStatuses.has(id)) {
+      lastStatuses.set(id, initialStatus)
+    }
+    ensureWatcher()
+  }
+
+  /** 订阅单条会话的预测更新：登记跟踪、立即推送当前缓存并接收后续实时变更。 */
+  function watch(threadId, send, signal, initialStatus) {
+    if (signal.aborted || typeof threadId !== 'string' || !threadId.trim()) return
+    const id = threadId.trim()
+    trackThread(id, initialStatus)
+    const observer = { threadId: id, send, signal }
+    observers.add(observer)
+    signal.addEventListener('abort', () => observers.delete(observer), { once: true })
+    void readSavedPrediction(id).then(prediction => {
+      if (!signal.aborted) send({ type: 'prediction', prediction })
+    }).catch(() => {})
   }
 
   let cachedConfig
@@ -279,10 +442,12 @@ export function createComposerPredictions(socketPath, ownerSignal, cacheDirector
       throw invalidCapabilityRequest('输入预测设置无效。')
     }
     const patch = Object.fromEntries(changed.map(key => [key, body[key]]))
-    return stored.update(previous => {
+    const updated = await stored.update(previous => {
       signal.throwIfAborted()
       return { ...normalize(previous), ...patch }
     })
+    if (patch.enabled === false) cancelAllJobs()
+    return updated
   })
 
   const cacheRoute = createCodexCapabilityRoute(predictionCacheEndpoint, undefined, async query => {
@@ -340,7 +505,7 @@ export function createComposerPredictions(socketPath, ownerSignal, cacheDirector
     return promise
   }
 
-  async function samplePrediction(threadId, expectedTurnId, signal) {
+  async function samplePrediction(threadId, expectedTurnId, signal, { background = false } = {}) {
     if (signal.aborted) return { suggestion: null }
     const settings = await getSettings()
     if (signal.aborted || !settings.enabled) return { suggestion: null }
@@ -396,18 +561,34 @@ export function createComposerPredictions(socketPath, ownerSignal, cacheDirector
       if (await checkCompaction(thread, signal)) return { suggestion: null }
       signal.throwIfAborted()
 
+      let targetTurnId = expectedTurnId
+      if (!targetTurnId && background) {
+        const latestTurn = await readLatestTurn(connection.request, threadId, 'full')
+        signal.throwIfAborted()
+        if (!latestTurn || latestTurn.status !== 'completed' || !hasAssistantReply(latestTurn)) {
+          return { suggestion: null }
+        }
+        targetTurnId = latestTurn.id
+        if (!targetTurnId || sampledTurns.get(threadId) === targetTurnId) return { suggestion: null }
+        const existing = await readSavedPrediction(threadId)
+        signal.throwIfAborted()
+        if (existing?.turnId === targetTurnId) return { suggestion: existing.text, sourceTurnId: targetTurnId }
+      }
+      if (!targetTurnId) return { suggestion: null }
+      sampledTurns.set(threadId, targetTurnId)
+
       const modelOverride = typeof config.prediction_model === 'string' && config.prediction_model.trim()
         ? config.prediction_model.trim() : undefined
       const params = {
         threadId,
-        expectedTurnId,
+        expectedTurnId: targetTurnId,
         prompt,
         effort: config.prediction_reasoning_effort || null,
         threadSource: 'composer_predictions',
         turnTrigger: 'composer_predictions',
         responsesapiClientMetadata: {
           prediction_source_thread_id: threadId,
-          prediction_source_turn_id: expectedTurnId,
+          prediction_source_turn_id: targetTurnId,
           prediction_trigger: 'live',
         },
         disableMcp: true,
@@ -420,7 +601,7 @@ export function createComposerPredictions(socketPath, ownerSignal, cacheDirector
       sampleRequestId = undefined
       if (signal.aborted) return { suggestion: null }
       const suggestion = parsePredictionText(response?.text)
-      const sourceTurnId = response?.sourceTurnId ?? expectedTurnId
+      const sourceTurnId = response?.sourceTurnId ?? targetTurnId
       if (suggestion) {
         await savePrediction(threadId, { turnId: sourceTurnId, text: suggestion, updatedAt: now() })
       }
@@ -451,5 +632,5 @@ export function createComposerPredictions(socketPath, ownerSignal, cacheDirector
     },
   }
 
-  return { settingsRoute, cacheRoute, route, getSettings }
+  return { settingsRoute, cacheRoute, route, getSettings, trackThread, watch }
 }

@@ -219,6 +219,87 @@ test('predictions-cache 跨实例持久化保存并按 turnId 精确清除', asy
   assert.equal((await reloaded.cacheRoute.fetch(new Request('http://localhost/api/codex/predictions-cache'))).status, 400)
 })
 
+test('Host 后台监听仅跟踪 DSH 会话，在 active->idle 跃迁时自动采样、限流并发 4 并推送 SSE', { timeout: 10_000 }, async t => {
+  await mkdir('.runtime', { recursive: true })
+  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'pred-bg-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+
+  let currentConcurrent = 0
+  let maxConcurrent = 0
+  const sampled = []
+  const pendingSamples = new Map()
+  const canceled = []
+  let emitNotify
+  const native = await nativeRpc(t, async (method, params) => {
+    if (method === 'thread/read') {
+      return { thread: { id: params.threadId, status: { type: 'idle' }, source: 'vscode', modelProvider: 'openai', model: 'gpt-6.3-astra' } }
+    }
+    if (method === 'thread/queue/list') return { data: [] }
+    if (method === 'thread/turns/list') {
+      return { data: [{ id: `turn-${params.threadId}`, status: 'completed', items: [{ type: 'agentMessage', phase: 'final_answer', text: '好了' }] }] }
+    }
+    if (method === 'thread/sample') {
+      const tid = params.threadId
+      sampled.push(tid)
+      currentConcurrent++
+      maxConcurrent = Math.max(maxConcurrent, currentConcurrent)
+      const gate = Promise.withResolvers()
+      pendingSamples.set(tid, gate)
+      await gate.promise.catch(() => {})
+      currentConcurrent--
+      return { text: JSON.stringify({ suggestion: `建议-${tid}` }), sourceTurnId: `turn-${tid}` }
+    }
+    if (method === 'thread/sample/cancel') {
+      canceled.push(params.requestId)
+      return {}
+    }
+    throw new Error('unexpected ' + method)
+  })
+
+  const service = createComposerPredictions(native.socketPath, native.signal, dir, {
+    readAuth: async () => ({ cacheKey: 'k1', accessToken: 'tok' }),
+    fetchJson: async () => sampleConfig,
+    watcherReconnectDelayMs: 50,
+  })
+
+  const frames = []
+  service.watch('t1', frame => frames.push(frame), native.signal, 'active')
+  for (const id of ['t2', 't3', 't4', 't5']) service.trackThread(id, 'active')
+
+  // 等旁路监听连接完成 initialize 握手。
+  await new Promise(r => setTimeout(r, 80))
+  emitNotify = native.notify
+
+  // 未跟踪的纯外部会话不触发。
+  emitNotify('thread/status/changed', { threadId: 'external', status: { type: 'active' } })
+  emitNotify('thread/status/changed', { threadId: 'external', status: { type: 'idle' } })
+
+  // 5 个已跟踪会话同时 active -> idle，并发上限必须为 4。
+  for (const id of ['t1', 't2', 't3', 't4', 't5']) {
+    emitNotify('thread/status/changed', { threadId: id, status: { type: 'idle' } })
+  }
+  for (let i = 0; i < 50 && pendingSamples.size < 4; i++) await new Promise(r => setTimeout(r, 20))
+  assert.equal(maxConcurrent, 4)
+  assert.equal(sampled.includes('external'), false)
+  assert.equal(pendingSamples.size, 4)
+
+  // 释放 t1 后，排队的 t5 自动出队执行；t1 的结果实时推送给 watch observer。
+  pendingSamples.get('t1').resolve()
+  for (let i = 0; i < 50 && !pendingSamples.has('t5'); i++) await new Promise(r => setTimeout(r, 20))
+  assert.equal(pendingSamples.has('t5'), true)
+  for (let i = 0; i < 50 && !frames.some(f => f.type === 'prediction' && f.prediction?.text === '建议-t1'); i++) {
+    await new Promise(r => setTimeout(r, 20))
+  }
+  assert.ok(frames.some(f => f.type === 'prediction' && f.prediction?.text === '建议-t1'))
+
+  // t2 在途时新轮次开始（active），触发 cancel。
+  emitNotify('thread/status/changed', { threadId: 't2', status: { type: 'active' } })
+  for (let i = 0; i < 50 && canceled.length < 1; i++) await new Promise(r => setTimeout(r, 20))
+  assert.ok(canceled.length >= 1)
+
+  for (const gate of pendingSamples.values()) gate.resolve()
+})
+
 test('预测请求在途被浏览器中止时向 App Server 发送 thread/sample/cancel', { timeout: 10_000 }, async t => {
   await mkdir('.runtime', { recursive: true })
   const dir = await mkdtemp(join(process.cwd(), '.runtime', 'pred-cancel-'))

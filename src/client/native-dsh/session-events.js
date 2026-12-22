@@ -85,6 +85,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   const rows = []
   const historyItems = createHistoryItems(thread.id, rows, state, interacting, enqueue, updateTurn, publishDetailPage)
   const titleHistory = createSnapshotStore(new Map())
+  const codexPrediction = createSnapshotStore(undefined)
   const goalProjection = createSnapshotStore(undefined)
   const planProjection = createSnapshotStore(confirmedPlan(planModeOf(thread)))
   const permissions = createSnapshotStore({ permission: thread.webPermission })
@@ -103,7 +104,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     ['codexTurnEnvironments', turnEnvironments],
     ['modelSelection', modelSelection], ['inbox', inbox], ['codexQuestions', codexQuestions], ['userQuestions', userQuestions],
     ['codexApprovals', codexApprovals], ['codexMcpRequests', codexMcpRequests], ['permissions', permissions],
-    ['historyDetails', historyItems.projection], ['titleHistory', titleHistory], ['codexModelCalls', modelCallHeaders],
+    ['historyDetails', historyItems.projection], ['titleHistory', titleHistory], ['codexPrediction', codexPrediction], ['codexModelCalls', modelCallHeaders],
     ['codexCallDetails', modelCalls], ['contextTimeline', timeline.projection]])
   const rowsById = new Map()
   const liveTurns = new Map()
@@ -636,6 +637,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       if (frame.type === 'thread-summary') return publishThreadSummary(frame.thread)
       if (frame.type === 'history-details-changed') return refreshShownHistoryItems(frame.turnIds, lifetime)
       if (frame.type === 'title-history') return publishTitleHistory(frame.updates)
+      if (frame.type === 'prediction') return codexPrediction.set(frame.prediction ?? null)
       if (frame.type === 'queue') return publishQueue(frame.submissions, lifetime, frame.steers)
       if (frame.type === 'reading-receipt') {
         publishReadingReceipt(frame.readState)

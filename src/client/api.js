@@ -102,11 +102,6 @@ export function writeCodexCapability(collection, parameters, signal) {
   return writeAction(collection, parameters, signal)
 }
 
-/** 仅用于活跃 Codex 主会话一轮正常结束后的实时输入预测，支持随时中止。 */
-export function requestComposerPrediction(parameters, signal) {
-  return writeAction('predictions', parameters, signal)
-}
-
 /** 读取 Host 端持久化的单条 Codex 会话预测文本。 */
 export function readComposerPrediction(threadId, signal) {
   return readPage('predictions-cache', { threadId }, signal)
