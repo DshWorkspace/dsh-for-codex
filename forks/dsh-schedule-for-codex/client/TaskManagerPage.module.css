@@ -1236,12 +1236,16 @@
   -webkit-line-clamp: 2;
   line-clamp: 2;
   overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Keep delivery typography local so chat prompts inherit the message bubble. */
+.deliveryBody .savedPrompt {
   margin: 6px 0 0;
   color: var(--dsw-alias-label-tertiary);
   font-size: 13px;
   line-height: 22px;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
 
 .savedPrompt[data-expanded] {

@@ -35,16 +35,15 @@ const load = async () => {
     const { zh } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/locale.ts')
     const { messageDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/message.ts')
     const { nextTurnInboxDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/inbox.ts')
-    const { turnTriggerDetails } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/turn-trigger.ts')
     const { contextBody } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/chat/ContextBody.tsx')
     const { detailsCardModel } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/models/details-card-model.ts')
     return { installHistoryDetails, TurnProcessNodeView, zh, messageDefinition, nextTurnInboxDefinition,
-      turnTriggerDetails, contextBody, detailsCardModel }
+      contextBody, detailsCardModel }
   } finally { hook.deregister() }
 }
 
-test('DSH 将轮首委派显示为收到任务消息，轮中追加保留为原位置的来信', async () => {
-  const { messageDefinition, nextTurnInboxDefinition: inbox, turnTriggerDetails, contextBody, zh } = await load()
+test('跨会话委派保留轮首与轮中位置，来源与气泡正文分开传递', async () => {
+  const { messageDefinition, nextTurnInboxDefinition: inbox } = await load()
   const prompt = '检查 <a> & &lt;\n' + '原文'.repeat(1200) + '结尾'
   const first = { type: 'functionCallOutput', id: 'first', name: 'create_thread', namespace: 'codex_tui',
     output: delegatedPrompt('source', prompt) }
@@ -70,11 +69,8 @@ test('DSH 将轮首委派显示为收到任务消息，轮中追加保留为原�
   const [trigger, relay] = nodes
   assert.equal(trigger.groupTree, 'input')
   assert.ok(trigger.anchorSeq < calls[0].event.seq && calls[0].event.seq < relay.anchorSeq)
-  assert.equal(zh[turnTriggerDetails(trigger.data).title], '收到任务消息')
-  assert.equal(trigger.data.content[0].text, '来自会话 source\n\n' + prompt)
-  const t = (key, args) => zh[key].replace('{session}', args?.session)
-  const { body } = contextBody(relay.data.form, { ...relay.data, t })
-  assert.match(renderToStaticMarkup(body), /来自会话 other.*补充消息/s)
+  assert.deepEqual(nodes.map(({ data }) => [data.source.codexDelegation, data.source.senderSessionId, data.content[0].text]),
+    [[true, 'source', prompt], [true, 'other', '补充消息']])
 })
 
 test('DSH 原生 relay 展示发送方和答复，发送回执展示目标和后续任务', async () => {

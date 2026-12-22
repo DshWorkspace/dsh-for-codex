@@ -15,20 +15,22 @@ export function summaryRow(props, summary, Icon = IconSparkleRegular, titleKey) 
 }
 
 /** 独立页和聚合页共用同一行。只改已标明摘要的根调用，子调用沿用原插槽。 */
-export function installToolRows(ctx, ownsSession) {
+export function installToolRows(ctx, ownsSession, renderDelegation) {
   const chat = ctx.locale.bind('chat')
   adaptSlot(ctx, 'conversation.chat.node', entry => entry.options.key === 'tool-call', (inject, Native) => ({
     inject,
     component(props) {
       const { node, sessionId, renderSlot, t } = props
       const root = node.data.root
+      const delegation = root?.meta?.codexDelegation && renderDelegation
       const summary = root?.isError ? root.meta?.codexToolError : root?.meta?.toolSummary
       // DSH 把截断搜索的正文当成完整结果的定位提示。Grok 的正文是卡片中已有的路径，
       // 仅在渲染卡片时省去重复的页脚，检查器和 Markdown 导出仍读取原始事件。
       const paths = root?.meta?.shape === 'paths' && root.meta.truncated
-      if ((!summary && !paths) || !ownsSession(sessionId)) return <Native {...props} />
+      if ((!summary && !paths && !delegation) || !ownsSession(sessionId)) return <Native {...props} />
       function render(slot, owner, ...options) {
         if (slot !== 'tool.call.toolview' || owner.block !== root) return renderSlot(slot, owner, ...options)
+        if (delegation) return delegation({ ...owner, t })
         if (paths) return renderSlot(slot, { ...owner, block: { ...root, content: [] } }, ...options)
         return summaryRow({ ...owner, t }, summary)
       }

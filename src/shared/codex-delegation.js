@@ -50,3 +50,25 @@ export function incomingDelegation(item) {
   const { delegation } = readTaskOutput(item)
   if (delegation?.sourceThreadId.trim() && delegation.input.trim()) return delegation
 }
+
+/** 创建时目标 ID 只在回执中出现。续聊也以实际投递结果为准，不能用请求参数推断成功。 */
+export function outgoingDelegation(item) {
+  if (item.type !== 'mcpToolCall' || !taskServers.includes(item.server) || !delegationTools.has(item.tool)) return
+  if (typeof item.arguments?.prompt !== 'string' || !item.arguments.prompt.trim()) return
+  const created = item.tool === 'create_thread'
+  const { result } = item
+  if (item.status === 'failed' || result?.isError || item.success === false) {
+    const target = item.arguments.threadId
+    return { created, failed: true, threadId: !created && typeof target === 'string' ? target : undefined }
+  }
+  if (item.status !== 'completed' || item.error) return
+  let receipt = result?.structuredContent ?? result
+  if (!result?.structuredContent && Array.isArray(result?.content)) {
+    const [part] = result.content
+    if (result.content.length !== 1 || part?.type !== 'text') return
+    try { receipt = JSON.parse(part.text) } catch { return }
+  }
+  if (typeof receipt?.threadId !== 'string' || !receipt.threadId.trim()) return
+  if (receipt.state != null && receipt.state !== 'sent') return
+  return { created, threadId: receipt.threadId }
+}

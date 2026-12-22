@@ -78,6 +78,37 @@ test('委派只识别接收端的完整原生记录，保留普通输入、同�
   assert.equal(types(entries, 'tool/result').at(-1).data.message.content[0].text, JSON.stringify(items.at(-1).output, null, 2))
 })
 
+test('发送端仅在原生任务调用确认投递后标明目标，参数与回执不被展示数据改写', () => {
+  const call = { type: 'mcpToolCall', server: 'codex_app', tool: 'send_message_to_thread', status: 'completed',
+    arguments: { prompt: '继续', threadId: 'codex:target' } }
+  const receipt = text => ({ content: [{ type: 'text', text }] })
+  const result = receipt('{"threadId":"target"}')
+  const items = [
+    { ...call, id: 'sent', result },
+    { ...call, id: 'created', server: 'codex_tui', tool: 'create_thread', arguments: { prompt: '任务' },
+      result: { structuredContent: { threadId: 'new' } } },
+    { ...call, id: 'unconfirmed', result: receipt('{"threadId":"target","state":"uncertain"}') },
+    { ...call, id: 'bad-json', result: receipt('invalid') },
+    { ...call, id: 'no-id', result: receipt('{}') },
+    { ...call, id: 'wrong-server', server: 'other', result },
+    { ...call, id: 'wrong-tool', tool: 'read_thread', result },
+    { ...call, id: 'failed', result: { ...receipt('忙碌\n未投递'), isError: true } },
+    { ...call, id: 'active', status: 'inProgress' },
+  ]
+  const entries = projectCodexTurns([turn('dispatch', items, { status: 'inProgress' })])
+  const calls = types(entries, 'tool/call').map(({ data }) => data)
+  const results = types(entries, 'tool/result').map(({ data }) => data)
+  assert.equal(calls.length, items.length)
+  assert.equal(results.length, items.length - 1)
+  assert.deepEqual(JSON.parse(calls[0].arguments), call.arguments)
+  assert.deepEqual(JSON.parse(results[0].message.content[0].text), result)
+  assert.deepEqual(results.flatMap(row => row.meta?.codexDelegation ?? []), [
+    { created: false, threadId: 'target' }, { created: true, threadId: 'new' },
+    { created: false, failed: true, threadId: 'codex:target', reason: '忙碌\n未投递' },
+  ])
+  assert.equal(results.at(-1).message.isError, true)
+})
+
 test('超过 DSH 展示上限的委派仍能导出完整工具记录', async () => {
   const { formatCodexMarkdown } = await import('../src/host/session-markdown.mjs')
   const { formatSessionMarkdown } = await import('@deepseek-ai/dsh-session-log-export')

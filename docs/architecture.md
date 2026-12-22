@@ -460,7 +460,7 @@ Host 在新建、分叉和冷恢复持久会话时传入当前 Profile 的 `dsh_
 
 两种情况下，`create_thread`、`fork_thread` 和 `send_message_to_thread` 都使用 `dsh_codex_tasks` 的默认 `approve` 策略，调用时无需单独确认。目标会话执行任务时仍按自身的沙箱和审批策略处理权限请求。
 
-[接收会话的委派消息](superpowers/specs/2026-11-23-codex-thread-references-design.md#接收会话的委派消息)与 `read_thread` 共用委派解析。网页将已识别的轮首 `functionCallOutput` 投影为 DSH 的 `next-turn` 入队、领取和 `agent-message` 通知，轮中追加沿用 `relay`。Markdown 导出器会忽略 Agent 来信，因此导出仍保留原始工具记录。
+[接收会话的委派消息](superpowers/specs/2026-11-23-codex-thread-references-design.md#接收会话的委派消息)与 `read_thread` 共用委派解析。网页将已识别的轮首 `functionCallOutput` 投影为 DSH 的 `next-turn` 入队、领取和 `agent-message` 通知，轮中追加沿用 `relay`。聊天区只把已识别的跨会话委派显示为带来源标题的右侧气泡，发送端从任务工具回执取得目标会话，保留原生工具行与轨迹。收发两侧共用会话引用的导航。Markdown 导出器会忽略 Agent 来信，因此导出仍保留原始工具记录。
 
 MCP 进程从原生元数据提取调用者，复用本地 ACP 服务的认证传输，在独立的 Profile 套接字调用 Host。凭据只写入该 Profile 的私有文件，MCP 每次调用重新读取，Host 核对 App Server 地址和当前模式。断线或插件卸载时不重放写入。调用者的 cwd、项目、权限、审批方式取自原生线程，不能由模型自报。显式目录重新核验权限预设，路径专属授权不可直接搬到其他项目。
 

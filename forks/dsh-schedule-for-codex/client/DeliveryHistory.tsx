@@ -43,14 +43,14 @@ type Props = DeliveryHistoryInjected & PropsLocale<'schedule.manager'> & {
  * @param props - Saved prompt text and locale.
  * @returns The prompt paragraph and, when its text exceeds two lines, the expand or collapse toggle.
  */
-function SavedPrompt({ prompt, t }: { prompt: string } & PropsLocale<'schedule.manager'>) {
-  const ref = useRef<HTMLParagraphElement>(null)
+export function SavedPrompt({ prompt, t }: { prompt: string } & PropsLocale<'schedule.manager'>) {
+  const ref = useRef<HTMLDivElement>(null)
   const id = useId()
   const [expanded, setExpanded] = useState(false)
   const [clamped, setClamped] = useState(false)
   useLayoutEffect(() => {
     if (expanded) return
-    const paragraph = ref.current as HTMLParagraphElement
+    const paragraph = ref.current as HTMLDivElement
     const measure = () => { setClamped(paragraph.scrollHeight > paragraph.clientHeight) }
     measure()
     const observer = new ResizeObserver(measure)
@@ -58,7 +58,7 @@ function SavedPrompt({ prompt, t }: { prompt: string } & PropsLocale<'schedule.m
     return () => { observer.disconnect() }
   }, [expanded, prompt])
   return <>
-    <p ref={ref} id={id} className={css.savedPrompt} data-expanded={expanded || undefined}>{prompt}</p>
+    <div ref={ref} id={id} className={css.savedPrompt} data-expanded={expanded || undefined}>{prompt}</div>
     {clamped && <button type="button" className={css.savedPromptToggle} aria-expanded={expanded} aria-controls={id}
       onClick={() => { setExpanded(open => !open) }}>
       {t(expanded ? 'delivery.collapse' : 'delivery.expand')}

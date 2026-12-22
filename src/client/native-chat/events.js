@@ -286,7 +286,7 @@ function turnEvents(turn, number, {
 
     const delegation = !delegationsAsTools && incomingDelegation(item)
     if (delegation) {
-      const message = agentRelay({ id: item.id, author: delegation.sourceThreadId, text: delegation.input }, opensTurn)
+      const message = agentRelay({ id: item.id, author: delegation.sourceThreadId, text: delegation.input, codexDelegation: true }, opensTurn)
       row.user(end, message, opensTurn ? 'next-turn' : undefined)
       return
     }

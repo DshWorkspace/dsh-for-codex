@@ -18,6 +18,9 @@ const primitives = `
   import { createElement, Fragment } from '${import.meta.resolve('react')}'
   export const Button = 'button', DisclosureRow = ({ title, collapsedContent, children }) => createElement(Fragment, null, title, collapsedContent, children),
     IconInspectOutlineRegular = 'i', IconSparkleRegular = 'i', TextShimmer = props => props.children
+  export const IconPaperPlaneOutlineRegular = 'i', IconChevronUpOutlineRegular = 'i', IconWarningOutlineRegular = 'i',
+    StateDot = 'span', UserMessageBubble = 'article',
+    ReferenceChip = ({ label, title }) => createElement('button', { title }, label)
   export const CodeBlock = 'pre', DiffBlock = 'pre', ReadBlock = 'pre', SearchBlock = 'pre', TerminalBlock = 'pre',
     WebBlock = 'pre', InspectButton = 'button', Tag = 'span', diffTotals = () => ({})
   export const IconAgentsOutlineRegular = 'i', IconApiOutlineRegular = 'i', IconBrowseOutlineRegular = 'i',
@@ -61,6 +64,7 @@ const hook = registerHooks({
 })
 const { installPerformanceUsage } = await import('../src/client/native-dsh/performance-usage.jsx')
 const { installReplyActions } = await import('../src/client/native-dsh/reply-actions.jsx')
+const { installThreadReferences } = await import('../src/client/native-dsh/thread-references.jsx')
 const { installToolRows } = await import('../src/client/native-dsh/tool-rows.jsx')
 const { installModelCalls } = await import('../src/client/native-dsh/model-calls.jsx')
 const { toolDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/tool.ts')
@@ -368,6 +372,57 @@ function toolNode(entries) {
   }
   return { location: { turn: { start: entries[0].event } }, data: { root: state.root } }
 }
+
+test('跨会话气泡和发送回执跟随目录标题，原生来信和不匹配的工具保持原样', () => {
+  const tool = { options: { key: 'tool-call' }, inject: () => ({}), component: ToolCallTree }
+  const incoming = ['turn-trigger', 'context'].map(key => ({ options: { key }, component: () => '原生来信' }))
+  const byId = { 'codex:target': { displayTitle: '当前标题' } }
+  const sessions = { list: { getSnapshot: () => ({ byId }), subscribe: () => () => {} } }
+  const dictionaries = new Map()
+  const ctx = {
+    sessions, get: key => ctx[key], inject: (_, install) => install(ctx), effect: install => install(), on: () => () => {},
+    uiConversation: { userText: { register() {} } },
+    locale: { register: (id, labels) => dictionaries.set(id, labels.zh), bind: id => key => dictionaries.get(id)?.[key] },
+    slots: { inject() {}, entries: slot => slot === 'conversation.chat.node' ? [tool, ...incoming] : [] },
+  }
+  const delegate = installThreadReferences(ctx, {}, new AbortController().signal, id => 'codex:' + id, [])
+  installToolRows(ctx, () => true, delegate)
+  for (const view of incoming) {
+    const source = { kind: 'agent-message', senderSessionId: 'target' }
+    const render = () => renderToStaticMarkup(createElement(view.component, {
+      node: { data: { source, content: [{ type: 'text', text: '来信 <a> & 正文' }] } },
+    }))
+    assert.equal(render(), '原生来信')
+    source.codexDelegation = true
+    const bubble = render()
+    assert.match(bubble, /由 Codex 从.*当前标题.*发来.*<article.*来信 &lt;a&gt; &amp; 正文/s)
+    assert.doesNotMatch(bubble, /收到任务消息|来自会话|显示更多/)
+  }
+  const call = { type: 'mcpToolCall', id: 'create', tool: 'create_thread', server: 'dsh_codex_tasks',
+    arguments: { title: '请求标题', prompt: '发出的正文' }, status: 'completed',
+    result: { content: [{ type: 'text', text: JSON.stringify({ threadId: 'target', state: 'sent' }) }] } }
+  function render(item, expanded = false) {
+    const node = toolNode(projectCodexTurns([{ id: 'turn', status: 'completed', items: [item] }]))
+    return renderToStaticMarkup(createElement(tool.component, {
+      node, sessionId: 'codex:source', t: key => conversation[key], useDisclosure: () => ({ expanded }),
+      useContextMenu: () => ({}), useHostInfo: () => undefined, usePresentation: () => false,
+      renderSlot: (_, owner, { fallback }) => fallback,
+    }))
+  }
+  assert.match(render(call), /已创建会话.*<button.*当前标题/s)
+  assert.doesNotMatch(render(call), /发出的正文|请求标题/)
+  byId['codex:target'].displayTitle = '修改后的标题'
+  assert.match(render(call, true), /修改后的标题.*已投递.*发出的正文/s)
+  const followup = { ...call, tool: 'send_message_to_thread', arguments: { threadId: 'target', prompt: '追加内容' } }
+  assert.match(render(followup, true), /已发送消息.*修改后的标题.*追加内容/s)
+  const failed = { ...followup, status: 'failed', error: { message: '目标忙碌。\n稍后重试。' }, result: null }
+  assert.match(render(failed, true), /发送消息失败.*追加内容.*目标忙碌。\n稍后重试。/s)
+  assert.doesNotMatch(render(failed), /已发送消息|已投递/)
+  assert.doesNotMatch(render({ ...call, server: 'third-party' }), /已创建会话|修改后的标题/)
+  delete byId['codex:target']
+  assert.match(render(call), /请求标题/)
+  assert.match(render(followup), /target/)
+})
 
 test('Codex 页内查找显示查找词和目标页，展开后可核对输入和原始结果', () => {
   const search = { options: { key: 'web_search' }, component: WebRow }

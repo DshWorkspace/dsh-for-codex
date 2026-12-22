@@ -1,7 +1,8 @@
-import { commandCard, externalTool, fileChangeCard, messageCard, webCard } from './tool-cards.js'
+import { commandCard, externalTool, fileChangeCard, messageCard, toolErrorMessage, webCard } from './tool-cards.js'
 import { toDiffHunks } from '../file-change.js'
 import { scopeTurnFile } from './file-links.js'
 import { encryptedAgentPrompt } from '../../shared/codex-subagents.js'
+import { outgoingDelegation } from '../../shared/codex-delegation.js'
 
 /** 补录工具和模型调用标题共用该标识，避免与迟到的原生条目重复。 */
 export function cancelledToolId(id) {
@@ -119,6 +120,12 @@ export function projectTool(item, cwd, imageId, turnId) {
   const card = toolFields(item, cwd, imageId, turnId)
   card.isError ??= item.status === 'failed' || item.status === 'declined' || item.success === false
   if (item.type === 'mcpToolCall' || item.type === 'dynamicToolCall') {
+    const delegation = outgoingDelegation(item)
+    if (delegation?.failed) {
+      card.isError = true
+      delegation.reason = toolErrorMessage(card.name, item.error, card.output)
+    }
+    if (delegation) card.meta = { codexDelegation: delegation }
     const error = item.error ?? (card.isError && typeof card.output === 'string' ? card.output : undefined)
     return externalTool(card, item.server, error)
   }

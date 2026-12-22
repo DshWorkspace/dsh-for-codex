@@ -72,16 +72,19 @@ export function projectQuestionReply({ questions, answers }, clientUserMessageId
 
 // MCP 服务返回的失败可能只有 result.content，协议错误则单独提供 error.message。
 // 折叠摘要从结构化字段提取，不能改写轨迹、展开详情和导出共用的原始结果。
-function toolErrorSummary(name, error, output) {
+export function toolErrorMessage(name, error, output) {
   const nonempty = value => typeof value === 'string' && value.trim() !== ''
   const parts = Array.isArray(output) ? output : output?.content
   const text = Array.isArray(parts) && parts.find(part =>
     (part?.type === 'text' || part?.type === 'inputText') && nonempty(part.text))?.text
   const reason = [error?.message, error, text, output?.message, output].find(nonempty)?.trim()
-  if (!reason) return name
+  if (!reason) return
   const prefix = `An error occurred invoking '${name}':`
-  const message = reason.startsWith(prefix) ? reason.slice(prefix.length).trimStart() : reason
-  const line = message.split(/\r?\n/, 1)[0]
+  return reason.startsWith(prefix) ? reason.slice(prefix.length).trimStart() : reason
+}
+
+function toolErrorSummary(name, error, output) {
+  const line = firstLine(toolErrorMessage(name, error, output))
   return line && line !== '{' && line !== '[' ? name + ' · ' + line : name
 }
 
@@ -113,6 +116,7 @@ const localTools = new Set([
 export function externalTool(card, server, error) {
   const { name, args, output, isError } = card
   const display = server ? server + '.' + name : localTools.has(name) ? 'tool.' + name : name
+  if (card.meta) return { ...card, name: display }
   let meta
   if (isError) {
     // 纯文本原生行已显示首行。结构化回执和带身份的外部工具需显式提取原因。
