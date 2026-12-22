@@ -5,7 +5,8 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { transformSync } from 'esbuild'
 import {
-  bindPredictionKeyboard, createSessionPredictionTracker, isInputStateEmpty, isMobilePredictionDevice, isPredictionEligible,
+  bindPredictionKeyboard, canDisplayPrediction, createSessionPredictionTracker, isInputStateEmpty,
+  isMobilePredictionDevice, isPredictionEligible, normalizePredictionCache, updatePredictionCache,
 } from '../src/client/native-dsh/composer-predictions-state.js'
 
 function baseContext(overrides = {}) {
@@ -123,13 +124,31 @@ test('打开历史会话与冷会话不触发预测，实时新轮次完成后�
   await Promise.resolve()
   assert.deepEqual(tracker.getActive(), { text: '运行一下测试', turnId: 'turn-2' })
 
-  // 4. 用户开始输入 -> 立即清除预测。
+  // 4. 用户开始输入 -> 暂时隐藏预测但不丢弃缓存，删空后恢复显示。
   current = baseContext({
     sessionState: current.sessionState,
     inputState: { phase: 'plain', draft: 'a', attachmentIds: [] },
   })
   tracker.evaluate(withLatest(current))
   assert.equal(tracker.getActive(), null)
+  assert.deepEqual(tracker.getCached(), { text: '运行一下测试', turnId: 'turn-2' })
+
+  current = baseContext({
+    sessionState: current.sessionState,
+    inputState: { phase: 'plain', draft: '', attachmentIds: [] },
+  })
+  tracker.evaluate(withLatest(current))
+  assert.deepEqual(tracker.getActive(), { text: '运行一下测试', turnId: 'turn-2' })
+
+  // 4b. 会话后台卸载为 notLoaded 时仍保留并继续展示已获得的预测。
+  current = baseContext({
+    sessionState: {
+      ...current.sessionState,
+      live: { ...current.sessionState.live, status: { type: 'notLoaded' } },
+    },
+  })
+  tracker.evaluate(withLatest(current))
+  assert.deepEqual(tracker.getActive(), { text: '运行一下测试', turnId: 'turn-2' })
 
   // 5. 下一轮在途预测期间用户切进 Plan 模式 -> 立即中止请求，迟到响应被忽略。
   current = baseContext({
@@ -167,6 +186,64 @@ test('打开历史会话与冷会话不触发预测，实时新轮次完成后�
   tracker.evaluate(withLatest(current))
   assert.equal(calls.length, 2)
   assert.equal(observed.at(-1), null)
+})
+
+test('预测持久化缓存支持跨挂载复用、淘汰上限以及在接受/忽略/新轮次/压缩时清除', () => {
+  const dirty = normalizePredictionCache({
+    good: { turnId: 't1', text: '  保留  ', updatedAt: 10 },
+    bad1: { turnId: '', text: 'x' },
+    bad2: { turnId: 't2', text: '   ' },
+    bad3: null,
+  })
+  assert.deepEqual(dirty, { good: { turnId: 't1', text: '保留', updatedAt: 10 } })
+
+  let cache = {}
+  for (let i = 0; i < 105; i++) {
+    cache = updatePredictionCache(cache, `s-${i}`, { turnId: `t-${i}`, text: `msg-${i}`, updatedAt: i })
+  }
+  assert.equal(Object.keys(cache).length, 100)
+  assert.equal('s-0' in cache, false)
+  assert.equal('s-104' in cache, true)
+  cache = updatePredictionCache(cache, 's-104', null)
+  assert.equal('s-104' in cache, false)
+
+  // 重新打开会话时若同轮次已有缓存，直接展示且不发起新请求；新轮次/dismiss/压缩才清除。
+  const calls = []
+  const cachedWrites = []
+  const coldState = baseContext({
+    sessionState: {
+      ...baseContext().sessionState,
+      live: { ...baseContext().sessionState.live, status: { type: 'notLoaded' }, mode: 'history' },
+    },
+  })
+  const tracker = createSessionPredictionTracker({
+    threadId: 'thread-cached',
+    initialCached: { turnId: 'turn-1', text: '已缓存建议' },
+    onCacheChange: next => cachedWrites.push(next),
+    requestPrediction: params => { calls.push(params); return { suggestion: '不应调用' } },
+    onChange: () => {},
+  })
+  assert.equal(canDisplayPrediction(coldState), true)
+  assert.equal(isPredictionEligible(coldState), false)
+  tracker.evaluate(coldState)
+  assert.equal(calls.length, 0)
+  assert.deepEqual(tracker.getActive(), { text: '已缓存建议', turnId: 'turn-1' })
+
+  // dispose 仅隐藏展示，不清持久缓存。
+  tracker.dispose()
+  assert.deepEqual(cachedWrites, [])
+
+  // dismiss 会清除持久缓存。
+  const tracker2 = createSessionPredictionTracker({
+    threadId: 'thread-cached',
+    initialCached: { turnId: 'turn-1', text: '已缓存建议' },
+    onCacheChange: next => cachedWrites.push(next),
+    requestPrediction: params => { calls.push(params); return { suggestion: '不应调用' } },
+    onChange: () => {},
+  })
+  tracker2.evaluate(coldState)
+  tracker2.dismiss()
+  assert.deepEqual(cachedWrites, [null])
 })
 
 test('打开时已在运行中的会话在当前轮次完成后正常触发预测', async () => {
@@ -461,8 +538,10 @@ test('installComposerPredictions 注册设置开关并按预测状态动态挂�
   const rendered = holder.component({ matched, mobile: false })
   assert.equal(rendered.props.children[0].props.children, '下一步跑构建')
   assert.deepEqual(rendered.props.children[1].props.keys, ['Tab'])
+  assert.equal(rendered.props.children[1].props.variant, 'plain')
   const renderedMobile = holder.component({ matched, mobile: true })
   assert.deepEqual(renderedMobile.props.children[1].props.keys, ['Space'])
+  assert.equal(renderedMobile.props.children[1].props.variant, 'plain')
 
   // 按 Tab 接受后填入草稿并立即卸载 placeholder chain 登记。
   const tab = root.dispatch('keydown', { key: 'Tab' })
@@ -470,7 +549,7 @@ test('installComposerPredictions 注册设置开关并按预测状态动态挂�
   assert.deepEqual(drafts, ['下一步跑构建'])
   assert.equal(registered.has('conversation.input.placeholder:codex-composer-predictions:codex:t1'), false)
 
-  // 输入非空或阶段非 plain 时不拦截 Tab。
+  // 输入非空时暂时隐藏且不拦截 Tab；删空后恢复显示。
   sessionStore.set({
     ...sessionStore.getSnapshot(),
     running: true,
@@ -486,6 +565,8 @@ test('installComposerPredictions 注册设置开关并按预测状态动态挂�
   inputState.set({ phase: 'plain', draft: 'x', attachmentIds: [] })
   assert.equal(registered.has('conversation.input.placeholder:codex-composer-predictions:codex:t1'), false)
   assert.equal(root.dispatch('keydown', { key: 'Tab' }).defaultPrevented, false)
+  inputState.set({ phase: 'plain', draft: '', attachmentIds: [] })
+  assert.ok(registered.has('conversation.input.placeholder:codex-composer-predictions:codex:t1'))
 
   for (const stop of [...bindingCleanups, ...cleanups]) stop()
 })

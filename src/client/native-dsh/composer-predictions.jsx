@@ -6,10 +6,12 @@ import { defaultPredictionSettings, predictionSettingsEndpoint } from '../../sha
 import { requestComposerPrediction, writeCodexCapability } from '../api.js'
 import { codexSettingsItem, createCodexPreference } from './codex-settings.jsx'
 import {
-  bindPredictionKeyboard, createSessionPredictionTracker, isInputStateEmpty, isMobilePredictionDevice, isPredictionEligible,
+  bindPredictionKeyboard, canDisplayPrediction, createSessionPredictionTracker, isInputStateEmpty,
+  isMobilePredictionDevice, isPredictionEligible, normalizePredictionCache, updatePredictionCache,
 } from './composer-predictions-state.js'
 import css from './composer-predictions.module.css'
 
+const predictionCacheKey = 'dsh.codex.composer-predictions.v1'
 const placeholderSlot = 'conversation.input.placeholder'
 const locale = 'codex.composer-predictions'
 const labels = {
@@ -64,7 +66,7 @@ function PredictionPlaceholder({ matched, mobile }) {
   if (!matched?.text) return null
   return <span className={css.prediction}>
     <span className={css.text}>{matched.text}</span>
-    <ShortcutKeys keys={[mobile ? 'Space' : 'Tab']} variant="tooltip" />
+    <ShortcutKeys keys={[mobile ? 'Space' : 'Tab']} variant="plain" />
   </span>
 }
 
@@ -75,6 +77,13 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
   void preference.load()
 
   const predictions = createSnapshotStore(new Map())
+  const predictionCache = createSnapshotStore({}, { persist: { name: predictionCacheKey } })
+  const readCachedPrediction = sessionId => normalizePredictionCache(predictionCache.getSnapshot())[sessionId] ?? null
+  const writeCachedPrediction = (sessionId, entry) => {
+    const current = normalizePredictionCache(predictionCache.getSnapshot())
+    const updated = updatePredictionCache(current, sessionId, entry)
+    if (updated !== current) predictionCache.set(updated)
+  }
   const setSessionPrediction = (sessionId, next) => {
     const current = predictions.getSnapshot()
     const previous = current.get(sessionId) ?? null
@@ -171,7 +180,10 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
             threadId,
             requestPrediction: requestComposerPrediction,
             onChange: next => setSessionPrediction(sessionId, next),
+            initialCached: readCachedPrediction(sessionId),
+            onCacheChange: next => writeCachedPrediction(sessionId, next),
             isEligible: isPredictionEligible,
+            canDisplay: canDisplayPrediction,
           })
 
           const sync = () => tracker.evaluate(readContext())

@@ -1,8 +1,10 @@
-/* 仅补充单行省略弹性布局，使超长预测截断正文的同时始终保留末尾原生按键提示。 */
+/* 仅补充单行省略弹性布局，使按键提示右对齐且超长预测截断正文时仍保持可见。 */
 .prediction {
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
   min-width: 0;
   max-width: 100%;
 }
