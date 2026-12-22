@@ -137,6 +137,39 @@ function pageGlobals(t, globals) {
   }
 }
 
+test('独立启动页缺少或收到错误凭据后，同一标签页可重新打开完整链接', async t => {
+  const window = new EventTarget()
+  window.top = window
+  const body = {}
+  const requests = []
+  const redirected = Promise.withResolvers()
+  const location = { pathname: '/_dsh/agy/start', hash: '', replace: redirected.resolve }
+  const sessionStorage = new Map()
+  pageGlobals(t, {
+    window, document: { body }, location,
+    history: { replaceState() { location.hash = '' } },
+    sessionStorage: { setItem: (key, value) => sessionStorage.set(key, value) },
+    async fetch(path, { headers }) {
+      const key = headers['X-Agy-Hub']
+      requests.push([path, location.hash, key])
+      if (key === 'bad') return new Response(null, { status: 403 })
+      return Response.json({ url: '/#official', key: 'read-only' })
+    },
+  })
+  await import('../src/agy-hub/page.js')
+  assert.match(body.textContent, /缺少凭据/)
+  assert.equal(requests.length, 0)
+  location.hash = '#bad'
+  window.dispatchEvent(new Event('hashchange'))
+  await new Promise(setImmediate)
+  assert.match(body.textContent, /验证未通过/)
+  location.hash = '#good'
+  window.dispatchEvent(new Event('hashchange'))
+  assert.equal(await redirected.promise, '/#official')
+  assert.deepEqual(requests, [[location.pathname, '', 'bad'], [location.pathname, '', 'good']])
+  assert.deepEqual([...sessionStorage.values()], ['read-only'])
+})
+
 test('同一 agy 页面按实际路由绑定文件、产物和本轮 Review，解绑保留官方更新', async t => {
   const origin = 'http://localhost:3190'
   const parent = { postMessage() {} }

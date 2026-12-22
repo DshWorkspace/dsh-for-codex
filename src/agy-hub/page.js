@@ -10,7 +10,15 @@ const post = (path, key, signal) => fetch(path, {
 async function enter() {
   const key = location.hash.slice(1)
   history.replaceState(null, '', start)
+  if (!key) {
+    document.body.textContent = '启动链接缺少凭据，请从 agy-hub 终端复制完整链接，包括 # 后的内容。'
+    return
+  }
   const response = await post(start, key)
+  if (response.status === 403) {
+    document.body.textContent = '启动验证未通过，请使用当前 agy-hub 终端输出的完整链接。'
+    return
+  }
   if (!response.ok) throw new Error()
   const data = await response.json()
   try {
@@ -73,7 +81,12 @@ async function sync(key) {
 
 if (window === window.top) {
   if (location.pathname === start) {
-    void enter().catch(() => { document.body.textContent = '启动地址已失效，请从 agy-hub 终端重新打开。' })
+    // 出错后在同一标签页粘贴完整链接只改变片段，浏览器不会重新执行页面脚本。
+    const open = () => enter().catch(() => {
+      document.body.textContent = '无法完成启动请求，请确认 agy-hub 仍在运行，然后重新打开终端给出的链接。'
+    })
+    window.addEventListener('hashchange', open)
+    void open()
   } else {
     let key
     try { key = sessionStorage.getItem(storageKey) } catch {}

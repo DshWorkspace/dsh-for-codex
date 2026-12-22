@@ -21,8 +21,11 @@ export async function serveStandalone(launch, port, paths, scriptBody, signal, w
       return true
     }
     res.setHeader('Cache-Control', 'no-store')
-    res.setHeader('Referrer-Policy', 'no-referrer')
-    if (req.method === 'GET' && req.url === prefix + 'start') {
+    const bootstrap = req.method === 'GET' && req.url === prefix + 'start'
+    // Firefox 在 no-referrer 页面上会把同源 POST 的 Origin 置为 null。
+    // 只允许同源引用启动页，凭据在 URL 片段中，不进入 Referer。
+    res.setHeader('Referrer-Policy', bootstrap ? 'same-origin' : 'no-referrer')
+    if (bootstrap) {
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Content-Security-Policy': "default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'",

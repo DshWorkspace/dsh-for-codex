@@ -110,9 +110,12 @@ test('独立入口先绑定端口，只给持有启动片段的页面交付官�
   const key = url.hash.slice(1)
   const bootstrap = await fetch(origin + start)
   assert.equal(bootstrap.headers.get('cache-control'), 'no-store')
+  // Firefox 会在 no-referrer 页面的同源 POST 中发送 Origin: null。
+  assert.equal(bootstrap.headers.get('referrer-policy'), 'same-origin')
   const body = await bootstrap.text()
   assert.ok(!body.includes(key) && !body.includes('native'))
   assert.equal((await post(start, 'invalid')).status, 403)
+  assert.equal((await post(start, key, 'null')).status, 403)
   assert.equal((await post(start, key, 'https://example.org')).status, 403)
   const data = await (await post(start, key)).json()
   assert.equal(data.url, origin + '/?p=x#native')
