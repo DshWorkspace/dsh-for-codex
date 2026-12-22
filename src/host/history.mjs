@@ -32,6 +32,7 @@ import { withModelDefault } from '../shared/model-selection.js'
 import { createThreadTitles } from './thread-titles.mjs'
 import { createAuxiliaryStructuredRoute } from './codex-ephemeral.mjs'
 import { createHistoryPreferences } from './history-preferences.mjs'
+import { createComposerPredictions } from './composer-predictions.mjs'
 import { createOlderHistoryRoute, readOpeningFallback, readTurnDetails } from './history-pages.mjs'
 
 function optionalParams(query, keys) {
@@ -89,6 +90,7 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
     cacheDirectory && join(cacheDirectory, 'web-permissions.json'), submit, models.directory)
   const titles = createThreadTitles(socketPath, ownerSignal, submit, cacheDirectory, dshTitles)
   const historyPreferences = createHistoryPreferences(cacheDirectory)
+  const predictions = createComposerPredictions(socketPath, ownerSignal, cacheDirectory)
   const submitFirst = createFirstSubmission(socketPath, submit, permissions, openProject, models, onDraftAccepted)
   const readDraftPlanMode = threadId => planModeOf(permissions.readDraftSettings(threadId))
   const enablePlan = (threadId, signal) => selectPlanMode(socketPath, signal, threadId, 'plan', false, permissions.observeDraftSettings, models.directory)
@@ -126,6 +128,8 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
     titles.modelsRoute,
     createAuxiliaryStructuredRoute(socketPath, ownerSignal),
     historyPreferences.route,
+    predictions.settingsRoute,
+    predictions.route,
     createThreadActionRoute(socketPath, ownerSignal, submit, backgroundTerminals, permissions, titles, models),
     commands,
     createConversationActionRoute(socketPath, ownerSignal, submit, permissions, openProject, enablePlan, steers,

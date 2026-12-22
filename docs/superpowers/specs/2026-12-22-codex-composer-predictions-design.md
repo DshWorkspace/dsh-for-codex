@@ -1,0 +1,70 @@
+# Codex 输入预测（Composer Predictions）
+
+## 目标与范围
+
+为 DSH 上的 Codex 主会话接入实时输入预测。在一轮对话正常结束后，于空输入框占位处展示下一条消息建议，支持桌面端按 `Tab`、移动端按 `Space` 接受为可编辑草稿，不自动发送。
+
+- 仅作用于 Codex 持久主会话。不作用于 DSH 原生会话、ACP / Grok 会话、Codex 子智能体、临时会话、归档会话与只读会话。
+- 不提供独立预测模型选项，模型与推理强度全部沿用官方配置默认值（配置未指定独立模型时继承当前会话模型）。
+- 仅在活跃会话完成新轮次时实时触发（`live`），不对历史会话、冷会话或已压缩的会话触发。
+
+## 设置项
+
+在「设置 → Codex on DSH → 会话设置」新增「输入预测」（`Composer predictions`）开关，复用 DSH 原生 `PreferenceRow` 与 `Switch`，默认开启，切换后自动保存并立即生效，不设保存按钮。
+
+- 偏好保存在当前 Profile 的 Host 配置中（独立页与聚合页共用），便于 Host 侧与浏览器侧按同一开关判断是否允许发起预测。
+- 设置说明注明：轮次结束后自动建议下一条消息；按 OpenAI 当前服务端策略处理，不保证长期免计额度。
+
+## 远程配置与计费安全边界
+
+Host 侧复用本机 Codex 登录文件（`CODEX_HOME/auth.json`）只读获取官方预测配置 `GET https://chatgpt.com/backend-api/wham/predictions/config`：
+
+- 仅当 `auth_mode === 'chatgpt'` 且存在有效 `access_token` 时拉取；API Key 模式、未登录、配置返回 `is_enabled !== true` 或请求失败时静默跳过，绝不退回按 API 计费的普通请求。
+- 请求保持 Codex CLI 自身的 `User-Agent` 与凭据，不伪装 Desktop 客户端身份。
+- 在 Host 内存中缓存配置（成功缓存 15 分钟、失败冷却 2 分钟；当 `auth.json` 变更时失效重读）。
+- 提示词优先使用配置中的 `prompt_with_schema`；为空时按官方约定在 `prompt` 后附加 `{"suggestion": string | null}` 严格 JSON Schema 约束。
+- 遵循配置中的 `live_sample_rate`、`prediction_reasoning_effort`、`prediction_model`（空则继承会话模型）与 `unsupported_models`。
+
+## 触发条件与排除规则
+
+仅当浏览器在**当前实时订阅期间**观察到目标 Codex 主会话的一个轮次从运行态进入 `completed` 终态，且最新轮次包含有效助手答复时，才发起一次 `live` 预测。打开历史会话、切换会话、重连补齐或加载更早轮次均不触发。
+
+满足以下任一条件时直接跳过：
+
+1. 「输入预测」开关关闭；
+2. 非 Codex 持久主会话（子智能体、临时会话、归档会话、只读会话、本地未建线程草稿）；
+3. 冷会话（App Server 中线程状态为 `notLoaded` 时直接跳过，绝不为了预测触发 `thread/resume`）；
+4. **已压缩的会话**：浏览器已知轮次中出现过 `contextCompaction`，或 Host 侧通过线程历史与 rollout 核对发现该会话存在压缩记录（`compacted` / `context_compacted` / `contextCompaction`）时，整条会话跳过预测；
+5. 会话非空闲、存在排队消息（`inbox['next-turn']` 非空）、存在未决审批或问答、或处于 Plan 模式；
+6. 提供商不是 `openai`，或当前会话模型位于 `unsupported_models` 列表中；
+7. 输入框非空、处于发送锁定或工作区选择状态。
+
+## Host 接口与 App Server 调用
+
+新增受保护路由：
+
+- `GET / POST /api/codex/prediction-settings`：读写 Profile 的 `{ enabled: boolean }` 偏好（默认 `{ enabled: true }`）。
+- `POST /api/codex/predictions`：接收 `{ threadId, expectedTurnId }`，校验开关、ChatGPT 登录态、远程配置、已加载非归档持久主会话、空闲状态、非 Plan 模式、未压缩状态、提供商与模型资格后，通过现有 `openCodexReader`（保持 DSH 自身 `clientInfo`，不伪装 Desktop）调用 `thread/sample`：
+  - `threadId`、`expectedTurnId`、`prompt`、`effort`、`disableMcp: true`
+  - `threadSource: 'composer_predictions'`、`turnTrigger: 'composer_predictions'`
+  - `responsesapiClientMetadata: { prediction_source_thread_id: threadId, prediction_source_turn_id: expectedTurnId, prediction_trigger: 'live' }`
+  - 仅在配置显式指定 `prediction_model` 时传入 `model`
+- 为 `thread/sample` 提供 30 秒请求超时（与 Codex App Server 内置超时一致）。当浏览器中止请求（用户开始输入、发送、切换会话、新轮次开始或关闭开关）时，Host 向 App Server 发送 `thread/sample/cancel` 并清理请求。
+- 严格解析返回文本中的 JSON `suggestion` 字段；`null`、空串、格式非法、不支持 `thread/sample` 或线程已变化时统一返回 `{ suggestion: null }`，不向用户弹错。
+
+## 输入框展示与交互
+
+- **占位显示**：注册到 DSH 原生 `conversation.input.placeholder` 链式插槽。仅当当前会话存在有效预测、输入框为空且可编辑时渲染预测文本与按键提示；其余情况返回 `null`，沿用 DSH 原生占位文案。
+- **按键提示**：桌面端在末尾显示 `Tab` 键帽，移动端（依据触屏模态 / `pointer: coarse`）显示 `Space` 键帽，复用 DSH 原生 `ShortcutKeys`（`variant="tooltip"`）。
+- **单行超长截断布局**：DSH 原生 `.placeholder` 使用块级单行省略；本功能在占位容器内采用极简 flex 行布局（正文单行省略，右侧键帽 `flex: none`），颜色、字号与键帽外观全复用原生，确保超长预测也能始终保留末尾 `Tab` / `Space` 键帽可见。
+- **键盘交互**：在空输入框、存在有效预测、非输入法组合态且无补全菜单消费该键时：
+  - 桌面端无修饰键 `Tab`：将预测文本写入草稿并保持聚焦可编辑（不自动发送），清除当前预测；
+  - 移动端无修饰键 `Space`：将预测文本写入草稿并保持聚焦可编辑（不自动发送），清除当前预测；
+  - `Esc`：忽略并清除当前预测；
+  - 键入其他字符、粘贴、添加附件、发起发送、切换 Plan 模式、进入新轮次或关闭开关时自动清除预测并中止在途请求。
+
+## 验证计划
+
+- **Host 单元测试**：验证默认开关读写、非 ChatGPT/API Key 静默跳过、远程配置缓存与失效、`unsupported_models` 过滤、冷会话（`notLoaded`）与已压缩会话（rollout 含压缩记录）拒绝触发、`thread/sample` 完整 `composer_predictions` 参数与非伪装身份、请求中止触发 `thread/sample/cancel`、JSON 解析边界。
+- **Client 单元测试**：验证仅实时完成的正常轮次触发、历史打开/冷会话/已压缩会话/子智能体/Plan 模式/有队列时不触发、桌面端 `Tab` 与移动端 `Space` 接受为草稿（不自动发送、不抢占补全菜单与 IME）、`Esc` 与键入清除、设置页开关默认开启与即时生效。
+- **页面联调验证**：在本地 DSH Web 中核对主会话回复完成后的占位预测、末尾按键提示、接受编辑、忽略与关闭开关行为。

@@ -137,17 +137,18 @@ async function connectReader(endpoint, signal, setup, onMessage) {
     }
   })
 
-  function request(method, params) {
+  function request(method, params, { timeoutMs = 15_000, onRequestId } = {}) {
     if (failure) return Promise.reject(failure)
     const id = ++nextId
     const { promise, resolve, reject } = Promise.withResolvers()
     const timer = setTimeout(() => {
       pending.delete(id)
       reject(new Error('Codex App Server 未及时响应。'))
-    }, 15_000)
+    }, timeoutMs)
     pending.set(id, { resolve, reject, timer })
     try {
       sendJson(ws, { id, method, params }, error => { if (error) close(error) })
+      onRequestId?.(id)
     } catch (error) {
       pending.delete(id)
       clearTimeout(timer)

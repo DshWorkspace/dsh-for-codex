@@ -195,6 +195,11 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       }
       if (archived !== undefined) current.archived = Boolean(archived)
       current.live.lastTurnStatus = lastTurn?.status
+      current.live.lastTurnId = lastTurn?.id
+      current.live.lastTurnHasAssistant = Boolean(lastTurn?.items?.some(item =>
+        item.type === 'agentMessage' && item.phase !== 'commentary' && typeof item.text === 'string' && item.text.trim()))
+      current.live.hasCompaction = rows.some(row =>
+        transcript.getTurn(row.id)?.items?.some(item => item.type === 'contextCompaction'))
       current.live.activeTurnId = lastTurn?.status === 'inProgress' ? lastTurn.id : undefined
       // 线程状态与已保存轮次各自到达。只有两者都确认运行时，输入栏才能对该轮插话。
       current.running = (current.live.mode === 'live' || current.live.mode === 'history')

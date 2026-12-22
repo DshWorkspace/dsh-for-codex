@@ -1,0 +1,15 @@
+/* 仅补充单行省略弹性布局，使超长预测截断正文的同时始终保留末尾原生按键提示。 */
+.prediction {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}

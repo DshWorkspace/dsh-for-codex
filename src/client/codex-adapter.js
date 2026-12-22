@@ -23,6 +23,7 @@ import { installModelCalls } from './native-dsh/model-calls.jsx'
 import { installModelPicker } from './native-dsh/model-picker.js'
 import { installCodexSettings } from './native-dsh/codex-settings.jsx'
 import { installHistoryPreferences } from './native-dsh/history-preferences.jsx'
+import { installComposerPredictions } from './native-dsh/composer-predictions.jsx'
 import { installThreadTitleSettings } from './native-dsh/thread-title-settings.jsx'
 import { installThreadTitleHistory } from './native-dsh/thread-title-history.jsx'
 import { installReadReceipts } from './native-dsh/read-receipts.jsx'
@@ -119,6 +120,7 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
       const { modelCatalog, loadModelCatalog } = installModelPicker(ctx, signal, aggregate)
       installCodexSettings(ctx, loadModelCatalog)
       installHistoryPreferences(ctx, signal)
+      installComposerPredictions(ctx, signal, ownsSession, nativeThreadId)
       installThreadTitleSettings(ctx, signal, modelCatalog, loadModelCatalog)
       installCommands(ctx, nativeThreadId, aggregate)
       installPlanDocuments(ctx, ownsSession)
