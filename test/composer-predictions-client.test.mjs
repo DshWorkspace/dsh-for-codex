@@ -121,9 +121,27 @@ test('打开历史会话与冷会话不触发预测，实时新轮次完成后�
   assert.equal(calls.length, 1)
   assert.deepEqual(calls[0].params, { threadId: 'thread-1', expectedTurnId: 'turn-2' })
 
+  // 在途期间线程后台卸载为 notLoaded 时不中止请求，返回后仍可正常展示并缓存。
+  current = {
+    ...current,
+    sessionState: {
+      ...current.sessionState,
+      live: { ...current.sessionState.live, status: { type: 'notLoaded' } },
+    },
+  }
+  tracker.evaluate(withLatest(current))
+  assert.equal(calls[0].aborted, false)
+
   pendingResolve({ suggestion: '运行一下测试' })
   await Promise.resolve()
   assert.deepEqual(tracker.getActive(), { text: '运行一下测试', turnId: 'turn-2' })
+  current = {
+    ...current,
+    sessionState: {
+      ...current.sessionState,
+      live: { ...current.sessionState.live, status: { type: 'idle' } },
+    },
+  }
 
   // 4. 用户开始输入 -> 暂时隐藏预测但不丢弃缓存，删空后恢复显示。
   current = baseContext({

@@ -177,6 +177,15 @@ export function createSessionPredictionTracker({
       return
     }
 
+    // 请求已在途时允许后台卸载为 notLoaded 而不中止，仍按展示条件决定是否取消。
+    if (inFlight && inFlight.turnId === turnId) {
+      if (!canDisplay(context)) {
+        cancelInFlight()
+        hide()
+      }
+      return
+    }
+
     const eligible = isEligible(context)
     if (!eligible) {
       cancelInFlight()
