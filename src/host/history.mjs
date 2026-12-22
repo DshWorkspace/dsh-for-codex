@@ -231,7 +231,7 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
         }
         const signal = requestSignal(request, ownerSignal)
         const indexed = inputs?.()
-        if (indexed && body.stream === true) return inputResponse(indexed.search(body, signal), signal)
+        if (indexed && body.stream === true) return inputResponse(indexed.search(body, signal), signal, body.replies)
         const params = threadSearchParams(query.trim(), 100, includeExec, archived, cursor)
         try {
           return json(await withCodexReader(socketPath, signal,

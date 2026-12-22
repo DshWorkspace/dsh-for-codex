@@ -48,7 +48,7 @@ function loadedMessages(log) {
   if (!log?.length) return []
   const messages = []
   for (const item of turnMessages(log)) {
-    if (item.kind !== 'tool') messages.push({ role: item.kind, text: acpMessageText(item.blocks) })
+    if (item.kind !== 'tool') messages.push({ role: item.kind, text: acpMessageText(item.blocks), reply: item.reply })
   }
   return messages
 }
@@ -141,14 +141,14 @@ export function inputRows(transport, caps, catalog, records, ids) {
       !(transport.read || caps.sessionRead || caps.grok || caps.antigravity || caps.air?.includes('sessionTranscriptText')))
     const source = info ?? record.info
     const version = JSON.stringify([cache.epoch, cache.revisions.get(id), source.cwd, source.updatedAt,
-      loaded, loaded && record?.revision])
+      loaded, loaded && record?.revision, Boolean(source.running || record?.running)])
     rows.push({ id, version, durable: !loaded && !info.running, loaded })
   }
   return rows
 }
 
 /** 已加载和只读历史沿用侧栏的角色解析。查询不会为只有 load 能力的 Agent 打开会话。 */
-export async function readIndexedInputs(transport, caps, catalog, records, expected, signal, readLog) {
+export async function readIndexedInputs(transport, caps, catalog, records, expected, signal, readLog, replies) {
   const current = id => inputRows(transport, caps, catalog, records, [id])[0]
   const results = await Promise.allSettled(expected.map(async ({ id, version }) => {
     const row = current(id)
@@ -159,7 +159,16 @@ export async function readIndexedInputs(transport, caps, catalog, records, expec
     const messages = row.loaded ? loadedMessages(snapshot?.log)
       : await savedMessages(transport, catalog.get(id), record, signal, readLog)
     if (current(id)?.version !== version) return
-    return messages.filter(message => message.role === 'user').map(message => message.text)
+    const running = record?.running || catalog.get(id)?.running
+    const texts = []
+    for (const [i, { role, text, reply }] of messages.entries()) {
+      if (role === 'user') texts.push(text)
+      if (!replies || role !== 'assistant' || !text) continue
+      // 进行中的尾部可能只有一部分。AIR 文本快照只有角色，连续助手消息取最后一条为答复。
+      if (running && i === messages.length - 1 && reply !== 'commentary') continue
+      texts.push({ reply: reply ?? (messages[i + 1]?.role === 'assistant' ? 'commentary' : 'final'), text })
+    }
+    return texts
   }))
   signal.throwIfAborted()
   return results.map(result => result.value)

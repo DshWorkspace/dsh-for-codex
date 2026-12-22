@@ -54,7 +54,10 @@ export function* turnMessages(log, from, end = log.length) {
         }
       }
     }
+    // ACP 没有统一的 phase。按根轮次的实际消息顺序判断，工具前的答复属于过程。
+    const last = items.findLast(item => item.kind === 'tool' || item.answerPosition != null)
     for (const item of items) {
+      if (item.answerPosition != null) item.reply = item === last ? 'final' : 'commentary'
       if (item.kind === 'user' || item.kind === 'tool' || item.answerPosition != null) yield item
     }
     start = limit

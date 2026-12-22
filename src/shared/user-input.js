@@ -15,8 +15,11 @@ export function userInputText(content) {
   return textOfParts(content.flatMap(splitFileAttachmentInput))
 }
 
-/** 只取用户原话。问答的题目属于助手，多条答复也不能拼接成一次命中。 */
-export function inputTexts(item) {
+/** 旧索引只收用户原话。协商回复索引后，按原生阶段提供可见回答，保留没有 phase 的旧版答复。 */
+export function inputTexts(item, replies = false) {
+  if (replies && item.type === 'agentMessage' && item.text && item.status !== 'inProgress') {
+    return [{ reply: item.phase === 'commentary' ? 'commentary' : 'final', text: item.text }]
+  }
   if (item.type !== 'userMessage') return []
   return questionReplies(item.content)?.map(reply => reply.answer) ?? [userInputText(item.content)]
 }

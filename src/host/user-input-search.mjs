@@ -15,22 +15,32 @@ async function* legacyItems(rpc, threadId) {
     threadId, cursor, itemsView: 'full', limit: 25, sortDirection: 'desc',
   }))
   for await (const { data } of pages) {
-    for (const { items } of data) yield* items
+    for (const { items, status } of data) {
+      // 旧版轮次没有逐条完成时间，活跃轮的助手输出等轮次结束再取。
+      for (const item of items) if (status !== 'inProgress' || item.type === 'userMessage') yield item
+    }
   }
 }
 
 /** 非本机投影和活动会话只经所属 App Server 获取，轮首摘要会遗漏插话。 */
-export async function readInputTexts(rpc, { id: threadId, historyMode }) {
+export async function readInputTexts(rpc, { id: threadId, historyMode, status }, replies = false) {
   const texts = []
   if (historyMode === 'paginated') {
     const pages = iterateCodexPages(cursor => rpc('thread/items/list', {
       threadId, cursor, limit: 100, sortDirection: 'desc',
     }))
+    let activeTurn
     for await (const { data } of pages) {
-      for (const { item } of data) texts.push(...inputTexts(item))
+      for (const { item, turnId, completedAtMs } of data) {
+        // 活跃线程最新轮的流式前缀不能当成完整回答，较早的轮次仍可检索。
+        activeTurn ??= turnId
+        if (item.type === 'agentMessage' && status?.type === 'active' && turnId === activeTurn
+          && completedAtMs == null && item.completedAtMs == null) continue
+        texts.push(...inputTexts(item, replies))
+      }
     }
   } else {
-    for await (const item of legacyItems(rpc, threadId)) texts.push(...inputTexts(item))
+    for await (const item of legacyItems(rpc, threadId)) texts.push(...inputTexts(item, replies))
   }
   return texts
 }

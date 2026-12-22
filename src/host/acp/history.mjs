@@ -524,10 +524,10 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     }
   }
 
-  async function inputs(transport, { rows, ids, catalog }, signal) {
+  async function inputs(transport, { rows, ids, catalog, replies }, signal) {
     const caps = await waitForRead(transport.ready, signal)
     const result = rows
-      ? await readIndexedInputs(transport, caps, discovered, records, rows, signal, inputReader(caps, signal))
+      ? await readIndexedInputs(transport, caps, discovered, records, rows, signal, inputReader(caps, signal), replies)
       : inputRows(transport, caps, discovered, records, ids)
     transport.signal.throwIfAborted()
     return catalog ? { rows: result, complete: listed.has(transport) } : result

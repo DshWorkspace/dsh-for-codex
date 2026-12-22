@@ -129,6 +129,25 @@ test('ACP 索引只提取根会话原话，同时间戳失效、移除和重连�
   assert.deepEqual(await inputs({ rows: updated }), [undefined])
 })
 
+test('ACP 索引按轮次区分回复，合并分片，跳过思考和子会话，旧客户端只收到原话', async t => {
+  const f = fixture({ sessionRead: true }, (method, params, notify) => {
+    notify(chunk('user', '开头', 'one'))
+    notify(chunk('agent', '过程', 'two'))
+    notify({ ...chunk('agent', '隐藏', 'thought'), sessionUpdate: 'agent_thought_chunk' })
+    notify(chunk('agent', '最终', 'three'))
+    notify(chunk('agent', '内容', 'three'))
+    notify({ ...chunk('agent', '子任务', 'child'), childSessionId: 'child' })
+    notify(chunk('user', '下一轮', 'four'))
+    notify(chunk('agent', '另一个答复', 'five'))
+    return {}
+  })
+  const inputs = request => f.history.inputs(f.transport, request, t.signal)
+  const rows = await inputs({})
+  assert.deepEqual(await inputs({ rows, replies: true }), [['开头', { reply: 'commentary', text: '过程' },
+    { reply: 'final', text: '最终内容' }, '下一轮', { reply: 'final', text: '另一个答复' }]])
+  assert.deepEqual(await inputs({ rows }), [['开头', '下一轮']])
+})
+
 test('ACP 仅 load 的 Agent 不启动会话，不把临时正文写入持久层', async t => {
   const f = fixture({ loadSession: true }, assert.fail)
   const list = () => f.history.inputs(f.transport, {}, t.signal)
@@ -152,5 +171,27 @@ test('按原生游标提取 Codex 旧历史与远程分页记录，不拼接问�
       return page(paginated ? items.map(item => ({ item })) : [{ items }], cursor ? null : 'older')
     }
     assert.deepEqual(await readInputTexts(rpc, { id: 'id', historyMode }), ['开头', '后来', '答复'])
+    assert.deepEqual(await readInputTexts(rpc, { id: 'id', historyMode }, true),
+      ['开头', { reply: 'final', text: agent.text }, '后来', '答复'])
+  }
+})
+
+test('Codex 活动轮次过滤流式前缀，已完成的过程消息和较早答复仍可搜索', async () => {
+  const { readInputTexts } = await import('../src/host/user-input-search.mjs')
+  const rpc = async () => page([{ item: agent, turnId: 'now' },
+    { item: { ...agent, phase: 'commentary', text: '处理中' }, turnId: 'now', completedAtMs: 1 },
+    { item: { ...agent, phase: 'final_answer', text: '上次答复' }, turnId: 'old' }])
+  assert.deepEqual(await readInputTexts(rpc, { id: 'thread', historyMode: 'paginated', status: { type: 'active' } }, true),
+    [{ reply: 'commentary', text: '处理中' }, { reply: 'final', text: '上次答复' }])
+})
+
+test('索引流只有在 Web 声明支持时才返回无片段的回复命中', async t => {
+  const { inputResponse } = await import('../src/host/input-stream.mjs')
+  const user = { sessionId: 'u', snippet: '用户原话' }
+  const reply = { sessionId: 'a', reply: 'commentary' }
+  for (const replies of [false, true]) {
+    const response = inputResponse([[reply, user]], t.signal, replies)
+    const [frame] = (await response.text()).split('\n')
+    assert.deepEqual(JSON.parse(frame.slice(6)).items, replies ? [reply, user] : [user])
   }
 })

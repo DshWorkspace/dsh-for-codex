@@ -10,11 +10,11 @@ import { readInputTexts } from './user-input-search.mjs'
 import { waitForRead } from '../shared/wait-for-read.js'
 
 /** 仅传递目录中的身份字段。大条目解码、文件版本和只读 SQLite 查询都在 Worker 中完成。 */
-export function projectionReader(directory, signal) {
+export function projectionReader(directory, signal, replies = false) {
   const { database } = historyIndexLocation(undefined, directory)
   if (!database) return async () => []
   const worker = new Worker(new URL('./input-projection-worker.mjs', import.meta.url), {
-    workerData: { directory, database },
+    workerData: { directory, database, replies },
   })
   const stopped = new AbortController()
   worker.on('error', () => stopped.abort())
@@ -87,7 +87,8 @@ async function connect(service, socket, owner) {
   signal.throwIfAborted()
   const home = reader.initialize.codexHome
   const directory = codexSqliteHome(config, home)
-  const project = projectionReader(isAbsolute(home ?? '') ? directory : undefined, signal)
+  const replies = service.replies === true
+  const project = projectionReader(isAbsolute(home ?? '') ? directory : undefined, signal, replies)
   const source = catalogCacheKey([reader.request.socketPath, home, directory, account])
 
   async function read(rows) {
@@ -97,14 +98,14 @@ async function connect(service, socket, owner) {
         const { thread } = row
         if (thread.dirty || catalog.get(row.id) !== thread) return
         if (local[i]?.texts && row.local === local[i].version && !row.active) return local[i].texts
-        const texts = await readInputTexts(reader.request, thread)
+        const texts = await readInputTexts(reader.request, thread, replies)
         if (thread.dirty || catalog.get(row.id) !== thread) return
         if (row.local && (await project([thread]))[0]?.version !== row.local) return
         return texts
       } catch { return undefined }
     }))
   }
-  index = service.open('codex:1:' + source, signal, read, { batchSize: 4 })
+  index = service.open('codex:1:' + source, signal, read, { batchSize: 4, replies })
 
   function accept(thread, archived) {
     if (!catalogSourceKinds.includes(thread.source) || thread.ephemeral) return

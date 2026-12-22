@@ -6,7 +6,7 @@ import { historyProjectionId } from '../shared/history-projection.js'
 import { inputTexts } from '../shared/user-input.js'
 import { rolloutPaths } from './rollout-file.mjs'
 
-const { directory, database } = workerData
+const { directory, database, replies } = workerData
 
 // 原生路径可能指向已压缩的旧文件。仅核对目录登记的文件，不遍历历史目录。
 function fileStamp(path) {
@@ -25,8 +25,10 @@ function project(threads, read) {
     ? new DatabaseSync(database, { readOnly: true }) : null
   db?.exec('BEGIN')
   const checkpoint = db?.prepare('SELECT * FROM thread_history_projection_state WHERE thread_id=?')
-  const messages = read && db?.prepare(`SELECT item_json FROM thread_items
-    WHERE thread_id=? AND item_type='userMessage' ORDER BY rollout_ordinal DESC`)
+  // 旧索引可继续走原生 userMessage 部分索引。新索引一次提取两个角色，跳过工具和推理。
+  const types = replies ? "item_type IN ('userMessage','agentMessage')" : "item_type='userMessage'"
+  const messages = read && db?.prepare(`SELECT item_type, item_json FROM thread_items
+    WHERE thread_id=? AND ${types} ORDER BY rollout_ordinal DESC`)
   const file = db && statSync(database, { bigint: true })
   return threads.map(thread => {
     try {
@@ -41,12 +43,12 @@ function project(threads, read) {
       if (!progress) return null
       const version = JSON.stringify([String(file.dev), String(file.ino), stamp, progress])
       if (!read) return { version }
-      // 游标与用户条目必须在同一份快照中。条目不符合原生格式时改走 App Server。
+      // 游标与消息必须在同一份快照中。条目不符合原生格式时改走 App Server。
       const texts = []
       for (const row of messages.iterate(id)) {
         const item = JSON.parse(row.item_json)
-        if (item.type !== 'userMessage') return null
-        texts.push(...inputTexts(item))
+        if (item.type !== row.item_type) return null
+        texts.push(...inputTexts(item, replies))
       }
       return { version, texts }
     } catch { return null }

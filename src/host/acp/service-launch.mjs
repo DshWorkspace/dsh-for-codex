@@ -84,6 +84,7 @@ export async function connectAcpService(profile, enabled, signal) {
         }
         if (hello.protocol !== protocol) throw new AcpHostError('此 Profile 的 ACP 服务协议不兼容，原实例仍在使用中。', 503)
         session.inputIndex = hello.inputIndex === true
+        session.indexedReplies = hello.indexedReplies === true
         return session
       } catch (error) {
         session.destroy()
