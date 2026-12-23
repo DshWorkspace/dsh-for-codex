@@ -100,6 +100,8 @@ Hub 与 ACP 按数据目录和会话 ID 共享占用检查。每个打开请求�
 
 [agy Web UI 的 DSH 扩展](superpowers/specs/2026-12-22-antigravity-web-ui-extension-design.md)随插件交付。独立服务为每个受管 Hub 提供一个同寿命的回环代理，只向固定上游转发 HTTP 与 WebSocket，校验入口和来源后映射地址。仅在 DSH 嵌入的聊天页载入页面脚本。脚本和父页面校验来源与窗口，按当前路由绑定独立的 MessageChannel。扩展布局使用内存路由，页内切换后 iframe 地址可能保持不变。绑定和使用通道时按官方 `GetUrl` 使用的路由状态核对目标。切换和重新加载使旧通道失效。代理保留官方认证和 CSP，不解析消息帧。
 
+插件重装时，正在处理任务的 ACP 服务和 Hub 可以继续运行。嵌入页代理按请求从固定的三个安装路径读取页面脚本。重新加载 iframe 即可取得已安装的脚本，已打开的页面继续使用原有模块。首次从缓存脚本的旧代理升级，仍须等 ACP 服务安全换代。独立命令 `agy-hub` 继续使用随命令打包的脚本。
+
 agy 1.6.1 的扩展布局把 `auxPaneComponent.overviewPanelMode` 设为 `null`，首次渲染时会跳过整个 Overview。DSH 显示原本隐藏的 iframe 或窗口宽度跨过布局断点时，agy 可能重建功能缓存。页面扩展在根视图挂载时，从当前页面共用的布局定义中移除针对扩展宿主关闭 Overview、Review、Files 和 Terminal 的覆盖值，清除对应缓存，让 agy 按原生默认值重新计算。面板内容和展开状态由 agy 按会话管理。仅在当前会话已绑定且有按钮时，`Ctrl+Alt+O` 才触发官方按钮。
 
 文件和变更卡片原本会优先向编辑器发送 `OpenFile`、`OpenArtifact` 和 `AddAgentEdit`。页面扩展在点击或键盘激活时从 React 上下文取得 `windowNavigationFeature`，移除这三项宿主回调，解绑时还原。官方导航逻辑自行打开 agy 内置侧栏并处理文件权限、行号、Artifact 和本轮变更审阅。DSH 的窗口消息桥仍不提供文件和终端接口。该适配依赖官方页面的 React 实现，升级后需在真实页面验证。

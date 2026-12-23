@@ -1,4 +1,5 @@
 import { once } from 'node:events'
+import { readFile } from 'node:fs'
 import { createServer, request } from 'node:http'
 import { pipeline } from 'node:stream'
 
@@ -52,9 +53,15 @@ export async function serveHubProxy(launch, signal, { port, assets, script, chat
       || websocket && req.headers.upgrade?.toLowerCase() !== 'websocket') return reject(403)
     if (local && local(req, downstream, entry, websocket)) return
     if (!websocket && assets.has(req.url)) {
-      downstream.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store' })
-      downstream.end(assets.get(req.url))
-      return
+      downstream.setHeader('cache-control', 'no-store')
+      downstream.setHeader('content-type', 'text/javascript; charset=utf-8')
+      const asset = assets.get(req.url)
+      // 独立命令内置脚本内容。嵌入页按请求读取安装包，文件地址只取自固定映射。
+      if (!(asset instanceof URL)) return downstream.end(asset)
+      return readFile(asset, (error, body) => {
+        if (error) return reject(error.code === 'ENOENT' ? 404 : 500)
+        downstream.end(body)
+      })
     }
     const headers = { ...req.headers, host: hub.host }
     if (origin) headers.origin = hub.origin

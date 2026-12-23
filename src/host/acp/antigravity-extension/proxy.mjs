@@ -1,9 +1,8 @@
-import { readFileSync } from 'node:fs'
 import { serveHubProxy } from './hub-proxy.mjs'
 
-// 扩展随独立服务装入。上游只能是服务自己启动的这个 Hub，浏览器不能选择转发地址。
+// ACP 服务可跨插件重装继续运行。只保留这三个安装路径，不能把页面脚本固定在进程启动时。
 const assets = new Map(['page.js', 'composer.js', 'panel.js'].map(file => [
-  '/_dsh/agy/' + file, readFileSync(new URL(file, import.meta.url)),
+  '/_dsh/agy/' + file, new URL(file, import.meta.url),
 ]))
 const script = '<script type="module" src="/_dsh/agy/page.js"></script>'
 

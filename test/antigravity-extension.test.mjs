@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import { cp, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { join } from 'node:path'
 import { test } from 'node:test'
+import { pathToFileURL } from 'node:url'
 import { WebSocket, WebSocketServer } from 'ws'
 import { createAntigravityDrafts } from '../src/client/native-acp/antigravity-extension/drafts.js'
 import { bindFilePanel, restoreOverview } from '../src/host/acp/antigravity-extension/panel.js'
@@ -128,6 +131,41 @@ test('受管入口只改写嵌入聊天页，限制来源并转发 HTTP 和 WebS
   life.abort()
   await closed
   await assert.rejects(fetch(root))
+})
+
+test('重装插件后同一常驻 Hub 的新页面读取当前安装的扩展脚本', async t => {
+  await mkdir('.runtime', { recursive: true })
+  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'agy-page-'))
+  const life = new AbortController()
+  t.after(async () => {
+    life.abort()
+    await rm(dir, { recursive: true, force: true })
+  })
+  const installed = join(dir, 'installed')
+  const source = new URL('../src/host/acp/antigravity-extension/', import.meta.url)
+  const scripts = ['page.js', 'panel.js', 'composer.js']
+  async function install(revision) {
+    await cp(source, installed, { recursive: true })
+    for (const file of scripts) await writeFile(join(installed, file), revision + '/' + file)
+  }
+  await install('first')
+  const proxy = await import(pathToFileURL(join(installed, 'proxy.mjs')))
+  const entry = await proxy.serveAntigravityExtension('http://127.0.0.1:1/#fixture', life.signal)
+  async function check(revision) {
+    for (const file of scripts) {
+      const response = await fetch(new URL('/_dsh/agy/' + file, entry))
+      assert.equal(response.status, 200)
+      assert.equal(response.headers.get('cache-control'), 'no-store')
+      assert.equal(await response.text(), revision + '/' + file)
+    }
+  }
+  await check('first')
+  await rename(installed, join(dir, 'previous'))
+  const missing = await fetch(new URL('/_dsh/agy/panel.js', entry))
+  assert.equal(missing.status, 404)
+  assert.equal(missing.headers.get('cache-control'), 'no-store')
+  await install('second')
+  await check('second')
 })
 
 function pageGlobals(t, globals) {
