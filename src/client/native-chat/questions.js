@@ -1,14 +1,17 @@
 import { asyncQuestionItemId, questionReplies } from '../../shared/question-replies.js'
 
-/** 只读题面以普通 Markdown 展示，选项中的标点不能改变列表结构。 */
-export function questionMarkdown(questions) {
+/** 题面、选项和进度标题按原文展示，不能让标点改变 Markdown 结构。 */
+export function markdownLiteral(text) {
   // DSH 把反斜杠加圆括号或方括号解释为公式。圆括号可直接展示，方括号用字符引用避免形成链接。
-  const literal = text => text.replace(/[\\`*_{}#+\-.!|><]/g, '\\$&')
+  return text.replace(/[\\`*_{}#+\-.!|><]/g, '\\$&')
     .replaceAll('[', '&#91;').replaceAll(']', '&#93;')
+}
+
+export function questionMarkdown(questions) {
   return questions.map(({ title, options }) => {
-    const line = `**${literal(title)}**`
+    const line = `**${markdownLiteral(title)}**`
     if (!options?.length) return line
-    return `${line}\n\n${options.map(option => `- ${literal(option)}`).join('\n')}`
+    return `${line}\n\n${options.map(option => `- ${markdownLiteral(option)}`).join('\n')}`
   }).join('\n\n')
 }
 

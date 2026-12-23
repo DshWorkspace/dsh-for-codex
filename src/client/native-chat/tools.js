@@ -1,4 +1,4 @@
-import { commandCard, externalTool, fileChangeCard, messageCard, toolErrorMessage, webCard } from './tool-cards.js'
+import { commandCard, externalTool, fileChangeCard, firstLine, messageCard, toolErrorMessage, webCard } from './tool-cards.js'
 import { toDiffHunks } from '../file-change.js'
 import { scopeTurnFile } from './file-links.js'
 import { encryptedAgentPrompt } from '../../shared/codex-subagents.js'
@@ -116,9 +116,17 @@ function toolFields(item, cwd, imageId, turnId) {
 }
 
 /** 只在这里解释 Codex 条目类型和原生状态。 */
-export function projectTool(item, cwd, imageId, turnId) {
+export function projectTool(item, cwd, imageId, turnId, forExport) {
   const card = toolFields(item, cwd, imageId, turnId)
   card.isError ??= item.status === 'failed' || item.status === 'declined' || item.success === false
+  // DSH 程序行从调用参数读取标题，缺少 description 时会把脚本首行当作标题。
+  if (!forExport && item.type === 'mcpToolCall' && item.server === 'cua_repl' && item.tool === 'js'
+    && typeof card.args.code === 'string' && card.args.code.trim()) {
+    const title = firstLine(card.args.title) || 'cua_repl.js'
+    const reason = card.isError && firstLine(toolErrorMessage(card.name, item.error, card.output))
+    const description = reason ? title + ' · ' + reason : title
+    return { ...card, name: 'cua_run_code', args: { ...card.args, description } }
+  }
   if (item.type === 'mcpToolCall' || item.type === 'dynamicToolCall') {
     const delegation = outgoingDelegation(item)
     if (delegation?.failed) {

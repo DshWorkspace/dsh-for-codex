@@ -21,7 +21,8 @@ const primitives = `
   export const IconPaperPlaneOutlineRegular = 'i', IconChevronUpOutlineRegular = 'i', IconWarningOutlineRegular = 'i',
     StateDot = 'span', UserMessageBubble = 'article',
     ReferenceChip = ({ label, title }) => createElement('button', { title }, label)
-  export const CodeBlock = 'pre', DiffBlock = 'pre', ReadBlock = 'pre', SearchBlock = 'pre', TerminalBlock = 'pre',
+  export const CodeBlock = ({ code }) => createElement('pre', null, code),
+    DiffBlock = 'pre', ReadBlock = 'pre', SearchBlock = 'pre', TerminalBlock = 'pre',
     WebBlock = 'pre', InspectButton = 'button', Tag = 'span', diffTotals = () => ({})
   export const IconAgentsOutlineRegular = 'i', IconApiOutlineRegular = 'i', IconBrowseOutlineRegular = 'i',
     IconChecklistOutlineRegular = 'i', IconClockOutlineRegular = 'i', IconCordisPluginOutlineRegular = 'i',
@@ -69,6 +70,7 @@ const { installToolRows } = await import('../src/client/native-dsh/tool-rows.jsx
 const { installModelCalls } = await import('../src/client/native-dsh/model-calls.jsx')
 const { toolDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/tool.ts')
 const { ToolCallTree } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/ToolCallTree.tsx')
+const { SourceCodeRow } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/toolviews/source-code-row.tsx')
 const { WebRow } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/toolviews/web-row.tsx')
 const { searchCardModel } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/models/search-card-model.ts')
 const { installTurnViews } = await import('../src/client/native-dsh/turn-views.jsx')
@@ -372,6 +374,37 @@ function toolNode(entries) {
   }
   return { location: { turn: { start: entries[0].event } }, data: { root: state.root } }
 }
+
+test('Codex CUA 在运行和回放时都用 DSH 程序行展示操作标题，保留代码与完整回执', () => {
+  const args = { code: 'await cua.getState()', title: '查找当前可用的 DSH 页面', timeout_ms: 30000 }
+  const result = { content: [{ type: 'text', text: '说明' }, { type: 'text', text: '{"browsers":[]}' }] }
+  const item = { id: 'browser', type: 'mcpToolCall', server: 'cua_repl', tool: 'js', arguments: args,
+    pluginId: 'unified-computer-use@openai-bundled' }
+  for (const status of ['inProgress', 'completed']) {
+    const entries = projectCodexTurns([{ id: 'turn', status, items: [{ ...item, status, result }] }])
+    const node = toolNode(entries)
+    const t = key => conversation[key]
+    const render = expanded => renderToStaticMarkup(createElement(ToolCallTree, {
+      node, t, useDisclosure: () => ({ expanded }),
+      useContextMenu: () => ({}), useHostInfo: () => undefined, usePresentation: () => false,
+      renderSlot: (_, owner, { entryKey, fallback }) =>
+        entryKey === 'cua_run_code' ? createElement(SourceCodeRow, { ...owner, t }) : fallback,
+    }))
+    const html = render(false)
+    assert.match(html, /data-program-call="cua_run_code"/)
+    assert.match(html, /查找当前可用的 DSH 页面/)
+    assert.doesNotMatch(html, /getState|js · cua_repl/)
+    const root = node.data.root
+    assert.deepEqual(JSON.parse((root.call ?? root).argsRaw), { ...args, description: args.title })
+    if (status === 'completed') {
+      const expanded = render(true)
+      assert.match(expanded, /<pre>await cua\.getState\(\)<\/pre>/)
+      assert.match(expanded, /说明.*browsers/s)
+      assert.deepEqual(JSON.parse(root.content[0].text), result)
+    } else assert.equal(root.phase, 'start')
+  }
+  assert.equal(args.description, undefined)
+})
 
 test('跨会话气泡和发送回执跟随目录标题，原生来信和不匹配的工具保持原样', () => {
   const tool = { options: { key: 'tool-call' }, inject: () => ({}), component: ToolCallTree }

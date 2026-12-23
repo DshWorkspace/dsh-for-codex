@@ -439,6 +439,28 @@ test('MCP 和动态工具保留自带参数，空结果不会变成完整事件'
   assert.equal(dynamic.content[0].text, '')
 })
 
+test('CUA 只识别原生服务的脚本调用，缺少标题不泄露脚本，失败保留原因', () => {
+  const base = { type: 'mcpToolCall', server: 'cua_repl', tool: 'js', status: 'completed',
+    arguments: { code: 'await cua.getState()' } }
+  const entries = projectCodexTurns([turn('tools', [
+    { ...base, id: 'unnamed' },
+    { ...base, id: 'failed', status: 'failed', error: { message: '连接中断\n详细原因' } },
+    { ...base, id: 'other', server: 'other' },
+    { ...base, id: 'reset', tool: 'js_reset' },
+    { ...base, id: 'malformed', arguments: { title: '原生调用' } },
+    { ...base, id: 'dynamic', type: 'dynamicToolCall' },
+  ])])
+  const calls = types(entries, 'tool/call').map(({ data }) => data)
+  assert.deepEqual(calls.map(call => call.name), [
+    'cua_run_code', 'cua_run_code', 'other.js', 'cua_repl.js_reset', 'cua_repl.js', 'cua_repl.js',
+  ])
+  assert.equal(JSON.parse(calls[0].arguments).description, 'cua_repl.js')
+  assert.match(JSON.parse(calls[1].arguments).description, /连接中断$/)
+  const failed = types(entries, 'tool/result')[1].data.message
+  assert.equal(failed.isError, true)
+  assert.deepEqual(JSON.parse(failed.content[0].text), { message: '连接中断\n详细原因' })
+})
+
 test('Codex 工具失败摘要只取显式错误或文本块，保留原回执及成功状态', () => {
   const base = { type: 'mcpToolCall', tool: 'lookup', status: 'failed' }
   const content = [{ type: 'image', data: 'opaque' }, { type: 'text', text: '  ' },
@@ -551,6 +573,40 @@ test('uses known dates for older records and preserves failed, interrupted and s
   assert.equal(types(entries, 'tool/call')[0].data.name, 'nativeTool')
   assert.equal(types(entries, 'tool/result').length, 0)
   assert.equal(entries.at(-1).event.type, 'tool/call')
+})
+
+test('Markdown 导出保留 CUA 原始 MCP 名称、参数与完成标记', async () => {
+  const { formatCodexMarkdown } = await import('../src/host/session-markdown.mjs')
+  const { formatSessionMarkdown } = await import('@deepseek-ai/dsh-session-log-export')
+  const tool = { type: 'mcpToolCall', id: 'cua', server: 'cua_repl', tool: 'js', status: 'completed',
+    arguments: { title: '查看浏览器', code: 'await cua.getState()' }, result: { content: [] } }
+  const marker = '::browser-complete{title="检查完成"}'
+  const history = turn('browser', [tool, { id: 'end', type: 'agentMessage', phase: 'commentary', text: marker }])
+  const markdown = formatCodexMarkdown({ id: 'thread' }, [history], formatSessionMarkdown)
+  assert.ok(markdown.includes('cua_repl.js'))
+  assert.ok(markdown.includes(JSON.stringify(tool.arguments, null, 2)))
+  assert.ok(markdown.includes(marker))
+})
+
+test('独立的浏览器完成进度只显示标题，保留消息身份和示例', () => {
+  const title = 'Checked browser access availability'
+  const marker = `::browser-complete{title="${title}"}`
+  const item = { id: 'complete', type: 'agentMessage', phase: 'commentary', text: marker }
+  const examples = [`说明 ${marker}`, `${marker}\n说明`, '    ' + marker, '```\n' + marker + '\n```',
+    '::browser-complete{title=""}', '::browser-complete{title="未结束', '::browser-complete{title="a" other="b"}']
+  const history = turn('browser', [
+    { type: 'userMessage', id: 'prompt', content: [{ type: 'text', text: marker }] },
+    item, { ...item, id: 'quoted', text: '::browser-complete{title="核对 \\"页面\\" [链接](file)"}' },
+    ...examples.map((text, i) => ({ ...item, id: String(i), text })),
+    { ...item, id: 'final', phase: 'final_answer' },
+  ])
+  const entries = projectCodexTurns([history])
+  assert.equal(types(entries, 'user/message')[0].data.content[0].text, marker)
+  const replies = types(entries, 'assistant/message').map(({ data }) => data)
+  assert.deepEqual([replies[0].message.id, replies[0].codexPhase], ['complete', 'commentary'])
+  assert.deepEqual(replies.map(row => row.message.content[0].text), [
+    title, '核对 "页面" &#91;链接&#93;(file)', ...examples, marker,
+  ])
 })
 
 test('在助手正文原位投影 Visualize，原样保留用户输入和代码中的引用', () => {

@@ -2711,6 +2711,30 @@ test('实时文字在真实 DSH 聊天中逐段出现，工具之后另起步骤
     { firstSeq: entries[0].event.seq }))
 })
 
+test('浏览器完成标记分片到达时不闪现协议文本，普通冒号开头的消息正常续写', async t => {
+  const source = mockTransport(t)
+  const { events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const emit = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const current = turn('active', 'inProgress', [ask])
+  await emit({ type: 'snapshot', mode: 'live', page: { data: [current] } })
+  const text = { type: 'assistant-text', turnId: current.id, startedAtMs: 100_100 }
+  const preview = () => events.getSnapshot().entries.filter(e => e.type === 'transient').map(e => e.event.data.chunk.text).join('')
+  const marker = '::browser-complete{title="检查完成"}'
+  await emit({ ...text, itemId: 'browser', text: ':' })
+  await emit({ ...text, itemId: 'browser', delta: marker.slice(1, -2) })
+  assert.equal(preview(), '')
+  await emit({ ...text, itemId: 'browser', delta: marker.slice(-2) })
+  assert.equal(preview(), '')
+  const settled = { type: 'agentMessage', id: 'browser', phase: 'commentary', text: marker }
+  await emit({ type: 'change', turn: { id: current.id }, items: [settled] })
+  const messages = events.getSnapshot().entries.filter(e => e.event.type === 'assistant/message')
+  assert.deepEqual(messages.map(e => e.event.data.message.content[0].text), ['检查完成'])
+  await emit({ ...text, itemId: 'ordinary', text: '::' })
+  await emit({ ...text, itemId: 'ordinary', delta: 'other' })
+  await emit({ ...text, itemId: 'ordinary', delta: ' 正文' })
+  assert.equal(preview(), '::other 正文')
+})
+
 test('同轮插话撤掉被中断的实时文字，后续工具和新窗口都不再显示残句', async t => {
   const source = mockTransport(t)
   const { events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })

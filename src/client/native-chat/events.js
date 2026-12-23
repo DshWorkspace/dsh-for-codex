@@ -2,7 +2,7 @@ import { inlineAttachmentId } from './attachments.js'
 import { cancelledToolId, projectTool } from './tools.js'
 import { projectQuestionReply } from './tool-cards.js'
 import { createTurnEmitter } from './conversation-events.js'
-import { projectQuestionHistory, questionMarkdown, questionReplyContent, turnQuestions } from './questions.js'
+import { markdownLiteral, projectQuestionHistory, questionMarkdown, questionReplyContent, turnQuestions } from './questions.js'
 import { projectFileLinks } from './file-links.js'
 import { projectVisualizeReferences } from './visualize.js'
 import { agentRelay, subagentActivityEvent, subagentActivityKinds } from './subagent-activity.js'
@@ -42,17 +42,34 @@ export function projectUserContent(id, content, attachments, fileLocation) {
   }))
 }
 
+const browserCompletionPrefix = '::browser-complete{title="'
+
+// Codex 用独立的进度消息结束浏览器活动。只解码单个带引号的标题，示例和残缺标记保留原文。
+function browserCompletionTitle(text) {
+  if (!text.startsWith(browserCompletionPrefix)) return
+  const marker = text.trimEnd()
+  if (!marker.endsWith('"}')) return
+  try {
+    const title = JSON.parse(marker.slice(browserCompletionPrefix.length - 1, -1)).trim()
+    if (title) return markdownLiteral(title)
+  } catch { /* 非标准标记按普通 Markdown 展示。 */ }
+}
+
 function renderChatMarkdown(text, item, cwd) {
+  if (item.type === 'agentMessage' && item.phase === 'commentary') {
+    const title = browserCompletionTitle(text)
+    if (title) return title
+  }
   return projectFileLinks(item.type === 'agentMessage' ? projectVisualizeReferences(text) : text, cwd)
 }
 
-function assistantBlock(item, cwd, renderMarkdown) {
+function assistantBlock(item, cwd, forExport) {
   if (item.type === 'reasoning') {
     const text = item.summary?.join('\n\n')
     return text?.trim() ? { type: 'reasoning', text } : undefined
   }
   const nativeText = item.review ?? item.text
-  const text = nativeText?.trim() ? renderMarkdown(nativeText, item, cwd) : undefined
+  const text = !nativeText?.trim() ? undefined : forExport ? nativeText : renderChatMarkdown(nativeText, item, cwd)
   const questions = item.type === 'agentMessage' ? item.questions : undefined
   if (!questions?.length) return text && textBlock(text)
 
@@ -180,8 +197,7 @@ function mergeRolloutItems(items, cancelled, received, firstChanged, previous) {
 
 function turnEvents(turn, number, {
   provider = 'codex', model = '', createdAt, attachments, cancelledToolCalls, turnWorkingDirectories, turnImageViews,
-  turnAgentMessages, goalInputs, goalCompletions, renderMarkdown = renderChatMarkdown, liveTurns, fileThreadId, previews,
-  delegationsAsTools = false,
+  turnAgentMessages, goalInputs, goalCompletions, liveTurns, fileThreadId, previews, forExport = false,
   questionHistory = projectQuestionHistory([turnQuestions(turn)]),
 }, firstChanged = 0) {
   const source = { kind: 'model', provider, model }
@@ -276,7 +292,7 @@ function turnEvents(turn, number, {
     const replies = isUser ? questionHistory.get(item) : undefined
     const reviewPhase = item.type === 'enteredReviewMode' ? 'commentary' : item.type === 'exitedReviewMode' ? 'final_answer' : undefined
     const isAssistant = item.type === 'agentMessage' || item.type === 'reasoning' || item.type === 'plan' || reviewPhase != null
-    const block = isAssistant ? assistantBlock(item, cwd, renderMarkdown) : undefined
+    const block = isAssistant ? assistantBlock(item, cwd, forExport) : undefined
     if (isAssistant && !block) return
 
     const start = item.startedAtMs ?? item.completedAtMs ?? lastTime
@@ -284,7 +300,7 @@ function turnEvents(turn, number, {
     const opensTurn = row.step === 0
     beginItem(start, end, isAssistant || isUser)
 
-    const delegation = !delegationsAsTools && incomingDelegation(item)
+    const delegation = !forExport && incomingDelegation(item)
     if (delegation) {
       const message = agentRelay({ id: item.id, author: delegation.sourceThreadId, text: delegation.input, codexDelegation: true }, opensTurn)
       row.user(end, message, opensTurn ? 'next-turn' : undefined)
@@ -333,7 +349,7 @@ function turnEvents(turn, number, {
     }
 
     const card = replies ? projectQuestionReply(replies, item.clientId)
-      : projectTool(item, cwd, turnImageViews?.[turn.id]?.[item.id], turn.id)
+      : projectTool(item, cwd, turnImageViews?.[turn.id]?.[item.id], turn.id, forExport)
     // 事件时间可借用相邻条目的时间。统计归属和计时只认工具自己的原生时间。
     const codexTool = { id: item.id, type: item.type, startedAtMs: item.startedAtMs }
     const result = item.status !== 'inProgress' && { id: item.id, time: end, codexCompletedAtMs: item.completedAtMs }
@@ -356,6 +372,8 @@ function turnEvents(turn, number, {
   // 预览只占用显示窗口的末尾，不写进原生条目检查点。历史补齐时从原来的步骤重新接续。
   if (previews) {
     for (const { itemId, startedAtMs, text } of previews) {
+      // 预览没有 phase。等原生条目确认后再解释完整标记，前缀不符时立即恢复普通流式展示。
+      if (browserCompletionPrefix.startsWith(text) || text.startsWith(browserCompletionPrefix)) continue
       beginItem(startedAtMs, startedAtMs, true)
       emit('assistant/live-chunk', startedAtMs, { ...row.coordinates(), attemptId: itemId, chunk: textDelta(text) })
       activity = true

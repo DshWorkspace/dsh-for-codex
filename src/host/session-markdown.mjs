@@ -6,9 +6,8 @@ export function formatCodexMarkdown(thread, turns, formatSessionMarkdown, cancel
   const title = thread.name?.trim() || thread.preview?.trim() || thread.id
   const events = projectCodexTurns(turns, {
     createdAt: thread.createdAt,
-    renderMarkdown: text => text,
-    // DSH Markdown 忽略 Agent 来信。保留原始工具记录，超出网页展示上限的委派也能完整导出。
-    delegationsAsTools: true,
+    // 保留原始 Markdown 和 CUA 调用。DSH 导出忽略 Agent 来信，委派也要保留为原始工具记录。
+    forExport: true,
     cancelledToolCalls: Map.groupBy(cancelledToolCalls, call => call.turnId),
     firstSeq: 1,
   }).map(({ event }) => event)
