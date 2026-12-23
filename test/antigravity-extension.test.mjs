@@ -4,6 +4,7 @@ import { createServer } from 'node:http'
 import { test } from 'node:test'
 import { WebSocket, WebSocketServer } from 'ws'
 import { createAntigravityDrafts } from '../src/client/native-acp/antigravity-extension/drafts.js'
+import { bindFilePanel, restoreOverview } from '../src/host/acp/antigravity-extension/panel.js'
 import { serveAntigravityExtension } from '../src/host/acp/antigravity-extension/proxy.mjs'
 
 const cwd = '/测试'
@@ -170,11 +171,76 @@ test('独立启动页缺少或收到错误凭据后，同一标签页可重新�
   assert.deepEqual([...sessionStorage.values()], ['read-only'])
 })
 
+test('agy 在挂载会话前恢复官方 Overview，保留原布局和已有功能选择', t => {
+  const root = {}
+  let mounted
+  pageGlobals(t, { document: { getElementById: id => id === 'root' && root },
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback }
+      observe(node) { if (node === root) mounted = this.callback }
+      disconnect() { mounted = undefined }
+    },
+  })
+  const pane = { location: 'responsive', overviewPanelMode: null }
+  const review = { isEnabled: false }
+  const files = { isEnabled: false, newTabAction: 'commandPalette' }
+  const terminal = { terminalCapabilities: {} }
+  const cache = new Map([
+    ['windowNavigationFeature', { delegatesToHost: true }], ['auxPaneComponent', pane],
+    ['reviewTab', review], ['terminalFeature', null],
+  ])
+  const manager = { getCache: cache, skin: { terminalFeature: { feature: terminal } },
+    get(key) {
+      if (key === 'openFileFeature') cache.set(key, files)
+      return cache.get(key)
+    },
+  }
+  restoreOverview()
+  root.firstElementChild = { __reactFiber$test: { return: { memoizedProps: { value: manager } } } }
+  mounted()
+  assert.equal(mounted, undefined)
+  assert.deepEqual(pane, { location: 'responsive', overviewPanelMode: 'full' })
+  // 官方恢复上次展开状态时没有点击事件，Review 必须在首屏可用。
+  assert.equal(review.isEnabled, true)
+  assert.deepEqual(files, { isEnabled: true, newTabAction: 'commandPalette' })
+  assert.equal(cache.get('terminalFeature'), terminal)
+
+  pane.overviewPanelMode = 'outputs'
+  files.isEnabled = false
+  cache.set('terminalFeature', null)
+  restoreOverview()
+  assert.equal(pane.overviewPanelMode, 'outputs')
+  assert.equal(files.isEnabled, false)
+  assert.equal(cache.get('terminalFeature'), null)
+})
+
+test('Ctrl+Alt+O 只在当前会话有官方按钮时切换 Overview，解绑后停止', t => {
+  const doc = new EventTarget()
+  let button, clicks = 0, active = true
+  doc.querySelector = selector => selector === '[data-testid="toggle-overview-panel"]' && button
+  pageGlobals(t, { document: doc })
+  const release = bindFilePanel(() => active)
+  const press = options => doc.dispatchEvent(Object.assign(new Event('keydown', { cancelable: true }),
+    { ctrlKey: true, altKey: true, key: 'o' }, options))
+  assert.equal(press(), true)
+  button = { click() { clicks++ } }
+  assert.equal(press({ altKey: false }), true)
+  assert.equal(press({ shiftKey: true }), true)
+  assert.equal(press(), false)
+  active = false
+  assert.equal(press(), true)
+  release()
+  active = true
+  assert.equal(press(), true)
+  assert.equal(clicks, 1)
+})
+
 test('同一 agy 页面按实际路由绑定文件、产物和本轮 Review，解绑保留官方更新', async t => {
   const origin = 'http://localhost:3190'
   const parent = { postMessage() {} }
   const frame = new EventTarget()
   const doc = new EventTarget()
+  doc.getElementById = () => null
   const route = { pathname: '/c/first' }
   frame.__TSR_ROUTER__ = { state: { location: route } }
   pageGlobals(t, { window: frame, parent, document: doc,

@@ -1,5 +1,5 @@
 import { observeComposer } from './composer.js'
-import { bindFilePanel } from './panel.js'
+import { bindFilePanel, restoreOverview } from './panel.js'
 
 // 扩展布局使用内存路由。OpenConversation 切换后，浏览器地址仍是首次加载的会话。
 // 与官方 GetUrl、OnDidChangeUrl 使用同一条路径，普通浏览器路由沿用页面地址。
@@ -12,6 +12,7 @@ const host = new URLSearchParams(location.search).get('dshParent')
 const address = host && URL.canParse(host) && new URL(host)
 if (parent !== window && address && address.origin === host && /^https?:$/.test(address.protocol)
   && ['127.0.0.1', 'localhost'].includes(address.hostname)) {
+  restoreOverview()
   let release
   window.addEventListener('message', event => {
     if (event.source !== parent || event.origin !== host || event.data?.type !== 'dsh-agy-bind') return
