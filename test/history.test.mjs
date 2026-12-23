@@ -48,16 +48,18 @@ async function fakeCodex(t, methods) {
   })
   http.listen(socketPath)
   await once(http, 'listening')
+  const owner = new AbortController()
   t.after(async () => {
+    // 先停止后台订阅，避免关闭模拟服务时触发重连。
+    owner.abort()
     for (const client of ws.clients) client.terminate()
     ws.close()
     const closed = once(http, 'close')
     http.close()
     await closed
-    await rm(directory, { recursive: true, force: true })
+    // 标题或预测缓存可能在清理目录期间完成最后一次原子替换。
+    await rm(directory, { recursive: true, force: true, maxRetries: 1 })
   })
-  const owner = new AbortController()
-  t.after(() => owner.abort())
   const openRoutes = (cacheDirectory, dshTitles) => {
     const routes = createHistoryRoutes(socketPath, owner.signal, cacheDirectory, undefined, undefined, undefined, dshTitles)
     return (path, options) => routes.find(route => path.split('?')[0] === route.path)
@@ -4853,6 +4855,18 @@ test('归档队列按原生顺序只读显示，并跟随队列清空', { timeou
   assert.deepEqual(await read(), { type: 'queue', submissions: [] })
   assert.equal(fixture.messages.some(({ method }) => ['thread/unarchive', 'thread/resume', 'thread/queue/start'].includes(method)), false)
   await reader.cancel()
+})
+
+test('显式订阅输入预测时，历史快照后推送当前预测缓存', { timeout: 5000 }, async t => {
+  const { get } = await fakeCodex(t, {
+    'thread/read': () => ({ result: { thread: { id: 'thread', status: { type: 'idle' } } } }),
+    'thread/turns/list': () => ({ result: { data: [] } }),
+  })
+  const watch = await get('/api/codex/watch?threadId=thread&predictions=1', { signal: t.signal })
+  const reader = watch.body.getReader()
+  t.after(() => reader.cancel())
+  assert.equal(JSON.parse((await readSseFrame(reader)).slice(6)).type, 'snapshot')
+  assert.deepEqual(JSON.parse((await readSseFrame(reader)).slice(6)), { type: 'prediction', prediction: null })
 })
 
 test('首次原生队列读取失败时不向网页推送空队列', async t => {

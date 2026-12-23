@@ -220,10 +220,6 @@ test('predictions-cache 跨实例持久化保存并按 turnId 精确清除', asy
 })
 
 test('Host 后台监听仅跟踪 DSH 会话，在 active->idle 跃迁时自动采样、限流并发 4 并推送 SSE', { timeout: 10_000 }, async t => {
-  await mkdir('.runtime', { recursive: true })
-  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'pred-bg-'))
-  t.after(() => rm(dir, { recursive: true, force: true }))
-
   let currentConcurrent = 0
   let maxConcurrent = 0
   const sampled = []
@@ -256,7 +252,7 @@ test('Host 后台监听仅跟踪 DSH 会话，在 active->idle 跃迁时自动�
     throw new Error('unexpected ' + method)
   })
 
-  const service = createComposerPredictions(native.socketPath, native.signal, dir, {
+  const service = createComposerPredictions(native.socketPath, native.signal, native.directory, {
     readAuth: async () => ({ cacheKey: 'k1', accessToken: 'tok' }),
     fetchJson: async () => sampleConfig,
     watcherReconnectDelayMs: 50,
@@ -297,7 +293,14 @@ test('Host 后台监听仅跟踪 DSH 会话，在 active->idle 跃迁时自动�
   for (let i = 0; i < 50 && canceled.length < 1; i++) await new Promise(r => setTimeout(r, 20))
   assert.ok(canceled.length >= 1)
 
+  // 等剩余预测写入缓存并通知订阅者，再让测试清理 Profile。
+  const saved = ['t3', 't4', 't5'].map(id => new Promise(resolve => {
+    service.watch(id, frame => {
+      if (frame.prediction) resolve(frame.prediction.text)
+    }, native.signal)
+  }))
   for (const gate of pendingSamples.values()) gate.resolve()
+  assert.deepEqual(await Promise.all(saved), ['建议-t3', '建议-t4', '建议-t5'])
 })
 
 test('预测请求在途被浏览器中止时向 App Server 发送 thread/sample/cancel', { timeout: 10_000 }, async t => {

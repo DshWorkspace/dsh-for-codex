@@ -5,8 +5,10 @@ export function openLiveWatch(threadId, { receive, changeMode, queue, questions,
   contextTimeline, itemCursor, checkpoint }, signal, open) {
   if (signal.aborted) return
   const params = new URLSearchParams()
-  if (threadId) params.set('threadId', threadId)
-  else params.set('scope', 'catalog')
+  if (threadId) {
+    params.set('threadId', threadId)
+    params.set('predictions', '1')
+  } else params.set('scope', 'catalog')
   if (threadId && queue) params.set('queue', '1')
   if (threadId && questions) params.set('questions', '1')
   if (threadId && contextTimeline) params.set('contextTimeline', '1')

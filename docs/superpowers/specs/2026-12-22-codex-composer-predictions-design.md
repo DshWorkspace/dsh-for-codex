@@ -51,7 +51,7 @@ Host 侧复用本机 Codex 登录文件（`CODEX_HOME/auth.json`）只读获取�
 
 - `GET / POST /api/codex/prediction-settings`：读写 Profile 的 `{ enabled: boolean }` 偏好（默认 `{ enabled: true }`）。关闭开关时会中止当前在途与排队的所有后台预测作业。
 - `GET / POST /api/codex/predictions-cache`：读取或清除 Host 端持久化的单条会话预测（Profile 目录下 `web-predictions.json`，按原生 `threadId -> { turnId, text, updatedAt }` 原子存储；`POST` 传入 `turnId` 时仅在轮次匹配时删除，并向同一会话的所有实时订阅者广播清除事件）。
-- `live-watch` SSE 推送：建立会话监听时登记跟踪并立即推送当前持久预测 `{ type: 'prediction', prediction }`；后台预测生成或清除时实时推送更新。
+- `live-watch` SSE 推送：网页为会话监听传入 `predictions=1`，普通历史订阅和目录订阅不接收预测帧。建立预测监听时登记跟踪并立即推送当前持久预测 `{ type: 'prediction', prediction }`；后台预测生成或清除时实时推送更新。
 - `POST /api/codex/predictions`：保留手动触发兼容入口，与后台自动采样共用同一套校验、`thread/sample` 调用与持久化写入逻辑。
   - `threadId`、`expectedTurnId`、`prompt`、`effort`、`disableMcp: true`
   - `threadSource: 'composer_predictions'`、`turnTrigger: 'composer_predictions'`

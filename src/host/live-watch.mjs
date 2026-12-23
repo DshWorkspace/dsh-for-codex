@@ -92,6 +92,7 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
       const observeAccountQuota = catalog && params.get('accountRateLimits') === '1'
       const observeQueue = params.get('queue') === '1'
       const observeQuestions = !catalog && params.get('questions') === '1'
+      const observePredictions = !catalog && params.get('predictions') === '1'
       const contextTimeline = !catalog && params.get('contextTimeline') === '1'
       if (!catalog && !threadId) return Response.json({ error: '缺少 Codex 线程 ID。' }, { status: 400 })
       const resumeCursor = threadId && (request.headers.get('Last-Event-ID') || params.get('itemCursor'))
@@ -475,7 +476,7 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
               reading = false
               watchTitleHistory?.(initial.thread.id, send, signal)
               watchCompact?.(initial.thread.id, send, signal)
-              watchPredictions?.(initial.thread.id, send, signal, initial.thread.status?.type)
+              if (observePredictions) watchPredictions?.(initial.thread.id, send, signal, initial.thread.status?.type)
               if (observeQueue) wakeQueue = watchConversationQueue(connection.request, initial.thread.id, sqliteHome, send, signal, steers)
               wakeFacts()
               await connection.closed

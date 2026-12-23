@@ -50,6 +50,7 @@ test('慢投影期间不处理后续帧或检查点，重连使用已应用游�
   assert.equal(requests.length, 1)
   const [first] = requests
   assert.equal(first.url.searchParams.get('itemCursor'), 'previous')
+  assert.equal(first.url.searchParams.get('predictions'), '1')
   const prefix = 'data: {"text":"'
   const bytes = encoder.encode(prefix + '正文"}\n\n')
   first.write(bytes.subarray(0, prefix.length + 1))
