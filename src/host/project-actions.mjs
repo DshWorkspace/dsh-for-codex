@@ -5,6 +5,7 @@ import { createCodexCapabilityRoute, invalidCapabilityRequest } from './codex-ca
 import { withCodexReader } from './app-server.mjs'
 import { readProjects, readProjectSnapshot, readThreads } from './catalog.mjs'
 import { resolveWorkspacePaths } from './workspace-paths.mjs'
+import { moveThread } from './move-thread.mjs'
 
 const methods = { rename: 'project/update', move: 'project/move', delete: 'project/delete' }
 
@@ -69,10 +70,13 @@ async function promoteDirectory(request, cwd, submit, openProject) {
 }
 
 /** 用原生项目列表确认写入，并保留 Codex 返回的排序。 */
-export function createProjectActionRoute(socketPath, ownerSignal, submit, openProject) {
+export function createProjectActionRoute(socketPath, ownerSignal, submit, openProject, profileDirectory) {
   const promotions = new Map()
   return createCodexCapabilityRoute('project-action', ownerSignal, undefined, async (body, signal) => {
     const { action, projectId, name, beforeProjectId, cwd } = body
+    if (action === 'move-thread') {
+      return moveThread(socketPath, signal, body, submit, openProject, profileDirectory)
+    }
     if (action === 'promote') {
       if (typeof cwd !== 'string' || !isAbsolute(cwd)) throw invalidCapabilityRequest('请选择有效的目录分组。')
       const paths = await resolveWorkspacePaths([cwd])

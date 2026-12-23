@@ -124,7 +124,7 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
     ...createCodexPluginRoutes(socketPath, ownerSignal),
     ...createCodexMcpRoutes(socketPath, ownerSignal),
     ...createWorktreeRoutes(socketPath, ownerSignal, submit, models.directory),
-    createProjectActionRoute(socketPath, ownerSignal, submit, openProject),
+    createProjectActionRoute(socketPath, ownerSignal, submit, openProject, models.directory),
     permissions.catalogRoute,
     permissions.actionRoute,
     createModelDefaultRoute(socketPath, ownerSignal, models),

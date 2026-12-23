@@ -13,10 +13,10 @@ function requireIdle(thread, expectedCwd, allowCold = false) {
   throw worktreeConflict('worktree-active', '请先结束当前轮次，再切换工作目录。')
 }
 
-async function changeDirectory(rpc, threadId, cwd, expectedCwd, signal, profileDirectory) {
-  const current = await addressableThread(rpc, threadId)
+/** 工作树和工作区各自核对目的地。两种切换都必须等原生目录生效后才能继续。 */
+export async function changeThreadDirectory(rpc, current, target, signal, profileDirectory) {
+  const { id: threadId, cwd: expectedCwd } = current
   requireIdle(current, expectedCwd, true)
-  const target = await requireWorktreeDestination(current.cwd, cwd, signal)
   if (current.cwd === target) return current
   if ((await readConversationQueue(rpc, threadId)).length) {
     throw worktreeConflict('worktree-queue', '请先发送或移除待发消息，再切换工作目录。')
@@ -27,7 +27,11 @@ async function changeDirectory(rpc, threadId, cwd, expectedCwd, signal, profileD
   const [queue, terminals] = await Promise.all([readConversationQueue(rpc, threadId), readBackgroundTerminals(rpc, threadId)])
   if (queue.length) throw worktreeConflict('worktree-queue', '请先发送或移除待发消息，再切换工作目录。')
   if (terminals.length) throw worktreeConflict('worktree-background', '请先结束后台进程，再切换工作目录。')
-  requireIdle(await addressableThread(rpc, threadId), expectedCwd)
+  const latest = await addressableThread(rpc, threadId)
+  requireIdle(latest, expectedCwd)
+  if ((latest.projectId ?? null) !== (current.projectId ?? null)) {
+    throw worktreeConflict('project-changed', '会话归属已变化，请重新选择。')
+  }
   await rpc('thread/settings/update', { threadId, cwd: target })
 
   // 原生更新回执为空。工作目录真正生效后才能刷新文件索引和页面摘要。
@@ -70,8 +74,12 @@ export function createWorktreeRoutes(socketPath, ownerSignal, submit = createThr
         || typeof expectedCwd !== 'string' || !isAbsolute(expectedCwd)) return json({ error: '缺少有效的工作目录或会话 ID。' }, 400)
       const signal = requestSignal(request, ownerSignal)
       try {
-        const thread = await submit(threadId, () => withCodexReader(socketPath, signal, rpc =>
-          changeDirectory(rpc, threadId, cwd, expectedCwd, signal, profileDirectory)))
+        const thread = await submit(threadId, () => withCodexReader(socketPath, signal, async rpc => {
+          const current = await addressableThread(rpc, threadId)
+          requireIdle(current, expectedCwd, true)
+          const target = await requireWorktreeDestination(current.cwd, cwd, signal)
+          return changeThreadDirectory(rpc, current, target, signal, profileDirectory)
+        }))
         return json({ thread, workspacePaths: await resolveWorkspacePaths([thread.cwd]) })
       } catch (error) {
         return failure(error)

@@ -2,10 +2,11 @@ import { adaptSlot } from './slot-adapter.js'
 import { useCallback } from 'react'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { ICON_SYMBOLS, IconWorkspaceTreeOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
-import { workspaceProjectId } from '../workspaces.js'
+import { codexWorkspaceMember, workspaceProjectId } from '../workspaces.js'
 import { renderArchiveSearch } from './archive-search.js'
 import { renderArchiveOrder } from './archive-order.js'
-import { codexDisplaySessionId, codexNativeWorkspaceId } from './codex-session-id.js'
+import { codexDisplaySessionId, codexNativeSessionId, codexNativeWorkspaceId } from './codex-session-id.js'
+import { installMoveSession } from './move-session.jsx'
 import { withAggregateWorkspaceView, withWorkspaceFilters } from './aggregate-workspace-view.jsx'
 import { withWorkspaceSourceMenu } from './harness-picker.jsx'
 import { installWorkspacePreview } from './workspace-preview.js'
@@ -82,11 +83,12 @@ function installDirectoryPromotion(ctx, catalog, t, nativeWorkspaceId, codexMemb
 
 /** 只有 Codex 已登记的项目可以持久化改名、移除与顺序。 */
 export function installProjectWorkspaces(ctx, catalog, aggregate = false, combined, sources, draftPicker) {
-  const codexMember = combined && (id => combined.workspaceTargets(id).find(member => member.sourceId === 'codex' && !member.implicit))
+  const codexMember = combined && (id => codexWorkspaceMember(combined.workspaceTargets(id)))
   const nativeWorkspaceId = codexMember ? id => codexMember(id)?.nativeId : aggregate ? codexNativeWorkspaceId : id => id
   ctx.effect(() => ctx.locale.register(locale, labels))
   const translate = ctx.locale.bind(locale)
   installDirectoryPromotion(ctx, catalog, translate, nativeWorkspaceId, codexMember)
+  installMoveSession(ctx, catalog, projectIcon, codexMember, aggregate ? codexNativeSessionId : undefined)
   installProjectIcons(ctx, aggregate)
   ctx.inject(['remoteAccess'], scope => scope.effect(() => {
     const access = scope.remoteAccess

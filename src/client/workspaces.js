@@ -4,6 +4,12 @@ export function workspaceProjectId(workspaceId) {
   return workspaceId?.startsWith('project:') ? workspaceId.slice('project:'.length) : undefined
 }
 
+/** 同一聚合行可能同时含有 Codex 项目和目录分组，工作区操作优先使用项目及其真实根路径。 */
+export function codexWorkspaceMember(members) {
+  const rows = members.filter(member => member.sourceId === 'codex' && !member.implicit)
+  return rows.find(member => workspaceProjectId(member.nativeId)) ?? rows[0]
+}
+
 export function threadTitle(thread) {
   return thread.name || thread.preview || thread.id
 }
