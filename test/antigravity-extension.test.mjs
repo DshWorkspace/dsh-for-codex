@@ -171,7 +171,7 @@ test('独立启动页缺少或收到错误凭据后，同一标签页可重新�
   assert.deepEqual([...sessionStorage.values()], ['read-only'])
 })
 
-test('agy 在挂载会话前恢复官方 Overview，保留原布局和已有功能选择', t => {
+test('agy 在挂载会话前恢复 Overview，显示 iframe 和调整宽度重建配置后仍保留入口', t => {
   const root = {}
   let mounted
   pageGlobals(t, { document: { getElementById: id => id === 'root' && root },
@@ -181,37 +181,52 @@ test('agy 在挂载会话前恢复官方 Overview，保留原布局和已有功�
       disconnect() { mounted = undefined }
     },
   })
-  const pane = { location: 'responsive', overviewPanelMode: null }
-  const review = { isEnabled: false }
-  const files = { isEnabled: false, newTabAction: 'commandPalette' }
   const terminal = { terminalCapabilities: {} }
-  const cache = new Map([
-    ['windowNavigationFeature', { delegatesToHost: true }], ['auxPaneComponent', pane],
-    ['reviewTab', review], ['terminalFeature', null],
-  ])
-  const manager = { getCache: cache, skin: { terminalFeature: { feature: terminal } },
-    get(key) {
-      if (key === 'openFileFeature') cache.set(key, files)
-      return cache.get(key)
-    },
+  const extension = feature => ({ runtimeGating: { host: [{ Value: 'extension' }] }, feature })
+  const config = {
+    auxPaneComponent: { feature: { overviewPanelMode: 'full', location: 'responsive' },
+      important: [extension({ overviewPanelMode: null, bottomTerminalPanelEnabled: false })] },
+    reviewTab: { feature: { isEnabled: true }, applyFirst: [extension({ isEnabled: false })] },
+    openFileFeature: { feature: { isEnabled: true, newTabAction: 'commandPalette' },
+      applyFirst: [extension({ isEnabled: false })] },
   }
+  const skin = { terminalFeature: { feature: terminal, important: [extension(null)] } }
+  // 根视图和会话视图复用布局定义，但各自计算功能值。Files 在展开面板时才首次读取。
+  function manager() {
+    const getCache = new Map([['windowNavigationFeature', { delegatesToHost: true }]])
+    function get(key) {
+      if (!getCache.has(key)) {
+        const entry = config[key] ?? skin[key]
+        const override = (entry.important ?? entry.applyFirst)[0]?.feature
+        getCache.set(key, override === null ? null : { ...entry.feature, ...override })
+      }
+      return getCache.get(key)
+    }
+    for (const name of ['auxPaneComponent', 'reviewTab', 'terminalFeature']) get(name)
+    return { get, getCache, config: { ...config }, skin: { ...skin } }
+  }
+  const first = manager()
   restoreOverview()
-  root.firstElementChild = { __reactFiber$test: { return: { memoizedProps: { value: manager } } } }
+  const provider = { value: first }
+  root.firstElementChild = { __reactFiber$test: { return: { memoizedProps: provider } } }
   mounted()
   assert.equal(mounted, undefined)
-  assert.deepEqual(pane, { location: 'responsive', overviewPanelMode: 'full' })
-  // 官方恢复上次展开状态时没有点击事件，Review 必须在首屏可用。
-  assert.equal(review.isEnabled, true)
-  assert.deepEqual(files, { isEnabled: true, newTabAction: 'commandPalette' })
-  assert.equal(cache.get('terminalFeature'), terminal)
+  for (const view of [first, manager()]) {
+    assert.deepEqual(view.get('auxPaneComponent'),
+      { location: 'responsive', overviewPanelMode: 'full', bottomTerminalPanelEnabled: false })
+    assert.equal(view.get('reviewTab').isEnabled, true)
+    assert.deepEqual(view.get('openFileFeature'), { isEnabled: true, newTabAction: 'commandPalette' })
+    assert.deepEqual(view.get('terminalFeature'), terminal)
+  }
 
-  pane.overviewPanelMode = 'outputs'
-  files.isEnabled = false
-  cache.set('terminalFeature', null)
+  config.auxPaneComponent.important = [extension({ overviewPanelMode: 'outputs' })]
+  config.openFileFeature.applyFirst = [extension({ isEnabled: false })]
+  skin.terminalFeature.important = [extension(null)]
+  provider.value = manager()
   restoreOverview()
-  assert.equal(pane.overviewPanelMode, 'outputs')
-  assert.equal(files.isEnabled, false)
-  assert.equal(cache.get('terminalFeature'), null)
+  assert.equal(provider.value.get('auxPaneComponent').overviewPanelMode, 'outputs')
+  assert.equal(provider.value.get('openFileFeature').isEnabled, false)
+  assert.equal(provider.value.get('terminalFeature'), null)
 })
 
 test('Ctrl+Alt+O 只在当前会话有官方按钮时切换 Overview，解绑后停止', t => {
