@@ -4,6 +4,7 @@ import { WEB_BROWSER_SANDBOX } from '@deepseek-ai/dsh-client-ui-sidebar-browser/
 import browser from '@deepseek-ai/dsh-client-ui-sidebar-browser/src/client/view/Browser.module.css'
 import conversation from '@deepseek-ai/dsh-client-ui-conversation/src/client/skeleton/ConversationRoot.module.css'
 import { adaptSlot } from '../native-dsh/slot-adapter.js'
+import { SourceMark } from '../native-dsh/source-brand.jsx'
 import { createAntigravityDrafts } from './antigravity-extension/drafts.js'
 import { draftLabels, DraftReview } from './antigravity-extension/review.jsx'
 import { openAntigravityFrame } from './antigravity-bridge.js'
@@ -21,8 +22,8 @@ const Reconnect = createContext(null)
 function HubFrame({ scope, visit, t, busy }) {
   const frame = useRef(null)
   const [status, setStatus] = useState()
-  const error = status?.visit === visit && status.error
   const loading = status?.visit !== visit
+  const error = loading ? undefined : status.error
   const [attempt, retry] = useState(0)
   const { sessions } = visit.source
   useEffect(() => visit.source.web.observeInputs(visit.raw, visit.drafts.history), [visit, visit.raw])
@@ -90,7 +91,9 @@ function HubFrame({ scope, visit, t, busy }) {
     {!error && <iframe ref={frame} aria-label="Antigravity" inert={loading} hidden={loading}
       className={loading ? undefined : browser.frame} sandbox={WEB_BROWSER_SANDBOX} referrerPolicy="no-referrer" />}
     {(error || loading) && <div role={error ? 'alert' : 'status'} className={browser.restore}>
-      <span className={browser.restoreLabel}>Antigravity</span>
+      <span className={browser.restoreLabel} aria-hidden={loading}>
+        {loading ? <SourceMark source={visit.source} size={56} /> : 'Antigravity'}
+      </span>
       <p className={browser.restoreTitle}>{error ?? t('loading')}</p>
       {error && <Button variant="outline" onClick={() => {
         setStatus(undefined)
