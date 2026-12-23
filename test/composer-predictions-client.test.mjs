@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { transformSync } from 'esbuild'
 import {
-  bindPredictionKeyboard, canDisplayPrediction, createSessionPredictionTracker, isInputStateEmpty,
+  bindPredictionKeyboard, bindPredictionSubmit, canDisplayPrediction, createSessionPredictionTracker, isInputStateEmpty,
   isMobilePredictionDevice,
 } from '../src/client/native-dsh/composer-predictions-state.js'
 import { normalizePredictionEntry } from '../src/shared/composer-predictions.js'
@@ -180,6 +180,7 @@ function fakeRoot() {
         altKey: false,
         metaKey: false,
         preventDefault() { this.defaultPrevented = true },
+        stopPropagation() { this.stopped = true },
         ...event,
       }
       for (const fn of listeners.get(type) ?? []) fn(full)
@@ -257,7 +258,56 @@ test('桌面端 Tab、移动端 Space（含 beforeinput）接受预测，Esc 忽
   unbindMobile()
 })
 
-test('installComposerPredictions 注册设置开关并响应 codexPrediction SSE 推送动态挂卸载占位', async t => {
+function composerFixture() {
+  const root = { hasAttribute: () => false }
+  const editor = { getRootElement: () => root, isComposing: () => false }
+  const button = { ...fakeRoot(), disabled: true, getAttribute: () => '发送消息' }
+  const card = { contains: node => node === root || node === button, querySelectorAll: () => [button] }
+  const element = { closest: () => card }
+  return { element, editor, button, card }
+}
+
+test('仅在原生发送可用且预测仍显示时接受，保留普通提交和继续操作', async () => {
+  const { element, editor, button, card } = composerFixture()
+  const state = baseContext().inputState
+  const submissions = []
+  const input = {
+    editor, state: { getSnapshot: () => state },
+    submit(...args) { submissions.push([this.state.getSnapshot().draft, ...args]) },
+  }
+  const accept = () => { state.draft = '预测'; return true }
+  // 没有发送权限或原生按钮用于继续时，不接管快捷键与按钮。
+  assert.equal(bindPredictionSubmit(element, input, '继续', accept), undefined)
+  assert.equal(button.disabled, true)
+  const detach = bindPredictionSubmit(element, input, '发送消息', accept)
+  input.submit('queue', 'click', true)
+  assert.deepEqual(submissions.pop(), ['', 'queue', 'click', true])
+  editor.isComposing = () => true
+  button.dispatch('click', {})
+  editor.isComposing = () => false
+  input.submit('queue', 'enter')
+  card.contains = node => node !== button
+  await Promise.resolve()
+  assert.deepEqual(submissions, [])
+  card.contains = () => true
+  state.attachmentIds = ['image']
+  button.dispatch('click', {})
+  state.attachmentIds = []
+  state.draft = '用户消息'
+  input.submit('queue', 'enter')
+  assert.deepEqual(submissions.pop(), ['用户消息', 'queue', 'enter'])
+  state.draft = ''
+  input.submit('queue', 'enter')
+  detach()
+  await Promise.resolve()
+  assert.equal(button.disabled, true)
+  assert.equal(state.draft, '')
+  assert.deepEqual(submissions, [])
+  card.querySelectorAll = () => []
+  assert.equal(bindPredictionSubmit(element, input, '发送消息', accept), undefined)
+})
+
+test('installComposerPredictions 通过占位接入原生按钮与发送快捷键，按轮次清除已接受的预测', async t => {
   const storeUrl = `data:text/javascript,${encodeURIComponent(`
     export function createSnapshotStore(initial) {
       let value = initial
@@ -346,16 +396,25 @@ test('installComposerPredictions 注册设置开关并响应 codexPrediction SSE
   const predictionStore = makeStore(undefined)
   const inputState = makeStore({ phase: 'plain', draft: '', attachmentIds: [] })
   const drafts = []
+  const submissions = []
   const root = fakeRoot()
+  const { element, editor, button } = composerFixture()
   const input = {
     state: inputState,
-    editor: { registerRootListener: fn => { fn(root, null); return () => fn(null, root) } },
-    actions: { setDraft: text => drafts.push(text) },
+    editor: { ...editor, registerRootListener: fn => { fn(root, null); return () => fn(null, root) } },
+    actions: { setDraft(text) {
+      drafts.push(text)
+      inputState.set({ ...inputState.getSnapshot(), draft: text })
+    } },
+    submit(mode, source) {
+      submissions.push([this.state.getSnapshot().draft, mode, source])
+      inputState.set({ ...inputState.getSnapshot(), phase: 'sending' })
+    },
     focus() {},
   }
   const ctx = {
     effect: fn => { const stop = fn(); if (typeof stop === 'function') cleanups.push(stop) },
-    locale: { register: () => () => {} },
+    locale: { register: () => () => {}, bind: () => () => '发送消息' },
     slots,
     inject(_deps, fn) {
       fn({
@@ -395,8 +454,9 @@ test('installComposerPredictions 注册设置开关并响应 codexPrediction SSE
   assert.deepEqual(rendered.props.children[1].props.keys, ['Tab'])
   assert.equal(rendered.props.children[1].props.variant, 'plain')
   const renderedMobile = holder.component({ matched, mobile: true })
-  assert.deepEqual(renderedMobile.props.children[1].props.keys, ['Space'])
-  assert.equal(renderedMobile.props.children[1].props.variant, 'plain')
+  assert.deepEqual(renderedMobile.props.children[0].props.keys, ['Space'])
+  assert.equal(renderedMobile.props.children[0].props.variant, 'plain')
+  assert.equal(renderedMobile.props.children[1], matched.text)
 
   // 输入非空时暂时隐藏，删空后立即恢复。
   inputState.set({ phase: 'plain', draft: 'x', attachmentIds: [] })
@@ -410,6 +470,43 @@ test('installComposerPredictions 注册设置开关并响应 codexPrediction SSE
   assert.deepEqual(drafts, ['下一步跑构建'])
   assert.equal(registered.has('conversation.input.placeholder:codex-composer-predictions:codex:t1'), false)
   assert.deepEqual(clearedCalls, [['t1', 'turn-1']])
+  assert.deepEqual(submissions, [])
+
+  const mount = (turnId, text) => {
+    const session = sessionStore.getSnapshot()
+    sessionStore.set({ ...session, live: { ...session.live, lastTurnId: turnId } })
+    inputState.set(baseContext().inputState)
+    predictionStore.set({ text, turnId })
+    const { entry, component } = registered.get('conversation.input.placeholder:codex-composer-predictions:codex:t1')
+    const placeholder = component({ matched: entry.select({ sessionId: 'codex:t1' }), ...entry.inject() })
+    const detach = placeholder.props.ref(element)
+    assert.equal(button.disabled, false)
+    assert.equal(inputState.getSnapshot().draft, '')
+    return detach
+  }
+  const full = '完整发送这段文字'.repeat(30)
+  const stopClick = mount('turn-2', full)
+  button.dispatch('click', {})
+  button.dispatch('click', {})
+  assert.deepEqual(submissions, [[full, 'queue', 'click']])
+  stopClick()
+  // 原生发送失败只会解除锁定，完整草稿应可继续编辑。
+  inputState.set({ ...inputState.getSnapshot(), phase: 'plain' })
+  assert.equal(inputState.getSnapshot().draft, full)
+
+  const stopStale = mount('turn-3', '已失效')
+  input.submit('queue', 'enter')
+  predictionStore.set(null)
+  await Promise.resolve()
+  stopStale()
+  assert.equal(submissions.length, 1)
+  const stopEnter = mount('turn-4', '键盘发送')
+  input.submit('queue', 'enter')
+  assert.equal(submissions.length, 1)
+  await Promise.resolve()
+  stopEnter()
+  assert.deepEqual(submissions[1], ['键盘发送', 'queue', 'enter'])
+  assert.deepEqual(clearedCalls, [['t1', 'turn-1'], ['t1', 'turn-2'], ['t1', 'turn-4']])
 
   for (const stop of [...bindingCleanups, ...cleanups]) stop()
 })

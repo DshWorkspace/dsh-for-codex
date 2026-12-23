@@ -450,7 +450,9 @@ DSH 的忙碌时 Enter 设置决定发送模式。普通发送和排队使用 `t
 
 Host 侧仅在本机 Codex 处于 ChatGPT 订阅登录态时只读拉取并缓存 `/wham/predictions/config`（API Key 模式或配置关闭时静默跳过），随后通过现有 `openCodexReader`（保持 DSH 自身客户端身份）调用 `thread/sample`，按公开协议附带 `threadSource: "composer_predictions"`、`turnTrigger: "composer_predictions"`、`responsesapiClientMetadata` 与 `disableMcp: true`，默认继承当前会话模型。浏览器中止请求时，Host 向 App Server 发送 `thread/sample/cancel`。
 
-浏览器通过 DSH 原生 `conversation.input.placeholder` 插槽在空输入框中显示预测文案与原生 `ShortcutKeys` 按键提示（桌面端 `Tab`，移动端 `Space`），并用极简 flex 单行截断布局保证超长文案时末尾键帽始终可见。桌面端按 `Tab`、移动端按 `Space` 将预测写入可编辑草稿（不自动发送），`Esc` 或开始输入、发送、切会话与新轮次开始时清除预测并中止在途请求。
+浏览器通过原生 `conversation.input.placeholder` 和 `ShortcutKeys` 在无文字、无附件的输入框显示预测。桌面端单行省略，移动端让占位层与编辑器共享同一网格，按可用宽度换行撑高，超过 DSH 高度上限后在原输入区滚动。
+
+预测占位挂载时启用原生发送按钮，发送快捷键沿用 DSH 的输入法、菜单和换行仲裁。两者都在提交前核对当前预测与草稿，接受完整预测后交给原生 `submit`，发送失败时可继续编辑。桌面端 `Tab` 和移动端 `Space` 只填入草稿，`Esc` 忽略。接受或忽略按轮次清除缓存，临时键入、添加附件和切走会话只隐藏同轮预测。
 
 ### 审批和问答
 

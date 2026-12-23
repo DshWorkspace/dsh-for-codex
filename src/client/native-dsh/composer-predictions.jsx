@@ -6,7 +6,7 @@ import { defaultPredictionSettings, normalizePredictionEntry, predictionSettings
 import { clearComposerPrediction, readComposerPrediction, writeCodexCapability } from '../api.js'
 import { codexSettingsItem, createCodexPreference } from './codex-settings.jsx'
 import {
-  bindPredictionKeyboard, canDisplayPrediction, createSessionPredictionTracker, isInputStateEmpty,
+  bindPredictionKeyboard, bindPredictionSubmit, canDisplayPrediction, createSessionPredictionTracker, isInputStateEmpty,
   isMobilePredictionDevice,
 } from './composer-predictions-state.js'
 import css from './composer-predictions.module.css'
@@ -16,7 +16,7 @@ const locale = 'codex.composer-predictions'
 const labels = {
   zh: {
     title: '输入预测',
-    description: '一轮对话结束后自动在空输入框建议下一条消息，桌面端按 Tab、移动端按 Space 接受。按 OpenAI 当前服务端策略处理，不保证长期免计额度。',
+    description: '一轮对话结束后在空输入框建议下一条消息。可用发送按钮或快捷键直接发送，也可在桌面端按 Tab、移动端按 Space 填入后编辑。按 OpenAI 当前服务端策略处理，不保证长期免计额度。',
     loading: '正在读取…',
     retry: '重试',
     loadFailed: '无法读取输入预测设置。',
@@ -24,7 +24,7 @@ const labels = {
   },
   en: {
     title: 'Composer predictions',
-    description: 'Suggest your next message in the empty input box after a reply completes. Press Tab on desktop or Space on mobile to accept. Billing follows OpenAI’s current server policy and long-term exemption is not guaranteed.',
+    description: 'Suggest your next message after a reply. Send it with the Send button or shortcut, or press Tab on desktop or Space on mobile to edit it first. Billing follows OpenAI’s current server policy and long-term exemption is not guaranteed.',
     loading: 'Loading…',
     retry: 'Retry',
     loadFailed: 'Could not load composer prediction settings.',
@@ -61,17 +61,22 @@ function PredictionSetting({ usePreference, load, save, t }) {
   </div>
 }
 
-function PredictionPlaceholder({ matched, mobile }) {
+function PredictionPlaceholder({ matched, mobile, bindSend }) {
   if (!matched?.text) return null
-  return <span className={css.prediction}>
+  if (mobile) return <span ref={bindSend} className={css.mobile}>
+    <ShortcutKeys keys={['Space']} variant="plain" className={css.space} />
+    {matched.text}
+  </span>
+  return <span ref={bindSend} className={css.prediction}>
     <span className={css.text}>{matched.text}</span>
-    <ShortcutKeys keys={[mobile ? 'Space' : 'Tab']} variant="plain" />
+    <ShortcutKeys keys={['Tab']} variant="plain" />
   </span>
 }
 
-/** 装配「Codex on DSH」输入预测开关、实时轮次触发器、空输入占位提示与按键接受。 */
+/** 装配「Codex on DSH」输入预测开关、空输入占位提示、草稿接受与直接发送。 */
 export function installComposerPredictions(ctx, ownerSignal, ownsSession = () => true, nativeThreadId = id => id) {
   ctx.effect(() => ctx.locale.register(locale, labels))
+  const conversationT = ctx.locale.bind('conversation')
   const preference = createCodexPreference(predictionSettingsEndpoint, ownerSignal)
   void preference.load()
 
@@ -79,8 +84,7 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
   const memoryCache = new Map()
   const setSessionPrediction = (sessionId, next) => {
     const current = predictions.getSnapshot()
-    const previous = current.get(sessionId) ?? null
-    if (previous?.text === next?.text && previous?.turnId === next?.turnId) return
+    if (!next && !current.has(sessionId)) return
     const updated = new Map(current)
     if (next) updated.set(sessionId, next)
     else updated.delete(sessionId)
@@ -111,12 +115,12 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
         const active = predictions.getSnapshot()
         for (const [sessionId, entry] of registrations) {
           const next = active.get(sessionId)
-          if (!next || next.text !== entry.prediction.text || next.turnId !== entry.prediction.turnId) {
+          if (next?.prediction !== entry.prediction) {
             entry.dispose()
             registrations.delete(sessionId)
           }
         }
-        for (const [sessionId, prediction] of active) {
+        for (const [sessionId, { prediction, bindSend }] of active) {
           if (registrations.has(sessionId) || !ownsSession(sessionId)) continue
           const mobile = isMobilePredictionDevice()
           const dispose = scope.slots.register({
@@ -124,7 +128,7 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
             id: `codex-composer-predictions:${sessionId}`,
             priority: -10,
             select: ({ sessionId: target }) => target === sessionId ? prediction : null,
-            inject: () => ({ mobile }),
+            inject: () => ({ mobile, bindSend }),
           }, PredictionPlaceholder)
           registrations.set(sessionId, { prediction, dispose })
         }
@@ -171,8 +175,19 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
           })
 
           const cacheAbort = new AbortController()
+          const accept = text => {
+            tracker.dismiss()
+            input.actions.setDraft(text)
+          }
           const tracker = createSessionPredictionTracker({
-            onChange: next => setSessionPrediction(sessionId, next),
+            onChange: prediction => setSessionPrediction(sessionId, prediction && {
+              prediction,
+              bindSend: element => bindPredictionSubmit(element, input, conversationT('input.send'), () => {
+                if (tracker.getActive() !== prediction) return false
+                accept(prediction.text)
+                return true
+              }),
+            }),
             initialCached: memoryCache.get(threadId) ?? null,
             onCacheChange: (next, clearedTurnId) => {
               if (next) {
@@ -221,8 +236,7 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
             getPrediction: () => tracker.getActive(),
             isInputEmpty: () => isInputStateEmpty(input?.state?.getSnapshot()),
             accept: text => {
-              tracker.dismiss()
-              input?.actions?.setDraft(text)
+              accept(text)
               input?.focus?.()
             },
             dismiss: () => tracker.dismiss(),

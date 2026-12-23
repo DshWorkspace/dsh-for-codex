@@ -1,4 +1,4 @@
-/* 仅补充单行省略弹性布局，使按键提示右对齐且超长预测截断正文时仍保持可见。 */
+/* 右侧保留原生按键提示，桌面端正文维持单行省略。 */
 .prediction {
   display: flex;
   align-items: center;
@@ -14,4 +14,38 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+}
+
+/* 移动端让占位和编辑器叠在同一格，沿用 DSH 输入区的最小高度、上限和滚动。 */
+[data-input-scroll] > :has(> [data-composer-placeholder] .mobile) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* 空编辑器也是 DSH 定位光标的参照。只覆盖可见区域，避免聚焦时滚到预测末尾。 */
+[data-composer-input]:has(+ [data-composer-placeholder] .mobile) {
+  grid-area: 1 / 1;
+  position: sticky;
+  top: 0;
+  max-height: var(--dsh-composer-text-max-height);
+}
+
+[data-composer-placeholder]:has(.mobile) {
+  grid-area: 1 / 1;
+  position: static;
+  /* 对齐 DSH 原生占位的 inset。 */
+  margin: 4px 8px 0 14px;
+}
+
+.mobile {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* 仅首行给 Space 留位，其余行与真实草稿等宽。 */
+.mobile .space {
+  float: right;
+  margin-left: 8px;
+  line-height: inherit;
 }

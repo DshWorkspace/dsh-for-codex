@@ -1,4 +1,5 @@
 import { allowsDirectInput } from './subagents.js'
+import { replaceMethod } from './replace-method.js'
 
 /** 结合设备特征与粗指针媒体查询判断移动端，决定展示和监听 Space 还是 Tab。 */
 export function isMobilePredictionDevice(win = globalThis.window, nav = globalThis.navigator) {
@@ -148,6 +149,48 @@ export function createSessionPredictionTracker({
       disposed = true
       publish(null)
     },
+  }
+}
+
+/**
+ * 仅在预测占位实际挂载期间接管空草稿发送。DSH RC2 会禁用空框按钮，
+ * 但快捷键经输入法、菜单和发送锁仲裁后仍会调用同一会话的 submit。
+ */
+export function bindPredictionSubmit(element, input, sendLabel, accept) {
+  const card = element.closest('[data-composer-card]')
+  const button = Array.from(card?.querySelectorAll('button[aria-busy="false"]') ?? [])
+    .find(item => item.getAttribute('aria-label') === sendLabel)
+  if (!button?.disabled) return
+
+  let mounted = true
+  const submit = input.submit
+  function send(mode, source) {
+    if (!mounted || button.disabled || !card.contains(button)) return
+    const editor = input.editor.getRootElement()
+    if (!card.contains(editor) || editor.hasAttribute('data-composer-composing') || input.editor.isComposing()) return
+    if (!isInputStateEmpty(input.state.getSnapshot()) || !accept()) return
+    submit.call(input, mode, source)
+  }
+
+  const restore = replaceMethod(input, 'submit', (mode, source, ...args) => {
+    if (source !== 'enter' || !isInputStateEmpty(input.state.getSnapshot())) {
+      return submit.call(input, mode, source, ...args)
+    }
+    // Enter 在 Lexical 更新内部触发。等本次更新退出后，setDraft 才能同步提交完整文本。
+    queueMicrotask(() => send(mode, source))
+  })
+  const click = event => {
+    event.stopPropagation()
+    // 预测仅在空闲会话显示，原生按钮此时使用 queue。
+    send('queue', 'click')
+  }
+  button.disabled = false
+  button.addEventListener('click', click)
+  return () => {
+    mounted = false
+    restore()
+    button.removeEventListener('click', click)
+    button.disabled = true
   }
 }
 
