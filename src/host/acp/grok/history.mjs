@@ -75,17 +75,25 @@ function decode(name, data) {
   return type.toObject(type.decode(Buffer.from(data, 'base64')), { bytes: String, longs: Number })
 }
 
+// GetSessionBlobs 每次最多接受 64 个引用，单轮的步骤也可能超限。部分返回时只补当前批的缺项。
+const blobBatchSize = 64
+
 async function fetchBlobs(peer, sessionId, cache, ids, signal, optional = false) {
-  let missing = [...new Set(ids.filter(id => id && !cache.has(id)))]
-  while (missing.length) {
-    const result = await peer.call('GetSessionBlobs', { sessionId, blobIds: missing }, signal)
-    for (const blob of result.blobs ?? []) cache.set(blob.blobId, blob.data ?? '')
-    const next = missing.filter(id => !cache.has(id))
-    if (next.length === missing.length) {
-      if (optional) return
-      throw new AcpHostError('Grok 会话历史不完整，请重新连接。', 409)
+  signal?.throwIfAborted()
+  const missing = [...new Set(ids.filter(id => id && !cache.has(id)))]
+  for (let start = 0; start < missing.length; start += blobBatchSize) {
+    let batch = missing.slice(start, start + blobBatchSize)
+    while (batch.length) {
+      const result = await peer.call('GetSessionBlobs', { sessionId, blobIds: batch }, signal)
+      signal?.throwIfAborted()
+      for (const blob of result.blobs ?? []) cache.set(blob.blobId, blob.data ?? '')
+      const next = batch.filter(id => !cache.has(id))
+      if (next.length === batch.length) {
+        if (optional) break
+        throw new AcpHostError('Grok 会话历史不完整，请重新连接。', 409)
+      }
+      batch = next
     }
-    missing = next
   }
 }
 
@@ -153,6 +161,7 @@ export async function grokHistory(peer, sessionId, state, submitted, signal, rec
   const pages = []
   let before
   for (let end = turns.length; end > 0; end -= 32) {
+    signal?.throwIfAborted()
     const ids = turns.slice(Math.max(0, end - 32), end)
     const cache = new Map()
     if (peer.caps.includes('agent_host_list_session_turns.v1') && (!pages.length || before)) {

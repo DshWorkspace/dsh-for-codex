@@ -20,7 +20,7 @@ function frame(value) {
   return Buffer.concat([header, data])
 }
 
-export async function setup(t, { managed = false, signedIn = !managed, catalog, checkpoints, queued, interactions,
+export async function setup(t, { managed = false, signedIn = !managed, catalog, checkpoints, getBlobs, queued, interactions,
   mcp, keepInteractions, getTitle } = {}) {
   await mkdir('.runtime', { recursive: true })
   const dir = await mkdtemp(join(cwd, '.runtime', 'native-'))
@@ -53,7 +53,8 @@ export async function setup(t, { managed = false, signedIn = !managed, catalog, 
       watches.set(method, stream)
       if (method === 'AttachSession') {
         if (managed || params.sessionId !== id) return push(method, { conversationState: {} })
-        const data = Buffer.concat([frame({ eventId: '3', conversationState: {} }),
+        const conversationState = checkpoints?.[id]?.checkpoint?.conversationState ?? {}
+        const data = Buffer.concat([frame({ eventId: '3', conversationState }),
           frame({ eventId: '3', turnStarted: { turnId: 'external' } }),
           frame({ eventId: '4', interactionUpdate: { userMessageAppended: { userMessage: { text: 'terminal', messageId: 'user-1' } } } }),
           frame({ eventId: '5', interactionUpdate: { textDelta: { text: '第一段' } } })])
@@ -107,6 +108,8 @@ export async function setup(t, { managed = false, signedIn = !managed, catalog, 
       case 'InterruptTurn': return reply({ interrupted: true })
       case 'ReadSession': return reply(checkpoints?.[params.sessionId] ?? { checkpoint: { conversationState: {} } })
       case 'GetSessionBlobs': {
+        if (params.blobIds.length > 64) return reply({ code: 'invalid_argument', message: 'blobIds must be at most 64 per request' })
+        if (getBlobs) return reply({ blobs: getBlobs(params.blobIds) })
         // 一轮只有一条用户输入，轮次和消息分别按原生引用取回。
         const data = { 'dA==': 'CgMKAXU=', 'dQ==': 'CgFB', 'ZmlsZQ==': Buffer.from('saved text').toString('base64') }
         return reply({ blobs: params.blobIds.filter(blobId => blobId in data).map(blobId => ({ blobId, data: data[blobId] })) })

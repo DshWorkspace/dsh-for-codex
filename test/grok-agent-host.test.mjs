@@ -2,10 +2,11 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import test from 'node:test'
+import protobuf from 'protobufjs'
 import { acpHistoryTurns } from '../src/shared/acp-history.js'
 import { acpProjections } from '../src/client/native-acp/projections.js'
 import { toolUpdate } from '../src/host/acp/grok/projection.mjs'
-import { grokHistory } from '../src/host/acp/grok/history.mjs'
+import { grokHistory, loadReadContents } from '../src/host/acp/grok/history.mjs'
 import { mutateHistory } from '../src/host/acp/history-actions.mjs'
 import { projectAcpEvents } from '../src/client/native-acp/events.js'
 import { attachGrok } from '../src/host/acp/grok/live.mjs'
@@ -36,6 +37,90 @@ function readTurns(...ids) {
   } }
   return grokHistory(peer, id, { turns: ids.map(key => Buffer.from(key).toString('base64')) })
 }
+
+test('Grok 附着时分批补齐单轮长历史，乱序和部分返回不改变重放顺序', { timeout: 8000 }, async t => {
+  // Turn.agent 引用一条输入和 129 个不同的 Step，末尾再次引用首个 Step。
+  const turn = protobuf.Writer.create().uint32(10).fork().uint32(10).string('u')
+  const data = { 'dQ==': 'CgFB' }
+  const steps = Array.from({ length: 129 }, (_, i) => 'step-' + i)
+  for (const text of steps) {
+    turn.uint32(18).string(text)
+    data[Buffer.from(text).toString('base64')] = protobuf.Writer.create()
+      .uint32(10).fork().uint32(10).string(text).ldelim().finish().toString('base64')
+  }
+  data['dA=='] = turn.uint32(18).string(steps[0]).ldelim().finish().toString('base64')
+  const checkpoints = { [id]: { checkpoint: { conversationState: { turns: ['dA=='] } } } }
+  const { watch, requests } = await setup(t, { checkpoints, getBlobs(blobIds) {
+    return blobIds.slice(0, 40).reverse().map(blobId => ({ blobId, data: data[blobId] }))
+  } })
+  const next = await watch(id)
+  const state = await next(s => s.status === 'unavailable' || s.log.some(e => e.update?.content?.text === '第一段'))
+  const batches = requests.filter(req => req.method === 'GetSessionBlobs').map(req => req.params.blobIds)
+  assert.deepEqual(batches.map(batch => batch.length), [1, 64, 24, 64, 24, 2])
+  assert.deepEqual(batches[2], batches[1].slice(40))
+  const replay = state.log.filter(entry => entry.replay)
+  assert.equal(replay[0].content[0].text, 'A')
+  assert.deepEqual(replay.slice(1).map(e => e.update.content.text), [...steps, steps[0]])
+})
+
+test('Grok 必要引用只补缺项，无法继续补齐时报告历史不完整', async t => {
+  const calls = []
+  const peer = { caps: ['agent_host_list_session_turns.v1'], async call(method, { blobIds }) {
+    if (method === 'ListSessionTurns') return { page: { blobs: [{ blobId: 'dA==', data: 'CgYKAQESAQI=' }] } }
+    calls.push(blobIds)
+    // 重复返回已缓存的输入，缺失的步骤始终没有返回。
+    return { blobs: [{ blobId: 'AQ==', data: 'CgFB' }] }
+  } }
+  await assert.rejects(grokHistory(peer, id, { turns: ['dA=='] }, undefined, t.signal),
+    { status: 409, message: /历史不完整/ })
+  assert.deepEqual(calls, [['AQ==', 'Ag=='], ['Ag==']])
+})
+
+test('Grok 可选 Read 正文整批缺失时仍读取后续批次并复用缓存', async t => {
+  const reads = Array.from({ length: 65 }, (_, i) => ({ contentBlobId: String(i) }))
+  reads.push({ contentBlobId: '64' }, { contentBlobId: 'cached' })
+  const calls = []
+  const peer = { async call(method, { blobIds }) {
+    calls.push(blobIds)
+    return { blobs: blobIds.includes('64') ? [{ blobId: '64', data: 'QQ==' }] : [] }
+  } }
+  await loadReadContents(peer, id, reads, t.signal, new Map([['cached', 'Qg==']]))
+  assert.deepEqual(calls.map(batch => batch.length), [64, 1])
+  assert.ok(reads.slice(0, 64).every(read => read.content === undefined))
+  assert.deepEqual(reads.slice(64).map(read => read.content), ['A', 'A', 'B'])
+})
+
+test('Grok 补取期间取消后不再请求后续批次，也不把取消当作可选内容缺失', async () => {
+  const stop = new AbortController()
+  const reads = Array.from({ length: 65 }, (_, i) => ({ contentBlobId: String(i) }))
+  let calls = 0
+  const peer = { async call(method, params, signal) {
+    assert.equal(signal, stop.signal)
+    calls++
+    stop.abort()
+    return { blobs: [] }
+  } }
+  await assert.rejects(loadReadContents(peer, id, reads, stop.signal), { name: 'AbortError' })
+  assert.equal(calls, 1)
+})
+
+test('Grok 近期预览交付后取消，不再请求更早的历史页', async () => {
+  const stop = new AbortController()
+  const turns = Array(33).fill('dA==')
+  let pages = 0
+  const peer = { caps: ['agent_host_list_session_turns.v1'], async call(method) {
+    assert.equal(method, 'ListSessionTurns')
+    pages++
+    return { page: { nextCursor: 'older', blobs: [
+      { blobId: 'dA==', data: 'CgMKAXU=' }, { blobId: 'dQ==', data: 'CgFB' },
+    ] } }
+  } }
+  await assert.rejects(grokHistory(peer, id, { turns }, undefined, stop.signal, preview => {
+    assert.equal(preview.length, 32)
+    stop.abort()
+  }), { name: 'AbortError' })
+  assert.equal(pages, 1)
+})
 
 test('Grok 逐轮区分步数上限和普通中断，重放时保留原生停止语义', async () => {
   const log = await readTurns('m', 'i')
