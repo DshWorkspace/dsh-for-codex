@@ -305,10 +305,73 @@ test('agy 步骤库 WAL 独自上报重试和失败，历史与在线消息均�
   assert.doesNotMatch(JSON.stringify(ext.record.snapshot), /private/)
 })
 
+test('agy 唤醒之前发起的并行工具迟到时，空闲摘要不能替代唤醒后的模型回复', async t => {
+  const f = await terminal(t)
+  using summary = new DatabaseSync(join(f.transport.antigravityHome, 'conversation_summaries.db'))
+  summary.exec('CREATE TABLE conversation_summaries(conversation_id TEXT, step_count INT, status TEXT, not_fully_idle INT)')
+  summary.prepare("INSERT INTO conversation_summaries VALUES (?,5,'CASCADE_RUN_STATUS_IDLE',0)").run(sessionId)
+  const task = sessionId + '/task-2'
+  await writeFile(f.full, input(0, 'go') + step(1, 'PLANNER_RESPONSE', '', {
+    tool_calls: [{ name: 'run_command' }, { name: 'read_file' }],
+  }) + background(2) + notification(4, task, 'Task id "' + task + '" finished with result:') + step(3, 'GENERIC', 'ok'))
+  await f.history.read(f.record)
+  assert.equal(f.record.snapshot.status, 'running')
+  assert.equal(f.record.snapshot.agyProgress.kind, 'finishing')
+  await appendFile(f.full, step(5, 'PLANNER_RESPONSE', 'done'))
+  await f.history.read(f.record)
+  assert.equal(f.record.snapshot.status, 'idle')
+})
+
+test('agy 迟到的低序号工具行不能遮住同轮步骤库的额度错误', async t => {
+  const f = await terminal(t)
+  const db = await steps(t, f)
+  db.input(0, 'go')
+  db.error(6, 'RESOURCE_EXHAUSTED (code 429): private')
+  await writeFile(f.full, input(0, 'go') + step(1, 'PLANNER_RESPONSE', '', { tool_calls: [{ name: 'run_command' }] })
+    + background(2) + notification(3, sessionId + '/task-2', 'Task id "' + sessionId + '/task-2" finished with result:')
+    + step(4, 'PLANNER_RESPONSE', '', { tool_calls: [{ name: 'read_file' }] }) + step(5, 'GENERIC', 'ok'))
+  await f.history.read(f.record)
+  await appendFile(f.full, step(4, 'PLANNER_RESPONSE', '', { tool_calls: [{ name: 'read_file' }] }))
+  await f.history.read(f.record)
+  assert.equal(f.record.snapshot.status, 'idle')
+  assert.equal(f.record.snapshot.log.at(-1).update.errorCode, 'RATE_LIMIT')
+  assert.doesNotMatch(JSON.stringify(f.record.snapshot.log), /private/)
+  db.input(0, 'different')
+  await f.history.read(f.record)
+  assert.equal(f.record.snapshot.status, 'running')
+  assert.equal(f.record.snapshot.log.some(entry => entry.update?.errorCode), false)
+})
+
 const helper = { name: 'invoke_subagent', args: { Role: 'review' } }
 function launch(index, id) {
   return step(index, 'GENERIC', 'Created At: now\nCompleted At: later\nCreated the following subagent:\n{\n  "conversationId": "' + id + '",\n  "logAbsoluteUri": "file:///forbidden"\n}')
 }
+
+test('agy 分支只排除原生分叉点之前属于祖先的子任务，保留分支自己的工作', async t => {
+  const f = await terminal(t)
+  const home = f.transport.antigravityHome
+  using summary = new DatabaseSync(join(home, 'conversation_summaries.db'))
+  summary.exec(`CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT);
+    INSERT INTO conversation_summaries VALUES ('a','original'), ('b','other'), ('c','original')`)
+  await mkdir(join(home, 'conversations'))
+  using db = new DatabaseSync(join(home, 'conversations', sessionId + '.db'))
+  db.exec('CREATE TABLE parent_references(idx INTEGER PRIMARY KEY, data BLOB)')
+  const fork = db.prepare('INSERT INTO parent_references VALUES (?,?)')
+  fork.run(0, protobuf.Writer.create().uint32(16).uint32(3).uint32(50).string('original').finish())
+  fork.run(1, protobuf.Writer.create().uint32(16).uint32(6).uint32(50).string('intermediate').finish())
+  await writeFile(f.full, input(0, 'start') + step(1, 'PLANNER_RESPONSE', '', { tool_calls: [helper, helper] })
+    + launch(2, 'a') + launch(3, 'b') + step(4, 'PLANNER_RESPONSE', '', { tool_calls: [helper, helper] })
+    + launch(5, 'c') + launch(6, 'local') + step(7, 'PLANNER_RESPONSE', 'waiting'))
+  const tasks = () => f.record.snapshot.acpManagement.tasks.map(task => task.id)
+  await f.history.read(f.record)
+  assert.deepEqual(tasks(), ['b', 'c', 'local'])
+  assert.equal(f.record.snapshot.status, 'running')
+  await appendFile(f.full, ['b', 'c', 'local'].map((id, i) => notification(8 + i, 'system', 'Subagent ' + id + ' has gone idle.')).join('')
+    + step(11, 'PLANNER_RESPONSE', 'done'))
+  await f.history.read(f.record)
+  assert.deepEqual(tasks(), [])
+  assert.equal(f.record.snapshot.status, 'idle')
+})
 
 test('终端的子智能体启动和普通消息不能当作退出，系统空闲或同父会话空闲才移除', async t => {
   const f = await terminal(t)
@@ -506,6 +569,39 @@ test('并行后台命令结束并收到收尾回复后，剩余定时任务才�
   assert.equal(record.snapshot.acpManagement.tasks.length, 1)
   await send('steered', 'extra', 'steer')
   assert.equal(record.snapshot.info.running, true)
+})
+
+test('agy 后台命令缺失退出通知时，核对启动时间、工具、结束状态和空闲摘要', { timeout: 5000 }, async t => {
+  const f = await terminal(t)
+  const home = f.transport.antigravityHome
+  using summary = new DatabaseSync(join(home, 'conversation_summaries.db'))
+  summary.exec('PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries(conversation_id TEXT, step_count INT, status TEXT, not_fully_idle INT)')
+  summary.prepare("INSERT INTO conversation_summaries VALUES (?,4,'CASCADE_RUN_STATUS_IDLE',0)").run(sessionId)
+  await mkdir(join(home, 'conversations'))
+  using db = new DatabaseSync(join(home, 'conversations', sessionId + '.db'))
+  db.exec('CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB)')
+  const save = db.prepare('INSERT OR REPLACE INTO steps VALUES (2,132,?,?)')
+  const update = async (status, time, tool = 'run_command') => {
+    const meta = protobuf.Writer.create().uint32(10).fork().uint32(8).uint64(time).ldelim()
+      .uint32(34).fork().uint32(18).string(tool).ldelim()
+    if (status !== 2) meta.uint32(66).fork().uint32(8).uint64(time + 30).ldelim()
+    save.run(status, meta.finish())
+    await f.history.read(f.record)
+    return f.record.snapshot.acpManagement.tasks.length
+  }
+  await writeFile(f.full, input(0, 'go') + step(1, 'PLANNER_RESPONSE', '', { tool_calls: [{ name: 'run_command' }] })
+    + background(2) + step(3, 'PLANNER_RESPONSE', 'waiting'))
+  assert.equal(await update(2, 1700000002), 1)
+  assert.equal(await update(6, 1700000001), 1)
+  assert.equal(await update(6, 1700000002, 'schedule'), 1)
+  summary.exec('UPDATE conversation_summaries SET not_fully_idle=1')
+  assert.equal(await update(6, 1700000002), 1)
+  await f.history.watch(f.record, t.signal)
+  summary.exec('UPDATE conversation_summaries SET not_fully_idle=0')
+  await untilLog(f.record, () => f.record.snapshot.status === 'idle')
+  assert.deepEqual(f.record.snapshot.acpManagement.tasks, [])
+  assert.equal(await update(2, 1700000002), 1)
+  assert.equal(f.record.snapshot.status, 'running')
 })
 
 test('agy 定时器的启动行在退出后仍为 RUNNING，只读任务按同一步骤的实际状态撤下', async t => {

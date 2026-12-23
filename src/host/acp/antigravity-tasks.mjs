@@ -8,8 +8,7 @@ export function antigravityLaunch(sessionId, row, call) {
         // 守护计划可以在本轮结束后继续。任务列表只显示时间规则，不复制唤醒提示词。
         if (rawInput?.IsDaemon === true) return
         const rule = rawInput?.CronExpression || (rawInput?.DurationSeconds && rawInput.DurationSeconds + 's')
-        return { kind: 'task', id, toolCallId, command: rule ? 'schedule ' + rule : title,
-          schedule: { step: row.step_index, time: Date.parse(row.created_at) } }
+        return { kind: 'task', id, toolCallId, command: rule ? 'schedule ' + rule : title, schedule: true }
       }
       return { kind: 'task', id, toolCallId, command: rawInput?.CommandLine || rawInput?.toolSummary }
     }
@@ -63,10 +62,10 @@ export function antigravityNotification(row, jobs, emit, { sender, text }) {
   return finish(job, status, exit?.[0].trim() ?? 'Task id "' + sender + '" ' + message[2])
 }
 
-export function antigravityTasks(jobs, runningSchedules) {
+export function antigravityTasks(jobs, inactive) {
   const tasks = []
   for (const { kind, id, command, result, schedule } of jobs.values()) {
-    if (schedule && runningSchedules && !runningSchedules.has(id)) continue
+    if (inactive?.has(id)) continue
     if (!result) tasks.push({ kind, id, command, canStop: false, ...(schedule && { scheduled: true }) })
   }
   return tasks

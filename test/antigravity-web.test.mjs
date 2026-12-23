@@ -321,6 +321,29 @@ test('Hub 只为本来源持有的会话恢复已有审批，进程退出后撤�
   assert.equal((await current()).webWaiting, undefined)
 })
 
+test('后台唤醒后模型只调用工具，摘要追上工具结果时释放 Hub，未决审批仍保留', { timeout: 16000 }, async t => {
+  const f = await fixture(t)
+  f.add(sessionId)
+  const logs = join(f.home, 'brain', sessionId, '.system_generated', 'logs')
+  await mkdir(logs, { recursive: true })
+  const command = { tool_calls: [{ name: 'run_command' }] }
+  const task = sessionId + '/task-2'
+  await writeFile(join(logs, 'transcript_full.jsonl'), input(0, 'start') + step(1, 'PLANNER_RESPONSE', '', command)
+    + background(2) + notification(3, task, 'Task id "' + task + '" finished with result:')
+    + step(4, 'PLANNER_RESPONSE', '', command) + step(5, 'GENERIC', 'ok'))
+  f.db.exec('UPDATE conversation_summaries SET step_count=6')
+  using db = new DatabaseSync(join(f.home, 'conversations', sessionId + '.db'))
+  db.exec('CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER);'
+    + 'INSERT INTO steps VALUES (4,15,3),(5,132,3),(6,132,9)')
+  const view = await f.open(sessionId)
+  view.close()
+  await delay(5400)
+  assert.equal(f.runtime.active, true)
+  db.exec('DELETE FROM steps WHERE idx=6')
+  await delay(5500)
+  assert.equal(f.runtime.active, false)
+})
+
 test('同一会话并发只启动一次，关页等待审批时保留 Hub，收尾后回收', { timeout: 18000 }, async t => {
   const f = await fixture(t)
   f.add('pending')

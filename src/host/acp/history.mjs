@@ -479,10 +479,9 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     if (home) watchAntigravity(home, record.info.sessionId, async (changed, database) => {
       const loading = pending.get(record.info.sessionId)
       if (loading) await loading.promise.catch(() => {})
-      // 只凭摘要停下的轮次仍可能收到纠正信号。明确的最终回复或后台任务无需再查摘要。
+      // 后台命令的退出步骤可能先于空闲摘要落盘，两者都到达后才撤下任务。
       const last = snapshots.get(record)
-      if (!changed && !database && !last?.tasks?.some(task => task.kind === 'child' || task.scheduled)
-        && (last?.tasks?.length || (!last?.awaitingReply && last?.status !== 'running'))) return
+      if (!changed && !database && !last?.awaitingReply && last?.status !== 'running') return
       if (!lifecycle.aborted && records.get(record.info.sessionId) === record) {
         await read(record, lifecycle, false, changed)
         trackExternalProgress()

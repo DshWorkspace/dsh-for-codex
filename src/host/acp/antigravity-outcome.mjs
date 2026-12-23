@@ -18,11 +18,14 @@ message Tool { string name = 2; }
 message Source { uint32 step = 2; uint32 generation = 3; }
 message Generation { Chat chat = 1; repeated uint32 steps = 2; string execution = 4; }
 message Chat { Time firstToken = 11; }
+message ParentReference { uint32 step = 2; string sessionId = 6; }
 `)
 const step = root.lookupType('Step')
 const metadata = root.lookupType('Metadata')
 const generation = root.lookupType('Generation')
+const parentReference = root.lookupType('ParentReference')
 const user = 14, planner = 15, failure = 17, done = 3
+const endedTools = new Set([done, 6, 7]) // DONE、CANCELED、ERROR
 
 const errors = {
   timeout: ['TIMEOUT', 'Antigravity 等待模型响应超时。'],
@@ -48,7 +51,9 @@ export function antigravityDiagnostic(text, native = false) {
   const message = value.replace(/^⚠ /, '')
   if (message === 'Model produced invalid output.') return { kind: 'retry', reason: 'invalid' }
   const attempt = /^API error \(attempt (\d+)\): /i.exec(message)
-  if (!attempt && !/^(?:agent executor error|failed to construct executor|agent execution error): /i.test(message)) return
+  // 1.6.1 的原生 ERROR_MESSAGE 也会直接保存带状态码的错误，普通模型文字不能据此结算。
+  const nativeStatus = native && /^[A-Z][A-Z_]+ \(code \d+\): /.test(message)
+  if (!attempt && !nativeStatus && !/^(?:agent executor error|failed to construct executor|agent execution error): /i.test(message)) return
   const reason = /stream idle timeout|context deadline exceeded|timed out/i.test(message) ? 'timeout'
     : /RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|\b429\b/i.test(message) ? 'quota'
       : /UNAUTHENTICATED|API_KEY_INVALID|not logged in|\b(?:401|403)\b/i.test(message) ? 'auth'
@@ -81,20 +86,38 @@ function milliseconds(time) {
   if (time) return Number(time.seconds) * 1000 + Math.round(time.nanos / 1e6)
 }
 
-/** agy 1.6.1 的定时器到期或被取消时，日志仍保留 RUNNING，也不一定有结束通知。
- * 只读历史只列出同一时刻启动、仍在运行的 GENERIC 工具步骤。 */
-export function antigravityRunningSchedules(home, sessionId, jobs) {
-  const schedules = [...jobs.values()].filter(job => job.schedule && !job.result)
-  if (!schedules.length) return
+/** 分支会继承原会话的工具回执。parent_references 逐级记录祖先会话和保留的最后一步。 */
+export function antigravityParentSteps(home, sessionId) {
   return readSteps(home, sessionId, db => {
-    const lookup = db.prepare('SELECT metadata FROM steps WHERE idx = ? AND step_type = 132 AND status = 2')
-    const running = new Set()
-    for (const { id, schedule } of schedules) {
-      const data = lookup.get(schedule.step)?.metadata
-      if (data && Number(metadata.decode(data).created?.seconds) === Math.floor(schedule.time / 1000)) running.add(id)
+    const parents = new Map()
+    for (const { data } of db.prepare('SELECT data FROM parent_references ORDER BY idx').all()) {
+      const ref = parentReference.decode(data)
+      parents.set(ref.sessionId, ref.step)
     }
-    return running
-  }) ?? new Set()
+    return parents
+  }) ?? new Map()
+}
+
+/** 启动行可能永久保留 RUNNING。定时器须有原生运行记录才展示，后台命令则保留到
+ * 收到退出通知，或同一步骤的结束记录和当前空闲摘要互相印证。仅用于只读任务列表。 */
+export function antigravityInactiveTasks(home, sessionId, jobs, idle) {
+  const tasks = [...jobs.values()].filter(job => job.kind === 'task' && !job.result && (job.schedule || idle))
+  if (!tasks.length) return new Set()
+  return readSteps(home, sessionId, db => {
+    const lookup = db.prepare('SELECT status, metadata FROM steps WHERE idx = ? AND step_type = 132')
+    const inactive = new Set()
+    for (const { id, schedule, step, time } of tasks) {
+      const row = lookup.get(step)
+      const item = row?.metadata && metadata.decode(row.metadata)
+      const matches = Number(item?.created?.seconds) === Math.floor(time / 1000)
+      if (schedule) {
+        if (!matches || row.status !== 2) inactive.add(id)
+      } else if (matches && item.tool?.name === 'run_command' && item.completed && endedTools.has(row.status)) {
+        inactive.add(id)
+      }
+    }
+    return inactive
+  }) ?? new Set(tasks.filter(job => job.schedule).map(job => job.id))
 }
 
 /** transcript 只记步骤开始时间，精度为秒。按步骤位置、类型和时间核对同一份
