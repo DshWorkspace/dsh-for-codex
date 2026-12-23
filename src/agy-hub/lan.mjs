@@ -4,6 +4,12 @@ import { connect } from 'node:net'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 
+// 入口和可选的 Telegram Link 都只从本用户的 agy-hub 配置目录启用。
+export function hubConfigDirectory() {
+  const config = process.env.XDG_CONFIG_HOME
+  return join(config && isAbsolute(config) ? config : join(homedir(), '.config'), 'agy-hub')
+}
+
 // 已独占对应回环端口。只清理本用户异常退出后拒绝连接的套接字，保留活动监听和普通文件。
 async function clearStaleSocket(path, signal) {
   const file = lstatSync(path, { throwIfNoEntry: false })
@@ -22,9 +28,7 @@ async function clearStaleSocket(path, signal) {
 /** 只有显式配置的端口才提供 Nginx 上游。来源和套接字在同一用户目录，均不取自请求。 */
 export async function listenLan(loopback, createListener, signal, warn) {
   if (process.platform !== 'linux') return
-  const config = process.env.XDG_CONFIG_HOME
-  const root = config && isAbsolute(config) ? config : join(homedir(), '.config')
-  const base = join(root, 'agy-hub', loopback.port || '80')
+  const base = join(hubConfigDirectory(), loopback.port || '80')
   let value
   try {
     value = readFileSync(base + '.origin', 'utf8').trim()

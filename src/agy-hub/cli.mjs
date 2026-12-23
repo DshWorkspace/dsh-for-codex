@@ -4,6 +4,7 @@ import { constants } from 'node:os'
 import { antigravityDirectories } from '../host/acp/antigravity-directory.mjs'
 import { localPort, readHubUrl } from '../host/acp/antigravity-extension/launch.mjs'
 import { serveStandalone } from './entry.mjs'
+import { notifyTelegramLink } from './telegram-link.mjs'
 
 // 入口端口归代理。保留其他参数的顺序和当前进程环境，不通过 shell 重组命令行。
 export function hubArguments(argv) {
@@ -82,6 +83,9 @@ export async function runHub(argv, page) {
       await done
       return 1
     }
+    // 只在两条链接都交付终端后通知一次。回环链接和官方原始地址不离开本机。
+    const [, lan] = addresses
+    if (lan) notifyTelegramLink(lan, signal, warn)
     await done
   } catch (error) {
     if (!stopping) {
