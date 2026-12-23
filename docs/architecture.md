@@ -238,6 +238,8 @@ Codex 页的客户端启动图跳过依赖 DSH 原生会话的反馈、后台任
 
 Build 工作流在分支和 tag 推送时测试、打包并上传产物。版本 tag 构建的两个包会附到对应的 GitHub Release。
 
+发版时将本版中文更新说明写入 `.github/releases/v<版本>.md`，随版本号一并提交。GitHub Release 正文取自标签对应提交中的这份文件。文件缺失或仅含空白时，标签构建失败，GitHub Release 和 npm 均不发布。
+
 本地反复安装测试时运行 `npm run package:dev`。命令在 `artifacts/dev/` 生成普通版和极简版测试包，两包共用本次版本。例如正式版为 `0.1.3` 时，npm 依次生成 `0.1.4-dev.0`、`0.1.4-dev.1`。编号记录在本地 `.runtime/`，删除测试归档后仍会接着编号。仓库版本和锁文件保持原值，测试目录保留最近四次构建。使用 `dsh plugin --profile <名称> add <测试包路径>` 安装或更新同一 Profile。
 
 ### 定时任务

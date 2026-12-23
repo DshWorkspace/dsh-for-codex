@@ -9,6 +9,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     outputs:
+      release-notes: ${{ steps.notes.outputs.path }}
       release-version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@v7
@@ -36,6 +37,16 @@ jobs:
             exit 1
           fi
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Validate release notes
+        id: notes
+        if: steps.release.outputs.version != ''
+        run: |
+          notes=".github/releases/v${GITHUB_REF_NAME#v}.md"
+          if [[ ! -f "$notes" ]] || ! grep -q '[^[:space:]]' "$notes"; then
+            echo "::error::Missing or empty release notes: $notes"
+            exit 1
+          fi
+          printf 'path=%s\n' "$notes" >> "$GITHUB_OUTPUT"
 
   publish-npm:
     needs: build
@@ -65,13 +76,19 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/releases
       - uses: actions/download-artifact@v8
         with:
           name: dsh-for-codex
           path: artifacts
       - run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes-file "$RELEASE_NOTES" \
             "artifacts/dsh-for-codex-${RELEASE_VERSION}.tgz" "artifacts/dsh-for-codex-min-${RELEASE_VERSION}.tgz"
         env:
+          RELEASE_NOTES: ${{ needs.build.outputs.release-notes }}
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.build.outputs.release-version }}

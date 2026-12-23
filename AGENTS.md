@@ -24,6 +24,14 @@ DSH 插件项目需参考 [build.yaml](/home/lingsamuel/Projects/DSH_ChatGPT/.gi
 
 每次 push 都触发自动化 nightly 构建，每次新增 tag 都自动发布 GitHub Release 和 npm 版本。
 
+## GitHub Release 更新说明
+
+- 用户指定发布版本后，负责发版的 Agent 阅读上次发版以来的提交和实际变更，按插件编写面向用户的中文 Changelog。
+- 将本版说明写入 `.github/releases/v<版本>.md`，与版本号变更一并提交。GitHub Actions 从发布标签对应的提交读取该文件，作为 GitHub Release 正文。
+- 按「新增」「优化」「修复」「破坏性变更」分类，省略空分类。合并同一功能的多次迭代，说明用户能感知的变化，不逐条罗列提交。
+- 略去对用户无影响的内部重构、测试、CI 和协作规则调整。涉及兼容性变化时，写明影响范围和升级注意事项。
+- 发布标签触发构建时，工作流先检查本版更新说明。文件缺失或仅含空白时构建失败，GitHub Release 和 npm 均不发布。普通分支构建不要求更新说明。
+
 ## 发版验收
 
 - 常规发版按用户指定的版本提交、打标签并推送分支和标签。推送成功即结束，不等待或复核 GitHub Actions。
