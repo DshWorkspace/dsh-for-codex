@@ -58,14 +58,57 @@ export function restoreOverview() {
   prepare()
 }
 
+// agy 1.6.1 的图片查看器按这些扩展名识别图片。保留原生查看器及选区反馈。
+const imageFile = /\.(?:png|jpe?g|svg|gif|webp|ico)$/i
+
+// 只接管聊天新开的本地文件。面板内的导航、审阅和自定义视图继续使用原生标签页。
+function chatFile({ content, options, overrideTabId }) {
+  if (overrideTabId || options?.background || (options?.source && options.source !== 'step_handler')) return
+  if (content.type !== 'fileView' && content.type !== 'artifactView') return
+  const view = content[content.type]
+  if (!view || view.showDiff || view.diffSource) return
+  const uri = view.fileUri ?? view.artifact?.sourceUri
+  if (typeof uri !== 'string' || !/^file:\//i.test(uri)) return
+  try {
+    const url = new URL(uri)
+    if (url.hostname || url.search) return
+    const path = decodeURIComponent(url.pathname).replace(/^\/(?=[a-z]:\/)/i, '')
+    if (imageFile.test(path) || /^[/\\]{2}|\0/.test(path)) return
+    // agy 把行列范围编码为 #L起始行:列-结束行:列。DSH 只需要起始行。
+    const match = /^#L([1-9]\d*)(?::\d+)?(?:-L?\d+(?::\d+)?)?$/.exec(decodeURIComponent(url.hash))
+    return { path, line: match ? Number(match[1]) : undefined, id: view.cascadeId }
+  } catch {
+    return
+  }
+}
+
 /**
- * agy 1.6.1 的文件导航和本轮审阅优先调用宿主，只有缺少回调时才打开内置侧栏。
- * 在官方事件处理前从当前 React 树取得导航对象，保留原生链接解析、权限和标签页行为。
+ * agy 1.6.1 缺少编辑器回调时，才会在解析链接后询问 auxTabInterceptor 是否接管标签页。
+ * 按当前 React 树绑定，布局切换时沿用新配置，解绑时只撤销自己的改动。
  */
-export function bindFilePanel(active) {
+export function bindFilePanel(active, openFile) {
   const changed = new Map()
+  const interceptors = new Map()
   const enabledReviews = new Set()
   const life = new AbortController()
+
+  function interceptFiles(features) {
+    const cache = features.getCache
+    if (!openFile || interceptors.has(cache)) return
+    // 首次打开前缓存可能还没有该项，先由 agy 按当前布局计算，保留官方的后台任务处理。
+    const original = features.get?.('auxTabInterceptor')
+    if (typeof original?.onAuxTabOpen !== 'function') return
+    function onAuxTabOpen(request) {
+      if (original.onAuxTabOpen(request)) return true
+      const target = chatFile(request)
+      if (!target || !active(target.id)) return false
+      openFile(target.path, target.line)
+      return true
+    }
+    const installed = { ...original, onAuxTabOpen }
+    cache.set('auxTabInterceptor', installed)
+    interceptors.set(cache, { original, installed })
+  }
 
   function useBuiltInPanel(cache) {
     const navigation = cache.get('windowNavigationFeature')
@@ -84,7 +127,10 @@ export function bindFilePanel(active) {
 
   function prepare(event) {
     if (!active()) return
-    for (const features of panelFeatures(event.target)) useBuiltInPanel(features.getCache)
+    for (const features of panelFeatures(event.target)) {
+      useBuiltInPanel(features.getCache)
+      interceptFiles(features)
+    }
   }
   function keydown(event) {
     if (event.key === 'Enter' || event.key === ' ') return prepare(event)
@@ -101,6 +147,10 @@ export function bindFilePanel(active) {
   document.addEventListener('keydown', keydown, options)
   return () => {
     life.abort()
+    for (const [cache, { original, installed }] of interceptors) {
+      if (cache.get('auxTabInterceptor') === installed) cache.set('auxTabInterceptor', original)
+    }
+    interceptors.clear()
     for (const [navigation, saved] of changed) {
       for (const [name, callback] of Object.entries(saved)) {
         if (!(name in navigation)) Reflect.set(navigation, name, callback)

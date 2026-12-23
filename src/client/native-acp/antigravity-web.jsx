@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { sessionFileAddress } from '@deepseek-ai/dsh-util-workspace-path'
 import { WEB_BROWSER_SANDBOX } from '@deepseek-ai/dsh-client-ui-sidebar-browser/src/client/view/IframePresentation.ts'
 import browser from '@deepseek-ai/dsh-client-ui-sidebar-browser/src/client/view/Browser.module.css'
 import conversation from '@deepseek-ai/dsh-client-ui-conversation/src/client/skeleton/ConversationRoot.module.css'
@@ -57,8 +58,13 @@ function HubFrame({ scope, visit, t, busy }) {
       navigation.openSession(visit.id)
     }
     const theme = scope.get('theme')?.getTheme().active.colorScheme ?? 'light'
+    const sidebar = scope.get('sidebarRight')
     const callbacks = {
       failed, drafts: visit.drafts,
+      openFile: sidebar && ((path, line) => {
+        if (!selected() || sidebar.mounted.getSnapshot() !== visit.id) return
+        sidebar.openResource(sessionFileAddress(visit.id, path), line ? { params: { line } } : undefined)
+      }),
       occupied() {
         if (selected()) busy(visit.id)
       },

@@ -121,7 +121,7 @@ function navigateFrame(frame, agentId, sessionId, theme, { url, view, workspaceU
     appName: 'DSH', hostTheme: theme, enableMicrophone: 'false', workspaceUri })
   signal.throwIfAborted()
   if (callbacks.drafts) target.searchParams.set('dshParent', location.origin)
-  const bind = callbacks.drafts && connectAntigravityExtension(frame, target.origin, callbacks.drafts, signal)
+  const bind = callbacks.drafts && connectAntigravityExtension(frame, target.origin, callbacks, signal)
   const previous = readyFrames.get(frame)
   readyFrames.delete(frame)
   // 官方新建按钮已经回到首页。跨工作区时必须重新传入草稿的 workspaceUri。

@@ -1,5 +1,7 @@
-/** 每次导航只给已核对的 iframe 一个新端口。窗口复用时关闭旧端口，延迟消息不会落入下一份草稿。 */
-export function connectAntigravityExtension(frame, origin, drafts, signal) {
+import { isAbsoluteWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
+
+/** 每次导航只给已核对的 iframe 一个新端口。窗口复用时关闭旧端口，延迟消息不会落入下一会话。 */
+export function connectAntigravityExtension(frame, origin, { drafts, openFile }, signal) {
   let port, timer, path
   function release() {
     clearTimeout(timer)
@@ -22,6 +24,14 @@ export function connectAntigravityExtension(frame, origin, drafts, signal) {
     timer = setTimeout(failed, 7000)
     port1.onmessage = ({ data }) => {
       if (port !== port1 || !data) return
+      if (data.type === 'openFile') {
+        // 会话和资源类型由父页面指定。端口不接受网址、网络共享路径或文件读取请求。
+        const { path, line } = data
+        if (typeof path === 'string' && isAbsoluteWorkspacePath(path) && !/^[/\\]{2}|\0/.test(path)) {
+          openFile?.(path, Number.isSafeInteger(line) && line > 0 ? line : undefined)
+        }
+        return
+      }
       if (data.type === 'editor' || data.type === 'restored' || data.type === 'conflict') clearTimeout(timer)
       drafts.receive(data, text => {
         clearTimeout(timer)
@@ -29,6 +39,6 @@ export function connectAntigravityExtension(frame, origin, drafts, signal) {
         port1.postMessage({ type: 'restore', text })
       })
     }
-    frame.contentWindow.postMessage({ type: 'dsh-agy-bind', path }, origin, [port2])
+    frame.contentWindow.postMessage({ type: 'dsh-agy-bind', path, openFile: !!openFile }, origin, [port2])
   }
 }

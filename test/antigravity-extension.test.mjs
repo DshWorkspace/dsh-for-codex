@@ -302,17 +302,23 @@ test('同一 agy 页面按实际路由绑定文件、产物和本轮 Review，�
     requestAnimationFrame() {}, cancelAnimationFrame() {},
   })
   await import('../src/host/acp/antigravity-extension/page.js')
-  function bind(path) {
-    const port = { close() {} }
+  const opened = []
+  function bind(path, openFile = true) {
+    const port = { close() {}, postMessage: data => opened.push(data) }
     frame.dispatchEvent(Object.assign(new Event('message'), { origin, source: parent, ports: [port],
-      data: { type: 'dsh-agy-bind', path } }))
+      data: { type: 'dsh-agy-bind', path, openFile } }))
     return port
   }
   const navigation = { delegatesToHost: true, openFile() {}, openArtifact() {}, addAgentEdit() {}, openDiff() {}, openExternalUrl() {} }
   const initial = { ...navigation }
-  const provider = (value, reviewTab) => ({ memoizedProps: { value: { getCache: new Map([
-    ['windowNavigationFeature', value], ['reviewTab', reviewTab],
-  ]) } } })
+  const original = { onAuxTabOpen: ({ content }) => content.type === 'backgroundTaskView' }
+  const provider = (value, reviewTab) => ({ memoizedProps: { value: {
+    getCache: new Map([['windowNavigationFeature', value], ['reviewTab', reviewTab]]),
+    get(key) {
+      if (key === 'auxTabInterceptor' && !this.getCache.has(key)) this.getCache.set(key, original)
+      return this.getCache.get(key)
+    },
+  } } })
   const review = { isEnabled: false }
   const target = { __reactFiber$test: { return: provider(navigation, review) } }
   const activate = (type = 'click', key) => {
@@ -334,6 +340,25 @@ test('同一 agy 页面按实际路由绑定文件、产物和本轮 Review，�
   assert.equal(review.isEnabled, true)
   assert.equal(navigation.openDiff, initial.openDiff)
   assert.equal(navigation.openExternalUrl, initial.openExternalUrl)
+  const features = target.__reactFiber$test.return.memoizedProps.value
+  const { onAuxTabOpen } = features.get('auxTabInterceptor')
+  const file = (fileUri, extra, options) => onAuxTabOpen({ content: { type: 'fileView',
+    fileView: { fileUri, cascadeId: 'second', ...extra } }, options })
+  const artifact = sourceUri => onAuxTabOpen({ content: { type: 'artifactView',
+    artifactView: { artifact: { sourceUri }, cascadeId: 'second' } } })
+  assert.equal(file('file:///work/%E4%B8%AD%20%23%25.js#L17%3A2-21%3A4'), true)
+  assert.equal(file('file:///C%3A/docs/index.html'), true)
+  assert.equal(artifact('file:///brain/second/plan.md'), true)
+  assert.equal(onAuxTabOpen({ content: { type: 'backgroundTaskView' } }), true)
+  assert.equal(onAuxTabOpen({ content: { type: 'reviewChanges' } }), false)
+  assert.equal(file('file:///diff.js', { showDiff: true }), false)
+  assert.equal(file('file:///overview.md', {}, { source: 'overview_panel_row' }), false)
+  assert.equal(file('file:///other.txt', { cascadeId: 'first' }), false)
+  for (const uri of ['file:///work/a.PnG#L1', 'file:///work/a.%6apeg', 'file:///work/a.svg', 'file:///work/a.webp',
+    'file:///bad%xx', 'file://remote/path', 'https://example.org/index.html', 'vscode-remote://server/a']) {
+    assert.equal(file(uri), false)
+    assert.equal(artifact(uri), false)
+  }
   const next = { ...initial }
   const enabled = { isEnabled: true }
   target.__reactFiber$test.return.alternate = provider(next, enabled)
@@ -342,14 +367,34 @@ test('同一 agy 页面按实际路由绑定文件、产物和本轮 Review，�
   assert.equal(next.openArtifact, undefined)
   assert.equal(next.addAgentEdit, undefined)
   assert.equal(enabled.isEnabled, true)
+  const alternate = target.__reactFiber$test.return.alternate.memoizedProps.value
+  assert.equal(alternate.get('auxTabInterceptor').onAuxTabOpen({ content: {
+    type: 'artifactView', artifactView: { artifact: { sourceUri: 'file:///brain/second/page.html' } },
+  } }), true)
+  route.pathname = '/c/third'
+  assert.equal(file('file:///late.txt'), false)
+  assert.deepEqual(opened, [
+    { type: 'openFile', path: '/work/中 #%.js', line: 17 },
+    { type: 'openFile', path: 'C:/docs/index.html', line: undefined },
+    { type: 'openFile', path: '/brain/second/plan.md', line: undefined },
+    { type: 'openFile', path: '/brain/second/page.html', line: undefined },
+  ])
   const updated = () => {}
   next.openArtifact = updated
+  alternate.getCache.set('auxTabInterceptor', updated)
   await port.onmessage({ data: { type: 'release' } })
   activate()
+  assert.equal(features.get('auxTabInterceptor'), original)
+  assert.equal(alternate.get('auxTabInterceptor'), updated)
   assert.deepEqual(navigation, initial)
   assert.deepEqual(next, { ...initial, openArtifact: updated })
   assert.equal(review.isEnabled, false)
   assert.equal(enabled.isEnabled, true)
+  const old = bind('/c/third', false)
+  activate()
+  assert.equal(navigation.openFile, undefined)
+  assert.equal(features.get('auxTabInterceptor'), original)
+  await old.onmessage({ data: { type: 'release' } })
 })
 
 test('已有输入时不自动拼接，回填冲突不改变新稿，手动恢复收到确认后才移出待核对', () => {
@@ -426,18 +471,20 @@ test('本地存储禁止写入时提示失败，当前页仍可查看未确认�
   assert.equal(drafts.getSnapshot().review[0].text, '保留我')
 })
 
-test('页面端口随会话解绑，旧窗口的编辑和回填结果不影响新会话', async t => {
+test('页面端口随会话解绑，旧窗口的编辑、回填和文件导航不影响新会话', async t => {
   const { connectAntigravityExtension } = await import('../src/client/native-acp/antigravity-extension/channel.js')
   const open = fixture()
   const drafts = open()
   const ports = []
   const origin = 'http://localhost:3190'
-  const frame = { contentWindow: { postMessage({ path }, target, [port]) {
+  const frame = { contentWindow: { postMessage({ path, openFile }, target, [port]) {
     assert.equal(target, origin)
+    assert.equal(openFile, true)
     ports.push({ path, port })
     t.after(() => port.close())
   } } }
-  const bind = connectAntigravityExtension(frame, origin, drafts, t.signal)
+  const files = []
+  const bind = connectAntigravityExtension(frame, origin, { drafts, openFile: (...args) => files.push(args) }, t.signal)
   bind('first')
   const old = ports[0].port
   drafts.edit('draft')
@@ -446,12 +493,19 @@ test('页面端口随会话解绑，旧窗口的编辑和回填结果不影响�
   drafts.adopt({ ...formal, sessionId: 'second' })
   bind('second')
   old.postMessage({ type: 'edit', text: 'from the old page' })
+  old.postMessage({ type: 'openFile', path: '/old' })
   assert.equal(ports[1].path, '/c/second')
   const { port } = ports[1]
+  for (const path of ['file:///file', 'https://example.org/', '//host/path', '../other', undefined, '/x\0y']) {
+    port.postMessage({ type: 'openFile', path })
+  }
+  port.postMessage({ type: 'openFile', path: '/工作区/main.txt', line: 12 })
+  port.postMessage({ type: 'openFile', path: 'C:/win.html', line: -1 })
   port.postMessage({ type: 'edit', text: 'second' })
   port.postMessage({ type: 'editor', text: '' })
   assert.deepEqual((await once(port, 'message'))[0], { type: 'restore', text: 'second' })
   assert.equal(drafts.current.text, 'second')
+  assert.deepEqual(files, [['/工作区/main.txt', 12], ['C:/win.html', undefined]])
   assert.equal(open().current.text, 'draft')
 })
 

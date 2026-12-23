@@ -104,7 +104,7 @@ Hub 与 ACP 按数据目录和会话 ID 共享占用检查。每个打开请求�
 
 agy 1.6.1 的扩展布局把 `auxPaneComponent.overviewPanelMode` 设为 `null`，首次渲染时会跳过整个 Overview。DSH 显示原本隐藏的 iframe 或窗口宽度跨过布局断点时，agy 可能重建功能缓存。页面扩展在根视图挂载时，从当前页面共用的布局定义中移除针对扩展宿主关闭 Overview、Review、Files 和 Terminal 的覆盖值，清除对应缓存，让 agy 按原生默认值重新计算。面板内容和展开状态由 agy 按会话管理。仅在当前会话已绑定且有按钮时，`Ctrl+Alt+O` 才触发官方按钮。
 
-文件和变更卡片原本会优先向编辑器发送 `OpenFile`、`OpenArtifact` 和 `AddAgentEdit`。页面扩展在点击或键盘激活时从 React 上下文取得 `windowNavigationFeature`，移除这三项宿主回调，解绑时还原。官方导航逻辑自行打开 agy 内置侧栏并处理文件权限、行号、Artifact 和本轮变更审阅。DSH 的窗口消息桥仍不提供文件和终端接口。该适配依赖官方页面的 React 实现，升级后需在真实页面验证。
+文件和变更卡片原本会优先向编辑器发送 `OpenFile`、`OpenArtifact` 和 `AddAgentEdit`。页面扩展在点击或键盘激活时从 React 上下文取得 `windowNavigationFeature`，移除这三项宿主回调，解绑时还原。agy 解析链接后通过 `auxTabInterceptor` 决定是否打开内置标签页。聊天中的本地文件和 Artifact 通过当前会话的端口将路径及起始行交给 DSH。父页核对选中项和右侧栏所属会话，用 `sessionFileAddress` 打开原生预览，不向 iframe 返回文件内容。图片保留 agy 选区反馈，Review、差异和手动使用 Files 仍由 agy 处理。该适配依赖官方页面的 React 实现，升级后需在真实页面验证。
 
 草稿功能只观察主聊天框的 Lexical 编辑状态。DSH 按 Profile、来源及会话在浏览器本地保存纯文本。首发前按工作区找回本地占位身份，正式归属确认后移交本次首发。发送前保留文本及原生轮次位置，通过已有 ACP 历史投影核对新增的用户输入。重复文本逐条核对，断联后不重发。官方输入框为空时通过纯文本粘贴回填未发稿并核对结果，不读写系统剪贴板。未确认的提交、回填冲突和存储错误由 DSH 标题栏提示。
 

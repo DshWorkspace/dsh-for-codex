@@ -20,10 +20,12 @@ if (parent !== window && address && address.origin === host && /^https?:$/.test(
     const { path } = event.data
     if (!port || path !== currentPath()) return
     release?.()
-    const active = () => release === close && path === currentPath()
+    const active = id => release === close && path === currentPath() && (!id || path === '/c/' + id)
     const send = (type, text) => { if (active()) port.postMessage({ type, text }) }
     release = close
-    const releasePanel = bindFilePanel(active)
+    // 已打开的旧版 DSH 可能还只支持草稿，此时仍让 agy 自己打开文件。
+    const releasePanel = bindFilePanel(active, event.data.openFile &&
+      ((path, line) => port.postMessage({ type: 'openFile', path, line })))
     const composer = observeComposer(active, send)
     port.onmessage = async ({ data }) => {
       if (data?.type === 'release') return close()
