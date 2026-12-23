@@ -14,6 +14,7 @@ function chatPage(path) {
     && searchParams.get('appName') === 'DSH'
 }
 
-export function serveAntigravityExtension(url, signal) {
-  return serveHubProxy(() => url, signal, { port: 0, assets, script, chatPage })
+export async function serveAntigravityExtension(url, signal) {
+  const [entry] = await serveHubProxy(() => url, signal, { port: 0, assets, script, chatPage })
+  return entry
 }

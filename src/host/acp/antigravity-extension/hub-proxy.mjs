@@ -20,19 +20,26 @@ async function deliver(upstream, response, script) {
   pipeline(upstream, response, () => {})
 }
 
-/** 每个 Hub 只有一个回环端口。保留浏览器与 DSH 的跨源边界，按入口核对 Host 和 Origin。 */
-export async function serveHubProxy(launch, signal, { port, assets, script, chatPage, local }) {
-  let hub, entry
+/** 回环入口始终排在首位。只有独立命令能为同一 Hub 增加局域网入口。 */
+export async function serveHubProxy(launch, signal, { port, assets, script, chatPage, local, listenLan }) {
+  let hub, loopback
   const connections = new Set()
-  const server = createServer((req, res) => forward(req, res))
-  server.on('upgrade', (req, socket, head) => forward(req, socket, head))
-  server.on('connection', socket => {
-    connections.add(socket)
-    socket.once('close', () => connections.delete(socket))
-    socket.on('error', () => socket.destroy())
-  })
+  const servers = []
 
-  function forward(req, downstream, head) {
+  // 入口由监听器确定，不能通过 Host 或转发头切换。回环入口先占端口，启动完成才有地址。
+  function createListener(entry) {
+    const server = createServer((req, res) => forward(entry ?? loopback, req, res))
+    server.on('upgrade', (req, socket, head) => forward(entry ?? loopback, req, socket, head))
+    server.on('connection', socket => {
+      connections.add(socket)
+      socket.once('close', () => connections.delete(socket))
+      socket.on('error', () => socket.destroy())
+    })
+    servers.push(server)
+    return server
+  }
+
+  function forward(entry, req, downstream, head) {
     const websocket = head !== undefined
     const reject = status => {
       if (websocket || downstream.headersSent) return downstream.destroy()
@@ -85,10 +92,11 @@ export async function serveHubProxy(launch, signal, { port, assets, script, chat
   }
 
   signal.throwIfAborted()
+  const server = createListener()
   server.listen(port, '127.0.0.1')
   await once(server, 'listening')
   const close = () => {
-    server.close()
+    for (const listener of servers) listener.close()
     for (const socket of connections) socket.destroy()
   }
   signal.addEventListener('abort', close, { once: true })
@@ -97,9 +105,11 @@ export async function serveHubProxy(launch, signal, { port, assets, script, chat
     // 先独占入口。端口冲突时不启动 agy，启动期间也不接受转发。
     hub = new URL(await launch())
     signal.throwIfAborted()
-    entry = new URL(hub)
-    entry.port = String(server.address().port)
-    return entry.href
+    loopback = new URL(hub)
+    loopback.port = String(server.address().port)
+    const lan = await listenLan?.(loopback, createListener)
+    signal.throwIfAborted()
+    return lan ? [loopback.href, lan.href] : [loopback.href]
   } catch (error) {
     signal.removeEventListener('abort', close)
     close()

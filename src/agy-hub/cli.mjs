@@ -29,10 +29,11 @@ export function hubArguments(argv) {
 }
 
 // 启动链接本身授予本次访问权。重定向标准输出时不要让它进入日志。
-function showEntry(address) {
+function showEntries(addresses) {
+  const text = addresses.join('\n') + '\n'
   const terminal = process.stdout.isTTY ? process.stdout : process.stderr.isTTY ? process.stderr : undefined
-  if (terminal) terminal.write(address + '\n')
-  else writeFileSync(process.platform === 'win32' ? 'CONOUT$' : '/dev/tty', address + '\n', { flag: 'r+' })
+  if (terminal) terminal.write(text)
+  else writeFileSync(process.platform === 'win32' ? 'CONOUT$' : '/dev/tty', text, { flag: 'r+' })
 }
 
 /** 代理和本次 agy 子进程共同退出，不管理同机的其他 Hub。 */
@@ -72,9 +73,9 @@ export async function runHub(argv, page) {
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP']
   for (const name of signals) process.on(name, stop)
   try {
-    const address = await serveStandalone(launch, port, paths, page, signal, warn)
+    const addresses = await serveStandalone(launch, port, paths, page, signal, warn)
     try {
-      showEntry(address)
+      showEntries(addresses)
     } catch {
       warn('无法向终端显示启动地址，请在交互式终端内运行 agy-hub。')
       stop('SIGTERM')

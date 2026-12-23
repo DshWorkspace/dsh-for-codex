@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { serveHubProxy } from '../host/acp/antigravity-extension/hub-proxy.mjs'
+import { listenLan } from './lan.mjs'
 import { subscribeDirectory } from './subscriptions.mjs'
 
 const secret = () => randomBytes(32).toString('base64url')
@@ -48,9 +49,10 @@ export async function serveStandalone(launch, port, paths, scriptBody, signal, w
     return true
   }
 
-  const url = await serveHubProxy(launch, signal, {
+  const entries = await serveHubProxy(launch, signal, {
     port, assets, script, local,
+    listenLan: (entry, createListener) => listenLan(entry, createListener, signal, warn),
     chatPage: path => /^\/(?:c\/[\w-]+)?(?:\?|$)/.test(path),
   })
-  return new URL(prefix + 'start#' + startKey, url).href
+  return entries.map(url => new URL(prefix + 'start#' + startKey, url).href)
 }
