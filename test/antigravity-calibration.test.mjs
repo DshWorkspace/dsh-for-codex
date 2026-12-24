@@ -5,7 +5,9 @@ import { dirname, basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import protobuf from 'protobufjs'
 import { antigravityRates, createAntigravityCalibration } from '../src/host/acp/antigravity-calibration.mjs'
-import { estimateAntigravityUsage } from '../src/client/native-acp/usage.js'
+import { readAntigravityHistory } from '../src/host/acp/antigravity-history.mjs'
+import { antigravityActivity } from '../src/host/acp/antigravity-usage.mjs'
+import { antigravityApiCost, estimateAntigravityUsage } from '../src/client/native-acp/usage.js'
 import { input, sessionId, step, terminal } from './support/acp-history.mjs'
 
 const start = Date.UTC(2026, 11, 20)
@@ -30,6 +32,23 @@ function call(model) {
 function near(actual, expected) {
   assert.ok(Math.abs(actual - expected) < 1e-10, `${actual} ≠ ${expected}`)
 }
+
+test('API 价格不依赖账户、校准或当前窗口。继承调用可以单独查看，分支只计新增，缺项标部分', () => {
+  const old = { ...call(neon), inherited: true }
+  const added = { ...call(helium), inherited: false }
+  const price = antigravityApiCost([old, added], true)
+  assert.equal(price.branch, true)
+  near(price.value, 1.5)
+  assert.deepEqual(antigravityApiCost([old]), { value: 3, inherited: true, partial: false, branch: false })
+  assert.equal(antigravityApiCost([old], true), undefined)
+  assert.equal(antigravityApiCost([{ ...added, inherited: null }], true), undefined)
+  for (const bad of [call('unknown'), { ...call(helium), compaction: {} }, { ...call(opus), usage: {} }]) {
+    const part = antigravityApiCost([call(helium), call(opus), bad], true)
+    near(part.value, 5.5)
+    assert.ok(part.partial)
+    assert.equal(antigravityApiCost([bad]), undefined)
+  }
+})
 
 test('同池旧样本按官方价格合并，组序变化和首次使用其他模型不影响换算', () => {
   const moved = [{ ...third, key: '0:3p-weekly' }, { ...weekly, key: '1:gemini-weekly' }, short]
@@ -92,7 +111,7 @@ test('持续同向偏离从第一个异常段重新校准，单次或反向偏�
   }
 })
 
-async function calibration(t) {
+async function calibration(t, current = false) {
   const f = await terminal(t)
   const home = f.transport.antigravityHome
   const config = { command: 'agy', args: ['acp', '--gemini_dir=' + dirname(home), '--app_data_dir=' + basename(home)] }
@@ -127,6 +146,7 @@ async function calibration(t) {
       { ...weekly, remaining }, { ...short, remaining: shortRemaining }, { ...third, remaining: other },
       { ...third, key: '1:3p-5h', minutes: 300, remaining: other },
     ] }
+    if (current) for (const window of snapshot.windows) window.resetsAt = start / 1000 - 120 + window.minutes * 60
     time += 60000
     const result = await source(snapshot)
     assert.deepEqual(await source(snapshot), result)
@@ -137,8 +157,87 @@ async function calibration(t) {
   const db = new DatabaseSync(join(home, 'agy-usage.sqlite3'), { readOnly: true })
   t.after(() => db.close())
   const records = () => db.prepare('SELECT data FROM samples ORDER BY time').all().map(row => JSON.parse(row.data))
-  return { connect, calibrate, config, write, read, records }
+  return { home, connect, calibrate, config, write, read, records }
 }
+
+test('重开分支后摘要丢失来源，步骤库的末级分叉点仍排除继承计价和窗口分母', async t => {
+  const { home, write, connect } = await calibration(t)
+  await write([neon, neon, helium])
+  using steps = new DatabaseSync(join(home, 'conversations', sessionId + '.db'))
+  steps.exec('CREATE TABLE parent_references(idx INTEGER PRIMARY KEY, data BLOB)')
+  for (const i of [1, 2]) {
+    steps.prepare('INSERT INTO parent_references VALUES (?, ?)').run(i,
+      protobuf.Writer.create().uint32(16).uint32(i).uint32(50).string('parent' + i).finish())
+  }
+  const history = await readAntigravityHistory(home, sessionId)
+  const calls = antigravityActivity(history, history.log).calls[1]
+  assert.equal(history.forkedFromId, undefined)
+  assert.deepEqual(calls.map(c => c.inherited), [true, true, false])
+  const now = start + 60000
+  const rates = await connect()({ updatedAt: now, windows: [
+    { ...short, remaining: 99, resetsAt: start / 1000 + short.minutes * 60 },
+  ] })
+  // 只有末次 Helium 新增的 100 等价 Token 分摊 1 个百分点。
+  near(rates.find(r => r.model === helium).rate, 0.01)
+})
+
+test('首次读取按两个本机窗口暂估，计入其他会话并分池，跨起点采用完成时间，不保存暂估', async t => {
+  const { write, connect, records } = await calibration(t)
+  await write([helium, neon])
+  await write([helium], 'other')
+  await write([opus], 'claude')
+  const source = connect()
+  const now = start + 60000
+  const snapshot = { updatedAt: now, windows: [
+    { ...weekly, remaining: 80, resetsAt: start / 1000 + weekly.minutes * 60 },
+    { ...short, remaining: 90, resetsAt: start / 1000 + 31 + short.minutes * 60 },
+    { ...third, remaining: 60, resetsAt: start / 1000 + third.minutes * 60 },
+  ] }
+  t.mock.timers.enable({ apis: ['Date'], now })
+  const rates = await source(snapshot)
+  const usage = { uncachedInputTokens: 50, cacheReadTokens: 200, outputTokens: 8 }
+  const first = { model: helium, time: start + 30000, completedAt: start + 31000, usage }
+  const estimate = (...calls) => estimateAntigravityUsage(calls, { ...snapshot, rates })
+  const both = estimate(first)
+  assert.equal(both.length, 2)
+  assert.ok(both.every(r => r.provisional))
+  near(both[0].value, 2.5)
+  near(both[1].value, 5)
+  near(estimate({ ...first, model: opus })[0].value, 40)
+  assert.deepEqual(estimate({ ...first, completedAt: start + 30001 }).map(r => r.minutes), [weekly.minutes])
+  assert.deepEqual(estimate({ ...first, completedAt: now + 1 }), [])
+  assert.deepEqual(estimate({ ...first, completedAt: start - 1 }), [])
+  assert.deepEqual(estimate({ ...first, inherited: true }), [])
+  assert.deepEqual(estimate(first, { ...first, model: opus }), [])
+  const subset = estimate(first, { ...first, compaction: {} }, { ...first, completedAt: start - 1 })
+  assert.equal(subset.length, 2)
+  assert.ok(subset.every(r => r.provisional && r.partial))
+  near(subset[0].value, 2.5)
+  near(subset[1].value, 5)
+  assert.deepEqual(records(), [])
+  assert.deepEqual(await source({ updatedAt: now + 1, windows: [{ ...weekly, remaining: 50, resetsAt: null }] }), [])
+})
+
+test('周额度通过验证后接替本窗较早的暂估，短窗独立保留暂估，重启不丢校准', async t => {
+  const { write, read, connect, calibrate, records } = await calibration(t, true)
+  t.mock.timers.enable({ apis: ['Date'], now: start + 1200000 })
+  const first = { ...call(helium), time: start - 1000, usage: { uncachedInputTokens: 100, cacheReadTokens: 0, outputTokens: 0 } }
+  for (let i = 1; i <= 8; i++) {
+    await write([helium])
+    await read(100 - i, 100, calibrate, 90)
+    const rates = await read(100 - i, 100, calibrate, 90)
+    const estimates = estimateAntigravityUsage([first], { rates, windows })
+    assert.equal(estimates.length, 2)
+    assert.equal(estimates[0].provisional, true)
+    assert.equal(Boolean(estimates[1].provisional), i < 8)
+    if (i === 8) near(estimates[1].value, 1)
+  }
+  // 短窗只在首轮从 100 降至 90，后续的暂估不能算成新样本。
+  assert.equal(records().filter(r => r.key === 'gemini-weekly').length, 8)
+  assert.equal(records().filter(r => r.key === 'gemini-5h').length, 1)
+  const after = await read(92, 100, connect(), 90)
+  assert.equal(after.find(r => r.model === helium && r.minutes === weekly.minutes).provisional, undefined)
+})
 
 test('真实步骤同一会话切换模型按价格合计，重复读数不重计，重启恢复且隔离来源', async t => {
   const { write, read, records, connect, calibrate, config } = await calibration(t)

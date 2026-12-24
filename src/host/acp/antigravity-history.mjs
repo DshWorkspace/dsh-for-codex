@@ -319,15 +319,18 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
   if (!next?.stepCount) return next
   const measurements = antigravityTimings(home, sessionId, next.measurements)
   const summary = sessionSummary(home, sessionId)
-  const raw = !parent && !summary?.parent_conversation_id && decodeAntigravitySummary(summary)
-  const forkedFromId = raw?.forkedFromId && !raw.metadata?.battleFork && raw.forkedFromId !== sessionId
-    ? raw.forkedFromId : undefined
+  const root = !parent && !summary?.parent_conversation_id
+  const raw = root && decodeAntigravitySummary(summary)
+  const ordinary = root && !raw?.metadata?.battleFork && raw?.forkedFromId !== sessionId
+  const forkedFromId = ordinary && raw?.forkedFromId || undefined
   const stopped = parent && summary?.killed
   const idle = idleSummary(summary, next.stepCount)
   const inactive = antigravityInactiveTasks(home, sessionId, next.jobs, idle)
   let parents
-  if (forkedFromId) parents = antigravityParentSteps(home, sessionId)
-  const forkedThrough = parents?.get(forkedFromId)
+  // 官方 Web UI 重写摘要时可能清掉来源 ID。步骤库按祖先顺序保留分叉点，末项仍能界定
+  // 继承用量。只恢复计量边界，不补写导航来源；有明确来源时必须按 ID 核对。
+  if (ordinary && measurements?.size) parents = antigravityParentSteps(home, sessionId)
+  const forkedThrough = forkedFromId ? parents?.get(forkedFromId) : parents && Array.from(parents.values()).at(-1)
   // 子智能体既可能主动发消息，也可能由服务代发 idle 通知。普通消息还须有同一父会话的空闲记录。
   let jobs = next.jobs
   for (const job of jobs.values()) {

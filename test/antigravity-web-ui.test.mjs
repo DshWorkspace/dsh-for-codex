@@ -64,13 +64,24 @@ test('agy 轮尾摘要与原生会话底栏使用实际计量，简洁模式隐�
   quota.rates = [{ model: 'test', key: 'g', minutes: 10080, since: 10, rate: 0.001 }]
   assert.match(replyReadings(stats, calls, { t, chat, label, quota }).readings[0], /周额度 ≈0.234%/)
   const store = value => ({ subscribe: () => () => {}, getSnapshot: () => value })
-  const render = mode => renderToStaticMarkup(createElement(WebUsage, {
-    visit: { source: { accountQuota: { store: store(null) } } }, performance: store(mode), t, chat, label,
+  const render = (mode, current = null) => renderToStaticMarkup(createElement(WebUsage, {
+    visit: { source: { accountQuota: { name: 'agy', store: store(current) } } }, performance: store(mode), t, chat, label,
+    quotaText: key => key === 'dateLocale' ? 'zh-CN' : key,
     useProjection: (key, select = value => value) => select(data[key]),
   }))
   assert.match(render('detailed'), /2 轮 · 1 次调用.*10 tok\/s.*140 tok.*缓存命中 70%.*调用明细/)
   assert.match(render('compact'), /10 tok\/s.*缓存命中 70%/)
   assert.doesNotMatch(render('compact'), /调用明细|140 tok|1 次调用/)
+  calls.get('1')[0].model = 'gemini-helium-high'
+  assert.match(replyReadings(stats, calls, { t, chat, label }).readings[0], /API \$0\.0004/)
+  assert.match(render('detailed'), /API \$0\.0004/)
+  const rate = { ...quota.rates[0], model: 'gemini-helium-high', provisional: true, until: 50 }
+  const provisional = { ...quota, rates: [rate] }
+  assert.match(replyReadings(stats, calls, { t, chat, label, quota: provisional }).readings[0], /API \$0\.0004.*暂估.*0\.234%/)
+  assert.match(render('detailed', provisional), /API \$0\.0004.*暂估.*0\.234%/)
+  rate.provisional = false
+  assert.match(render('detailed', provisional), /API \$0\.0004.*周额度 ≈0\.234%/)
+  assert.doesNotMatch(render('detailed', provisional), /暂估/)
 })
 
 test('本机 agy 网页就绪前隐藏 iframe，显示来源图标和本地化加载提示', async () => {

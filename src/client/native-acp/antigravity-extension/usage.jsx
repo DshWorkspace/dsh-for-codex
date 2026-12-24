@@ -12,20 +12,33 @@ import { EfficiencyPill, Heading, UsageLink, UsagePages } from '../../native-dsh
 import { turnRate } from '../../native-dsh/rollout-projection.js'
 import { AccountQuota } from '../../native-dsh/account-quota.jsx'
 import { formatWeekly as formatEstimate } from '../../native-chat/weekly-usage.js'
-import { estimateAntigravityUsage } from '../usage.js'
+import { antigravityApiCost, estimateAntigravityUsage } from '../usage.js'
 import { weeklyMinutes } from '../../../shared/account-quota.js'
 
 export const usageLabels = {
   zh: { session: '会话用量', details: '调用明细', estimated: '预计消耗', short: '5 小时额度', branch: '本分支新增', inherited: '继承的历史',
+    api: 'API 计价', unpriced: '无法核对价格或新增用量', subtotal: '部分', provisional: '暂估', shortEstimate: '5 小时暂估', weekEstimate: '周暂估',
+    provisionalHelp: '按当前窗口已用额度和本机记录的成本占比暂估。其他设备、缺失日志或余量延迟会影响结果。',
+    noQuota: '暂无有效余量', noWindow: '无可用的窗口记录或校准比例', apiHelp: '按 API 标准价折算，仅供参考。',
     duration: '用时', first: '首 Token 延迟', partial: '合计只覆盖有用量记录的轮次。' },
   en: { session: 'Session usage', details: 'Call details', estimated: 'Estimated usage', short: '5-hour quota', branch: 'Added in this fork',
+    api: 'API cost', unpriced: 'Unverified cost or new usage', subtotal: 'Partial', provisional: 'Provisional', shortEstimate: '5h provisional', weekEstimate: 'Weekly provisional',
+    provisionalHelp: 'Based on current quota used and the share of recorded local costs. Other devices, missing logs or delayed readings may affect the estimate.',
+    noQuota: 'No current quota', noWindow: 'No matching window or calibrated rate', apiHelp: 'Based on standard API prices for reference.',
     inherited: 'Inherited history', duration: 'Time', first: 'Time to first token', partial: 'Only turns with usage records are included.' },
 }
 
-function Details({ usage, durationMs, ttftMs, call, calls, quota, t, chat, label }) {
+function priceText(price, partial, t) {
+  const amount = price.value > 0 && price.value < 0.0001 ? '<$0.0001' : '$' + price.value.toFixed(4)
+  return [price.inherited ? t('inherited') : price.branch && t('branch'),
+    (price.partial || partial) && t('subtotal'), 'API ' + amount].filter(Boolean).join(' · ')
+}
+
+function Details({ usage, durationMs, ttftMs, call, calls, quota, t, chat, label, session, partial }) {
   const count = n => formatExactTokens(n, chat)
   const hit = usage?.cacheReadTokens != null && formatCacheHitPercent(usage.cacheReadTokens, usage.totalTokens - usage.outputTokens, 1)
-  const estimates = estimateAntigravityUsage(calls, quota)
+  const price = antigravityApiCost(calls, session)
+  const estimates = estimateAntigravityUsage(calls, quota, partial)
   const speed = !call ? turnRate(usage?.outputTokens, durationMs) : undefined
   return <dl className={dialog.details}>
     {call?.model && <><dt>{label('model')}</dt><dd className={dialog.route}>{call.model}</dd></>}
@@ -44,10 +57,16 @@ function Details({ usage, durationMs, ttftMs, call, calls, quota, t, chat, label
     {ttftMs != null && <><dt>{t('first')}</dt><dd>{formatMs(ttftMs)}</dd></>}
     {speed != null && <><dt>{label('speed')}</dt><dd>{chat('message.tokensPerSecond', { tps: formatTokensPerSecond(speed) })}</dd></>}
     {call && <><dt>{label('requests')}</dt><dd>{call.toolCount ?? 0}</dd></>}
-    {estimates.map(({ key, group, minutes, value, branch }) => <Fragment key={key}>
-      <dt>{t('estimated')} · {minutes === weeklyMinutes ? label('weekly') : t('short')}</dt>
-      <dd>{branch && t('branch') + ' · '}{group} {formatEstimate(value)}</dd>
+    <dt title={t('apiHelp')}>{t('api')}</dt>
+    <dd>{price ? priceText(price, partial, t) : t('unpriced')}</dd>
+    {estimates.map(({ key, group, minutes, value, provisional, partial: incomplete }) => <Fragment key={key}>
+      <dt>{t(provisional ? 'provisional' : 'estimated')} · {minutes === weeklyMinutes ? label('weekly') : t('short')}</dt>
+      <dd>{incomplete && t('subtotal') + ' · '}{group} {formatEstimate(value)}</dd>
     </Fragment>)}
+    {price && !price.inherited && !estimates.length && <>
+      <dt>{t('estimated')}</dt><dd>{t(quota?.windows?.length && !quota.staleUntil ? 'noWindow' : 'noQuota')}</dd>
+    </>}
+    {estimates.some(row => row.provisional) && <><dt>{t('provisional')}</dt><dd>{t('provisionalHelp')}</dd></>}
   </dl>
 }
 
@@ -93,7 +112,7 @@ function UsageReport({ stats, calls, usage, selected, copy }) {
     {stats.partial && <p>{t('partial')}</p>}
     <Details {...copy} usage={usage} durationMs={stats.timedTurns ? stats.durationMs : undefined}
       ttftMs={stats.ttftTurns ? stats.ttftMs / stats.ttftTurns : undefined}
-      calls={!stats.partial && Array.from(calls.values()).flat()} />
+      calls={Array.from(calls.values()).flat()} session partial={stats.partial} />
   </>
 }
 
@@ -154,9 +173,17 @@ function TurnPanel({ anchor, title, close, children }) {
   </div>, document.body)
 }
 
-function estimateText(calls, { quota, t, label }) {
-  return estimateAntigravityUsage(calls, quota).map(({ minutes, value, branch }) =>
-    (branch ? t('branch') + ' · ' : '') + (minutes === weeklyMinutes ? label('weekly') : t('short')) + ' ' + formatEstimate(value))
+// 先独立计价。两个窗口可能分别处于暂估和已校准状态，标记跟随各自的读数。
+function estimateText(calls, { quota, t, label }, session = false, partial = false) {
+  const price = antigravityApiCost(calls, session)
+  const parts = price ? [priceText(price, partial, t)] : []
+  for (const { minutes, value, provisional } of estimateAntigravityUsage(calls, quota, partial)) {
+    const weekly = minutes === weeklyMinutes
+    const name = provisional ? t(weekly ? 'weekEstimate' : 'shortEstimate')
+      : weekly ? label('weekly') : t('short')
+    parts.push(name + ' ' + formatEstimate(value))
+  }
+  return parts.join(' · ')
 }
 
 // 只把当前会话的轮尾可见文字送进 iframe。逐次明细、工作目录和账户快照始终留在父页面。
@@ -171,7 +198,8 @@ export function replyReadings(stats, calls, copy) {
       parts.push(chat('message.turnUsage.consumed', { total }))
     }
     if (turn.durationMs != null) parts.push(formatDuration(turn.durationMs, chat))
-    parts.push(...estimateText(calls.get(id), copy))
+    const estimate = estimateText(calls.get(id), copy)
+    if (estimate) parts.push(estimate)
     steps.push(turn.replyStep)
     readings.push(parts.join(' · '))
   }
@@ -193,12 +221,8 @@ export function WebUsage({ visit, dock, useProjection, performance, t, chat, lab
   const turnTitle = chat('message.turnUsage.title')
   const items = useMemo(() => detailed && stats && calls ? replyReadings(stats, calls, copy)
     : { steps: [], readings: [] }, [detailed, stats, calls, copy])
-  const estimate = useMemo(() => detailed && !stats?.partial && calls && quota?.rates?.length
-    ? estimateText(Array.from(calls.values()).flat(), copy).join(' · ') : '', [detailed, stats, calls, copy])
-  function usageText(key, values) {
-    const text = chat(key, values)
-    return estimate && (key === 'stats.cacheHit' || key === 'stats.dialog.usageTitle') ? text + ' · ' + estimate : text
-  }
+  const estimate = useMemo(() => detailed && calls
+    ? estimateText(Array.from(calls.values()).flat(), copy, true, stats?.partial) : '', [detailed, stats, calls, copy])
   const selected = panel && detailed && stats && Array.from(stats.byTurn).find(([, v]) => v.replyStep === panel.step)?.[0]
   useLayoutEffect(() => () => visit.usage.set(null), [visit])
   useLayoutEffect(() => {
@@ -224,8 +248,8 @@ export function WebUsage({ visit, dock, useProjection, performance, t, chat, lab
     {stats && <Fragment key={generation}>
       {/* Web UI 不挂载 DSH 聊天树。只使用完整统计投影，无页面内聊天节点可供回退。 */}
       <SessionActivity Native={ActivityPill} {...common} useChat={() => []} t={chat} />
-      <SessionUsage Native={UsagePill} {...common} t={usageText} />
-      {detailed && calls?.size > 0 && <EfficiencyPill title={t('session')} text={t('details')} icon={<IconInspectOutlineRegular />}>
+      <SessionUsage Native={UsagePill} {...common} t={chat} />
+      {detailed && calls?.size > 0 && <EfficiencyPill title={t('session')} text={estimate || t('details')} icon={<IconInspectOutlineRegular />}>
         <UsageReport {...{ stats, calls, usage, copy }} />
       </EfficiencyPill>}
     </Fragment>}

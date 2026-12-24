@@ -54,7 +54,8 @@ export function antigravityActivity(history, log) {
       answer = tool = 0
     }
     const call = { step: row.step, time: row.time, usage: row.usage, ...row.timing }
-    if (history.forkedFromId) call.inherited = history.forkedThrough == null ? null : row.step <= history.forkedThrough
+    if (history.forkedThrough != null) call.inherited = row.step <= history.forkedThrough
+    else if (history.forkedFromId) call.inherited = null
     if (!row.compaction && typeof row.model === 'string' && row.model) call.model = row.model
     if (row.compaction) call.compaction = true
     if (typeof row.answer === 'string' && row.answer) {

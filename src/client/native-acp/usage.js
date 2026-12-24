@@ -1,27 +1,63 @@
 import { updateCodexStats } from '../native-dsh/rollout-projection.js'
 import { acpTurnEnded } from '../../shared/acp-history.js'
 import { equivalentTokens } from '../../shared/equivalent-tokens.js'
+import { antigravityCost, antigravityPrices } from '../../shared/antigravity-pricing.js'
 import { fiveHourMinutes, weeklyMinutes, liveQuotaWindows } from '../../shared/account-quota.js'
 
-/** 估算只合计同一额度池的新增调用。没有足够历史或分叉边界不明时保留原生 Token。 */
-export function estimateAntigravityUsage(calls, quota) {
+/** API 标价只取原生调用。继承轮次单独查看时仍显示价格，但不能再算入分支合计。 */
+export function antigravityApiCost(calls, session = false) {
+  if (!calls?.length) return
+  const inherited = calls.every(call => call.inherited === true)
+  let value = 0, priced = 0, partial = false, branch = false
+  for (const call of calls) {
+    if (typeof call.inherited === 'boolean') branch = true
+    if (call.inherited && (session || !inherited)) continue
+    const cost = call.usage?.cacheReadTokens != null && !call.compaction
+      ? antigravityCost(call.model, call.time, equivalentTokens(call.usage)) : undefined
+    if (session && call.inherited === null) return
+    if (cost == null) {
+      partial = true
+      continue
+    }
+    value += cost
+    priced++
+  }
+  if (priced) return { value, partial, inherited, branch: branch && !inherited }
+}
+
+/** 正式估算要求合计可核对。暂估只分摊同池本窗有定价的新增调用，缺项注明范围。 */
+export function estimateAntigravityUsage(calls, quota, partial = false) {
   if (!calls?.length || !quota?.rates?.length || quota.staleUntil) return []
   const windows = liveQuotaWindows(quota.windows, Date.now())
   const estimates = []
   for (const minutes of [fiveHourMinutes, weeklyMinutes]) {
-    let total
+    let total, incomplete = partial
     for (const call of calls) {
       if (call.inherited) continue
-      const rate = quota.rates.find(row => row.minutes === minutes && row.model === call.model && call.time >= row.since)
-      const window = rate && windows.find(w => w.minutes === minutes && w.key === rate.key)
-      if (!window || call.inherited === null || call.usage?.cacheReadTokens == null || total && total.key !== rate.key) {
+      if (call.inherited === null) return []
+      const rate = quota.rates.find(row => row.minutes === minutes && row.model === call.model)
+      // 另一池可能没有本机分母，不能把它误作未知模型并报出单池合计。
+      if (!rate && antigravityPrices.has(call.model)) {
         total = undefined
         break
       }
-      total ??= { key: rate.key, minutes, group: window.group, value: 0, branch: call.inherited === false }
+      const at = call.completedAt ?? call.time
+      // 暂估的分子和分母必须在同一个余额快照内，不能把窗口外历史和刚到的回复一起除。
+      if (call.compaction || call.usage?.cacheReadTokens == null || !rate
+        || !(at >= rate.since) || rate.provisional && !(at <= rate.until)) {
+        incomplete = true
+        continue
+      }
+      const window = windows.find(w => w.minutes === minutes && w.key === rate.key)
+      if (!window || total && total.key !== rate.key) {
+        total = undefined
+        break
+      }
+      total ??= { key: rate.key, minutes, group: window.group, value: 0, branch: call.inherited === false,
+        ...(rate.provisional && { provisional: true, partial: rate.partial }) }
       total.value += equivalentTokens(call.usage) * rate.rate
     }
-    if (total) estimates.push(total)
+    if (total && (!incomplete || total.provisional)) estimates.push(incomplete ? { ...total, partial: true } : total)
   }
   return estimates
 }
@@ -85,7 +121,7 @@ function projectCalls(agyCalls, entries) {
       const inputDelta = input != null && previous != null ? input - previous : undefined
       previous = row.compaction ? undefined : input
       return { index, time: row.time, usage, inputDelta, messageId: messages.get(row.messagePosition),
-        step: row.step, callMs: row.callMs, toolCount: row.toolCount, inherited: row.inherited,
+        step: row.step, completedAt: row.completedAt, callMs: row.callMs, toolCount: row.toolCount, inherited: row.inherited,
         ...(!row.tools?.length && row.messagePosition != null && replies.get(id) === row.messagePosition && { finalReply: true }),
         ...(row.model && { model: row.model }),
         tools: row.tools?.map(key => ({ id: 'acp:' + id + ':' + key })), ...(row.compaction && { compaction: {} }) }
