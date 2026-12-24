@@ -104,7 +104,7 @@ export function installWorkspaceLinks(ctx, ownsSession = () => true) {
         }
       },
       component: function ChatWithHistory({ historySession, ...props }) {
-        const occurrence = useHistoryViewport(historySession)
+        const occurrence = useHistoryViewport(historySession, props.chatScroll)
         if (!historySession) return <Native {...props} />
         return <div {...occurrence} style={{ display: 'contents' }} data-codex-history-view="">
           <Native {...props} />

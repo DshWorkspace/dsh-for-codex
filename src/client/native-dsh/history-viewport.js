@@ -24,10 +24,39 @@ function readingAnchor(scope, column, viewport) {
   }
 }
 
+function historyColumn(scope) {
+  const column = scope?.querySelector('[data-chat-flow]')
+  if (column?.closest(occurrence) === scope) return column
+}
+
+/** 分组可能重新挂载同一行。只在当前聊天列内按原生锚点补偿剩余位移。 */
+function alignHistoryAnchor(scope, column, { anchorKey, anchorTop }, row) {
+  if (!column.isConnected) return
+  const current = row && column.contains(row) && !row.closest('[hidden]') ? row : column.querySelector(
+    `[${anchorAttribute}="${column.ownerDocument.defaultView.CSS.escape(anchorKey)}"]${visible}`,
+  )
+  if (current?.closest(occurrence) !== scope) return
+  const scroller = scope.closest('[data-conversation-scroll]') ?? column.parentElement
+  const delta = current.getBoundingClientRect().top - scroller.getBoundingClientRect().top - anchorTop
+  // 浏览器已经做过滚动锚定时，两次测量的差值为零。
+  if (Math.abs(delta) > 0.5) scroller.scrollTop += delta
+}
+
+/** ChatView 先恢复缓存会话，外层宽度控件随后才应用实际列宽。等本次同步布局完成后校正一次。 */
+export function restoreHistoryPosition(scope, chatScroll, signal) {
+  const position = chatScroll.read()
+  if (!position) return
+  queueMicrotask(() => {
+    if (signal.aborted || chatScroll.read() !== position) return
+    const column = historyColumn(scope)
+    if (column) alignHistoryAnchor(scope, column, position)
+  })
+}
+
 /** 记录这一批发布前的原生聊天位置，在同一次布局中补偿旧内容的位移。 */
 export function preserveHistoryPrepend(scope, publish, { manual = false } = {}) {
-  const column = scope?.querySelector('[data-chat-flow]')
-  if (!column || column.closest(occurrence) !== scope) return publish()
+  const column = historyColumn(scope)
+  if (!column) return publish()
   const tail = column.closest('[data-chat-following-tail]')
   if (!manual && tail?.closest(occurrence) === scope) return publish()
   const scroller = scope.closest('[data-conversation-scroll]') ?? column.parentElement
@@ -37,27 +66,19 @@ export function preserveHistoryPrepend(scope, publish, { manual = false } = {}) 
   const key = row?.dataset.chatAnchorKey
   if (!key) return publish()
 
-  const before = row.getBoundingClientRect().top - viewport.top
+  const anchorTop = row.getBoundingClientRect().top - viewport.top
   const result = flushSync(publish)
-  if (!column.isConnected) return result
-  // 原生分组可能重新挂载同一个节点。按稳定的锚点身份恢复，不跟随已经失效的 DOM 引用。
-  const current = column.contains(row) && !row.closest('[hidden]') ? row : column.querySelector(
-    `[${anchorAttribute}="${column.ownerDocument.defaultView.CSS.escape(key)}"]${visible}`,
-  )
-  if (current?.closest(occurrence) === scope) {
-    const delta = current.getBoundingClientRect().top - scroller.getBoundingClientRect().top - before
-    // 浏览器已经做过滚动锚定时，两次测量的差值为零。
-    if (Math.abs(delta) > 0.5) scroller.scrollTop += delta
-  }
+  alignHistoryAnchor(scope, column, { anchorKey: key, anchorTop }, row)
   return result
 }
 
-/** 仅桥接原生历史按钮和后台提交。原生 ChatView 继续渲染会话并处理主动跳转。 */
-export function useHistoryViewport(session) {
+/** 原生 ChatView 持有阅读位置并处理主动跳转，插件只补偿布局和历史发布引起的位移。 */
+export function useHistoryViewport(session, chatScroll) {
   const scope = useRef(null)
   useLayoutEffect(() => {
     if (!session) return
     const listeners = new AbortController()
+    restoreHistoryPosition(scope.current, chatScroll, listeners.signal)
     let busyUntil = 0
     const input = () => { busyUntil = performance.now() + 150 }
     // 输入栏和侧栏不在聊天列内。只观察实际用户输入，避免自动滚动和锚点补偿反复延后补页。

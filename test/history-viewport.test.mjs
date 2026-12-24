@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { preserveHistoryPrepend } from '../src/client/native-dsh/history-viewport.js'
+import { preserveHistoryPrepend, restoreHistoryPosition } from '../src/client/native-dsh/history-viewport.js'
 import { afterHistoryPaint } from '../src/client/history-pages.js'
 
 test('历史预读在连续输入间隙恢复，持续滚动也不会饿死补页，离开后取消等待', async t => {
@@ -51,7 +51,8 @@ function viewport({ following = false, nested = false } = {}) {
     closest: selector => selector === '[data-codex-history-view]' ? scope : following ? { closest: () => scope } : null,
     contains: node => node === visible || node === embedded,
     getBoundingClientRect: () => bounds,
-    querySelector: () => visible,
+    querySelector: selector => selector.startsWith('[data-chat-anchor-key=') &&
+      !selector.startsWith(`[data-chat-anchor-key="${visible.dataset.chatAnchorKey}"]`) ? null : visible,
     ownerDocument: { elementsFromPoint: () => nested ? [embedded, visible] : [visible], documentElement: { clientWidth: 500, clientHeight: 500 },
       defaultView: { CSS: { escape: value => value } } },
   }
@@ -65,6 +66,35 @@ function viewport({ following = false, nested = false } = {}) {
   }
   return { scope, scroller, row }
 }
+
+test('切回会话后按最终列宽恢复原生消息在视口内的位置，只补偿浏览器尚未处理的位移', async () => {
+  const { scope, scroller, row } = viewport()
+  const current = row('reply', 123)
+  const position = { anchorKey: 'reply', anchorTop: -7, scrollTop: 100 }
+  restoreHistoryPosition(scope, { read: () => position }, new AbortController().signal)
+  // ChatView 已按初始宽度定位，随后同一轮布局应用正文宽度，上方少了两行。
+  current.position -= 48
+  scroller.scrollTop -= 12
+  await Promise.resolve()
+  assert.equal(current.getBoundingClientRect().top, 23)
+  assert.equal(scroller.scrollTop, 52)
+})
+
+test('切回会话后不覆盖新跳转、底部跟随或已释放的视图，也不借用其他消息', async () => {
+  for (const change of ['navigate', 'tail', 'unmount', 'missing']) {
+    const { scope, scroller, row } = viewport()
+    const view = new AbortController()
+    let position = change === 'tail' ? null : { anchorKey: 'reply', anchorTop: -7, scrollTop: 100 }
+    row('reply', 123)
+    restoreHistoryPosition(scope, { read: () => position }, view.signal)
+    if (change === 'navigate') position = { anchorKey: 'reply', anchorTop: -37, scrollTop: 130 }
+    if (change === 'unmount') view.abort()
+    row(change === 'missing' ? 'other' : 'reply', 75)
+    scroller.scrollTop = 130
+    await Promise.resolve()
+    assert.equal(scroller.scrollTop, 130, change)
+  }
+})
 
 test('each history prepend keeps the row currently being read in place', () => {
   const { scope, scroller, row } = viewport()
