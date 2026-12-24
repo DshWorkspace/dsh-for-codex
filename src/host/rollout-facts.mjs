@@ -5,7 +5,8 @@ import { permissionOf } from '../shared/permissions.js'
 import { planModeOf } from '../shared/plan-mode.js'
 import { goalCommandObjective } from '../shared/user-input.js'
 import { goalCompletion } from '../shared/goal-completion.js'
-import { openRollout } from './rollout-file.mjs'
+import { historyProjectionId } from '../shared/history-projection.js'
+import { findThreadRollouts, openRollout } from './rollout-file.mjs'
 import { recordResponseUsage, recordTokenUsage, recordTurnTiming } from './rollout-usage.mjs'
 import { completeModelExecution, recordCompaction, recordContextSize, recordModelOutput, recordModelUsage,
   recordOutputMeasurement } from './rollout-model-calls.mjs'
@@ -65,10 +66,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
   let forkedFromId
   let rebuildTurns = false
   let turns = []
-  let offset = 0
-  let lineStart = 0
-  let line = ''
-  let decoder = new StringDecoder('utf8')
+  let cursor
   let identity
   let generation = 0
   let settingsChanges = 0
@@ -139,10 +137,12 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
     if (fallback) return () => { if (turns.includes(turn)) update() }
   }
 
-  function consume(text, location) {
+  function parseRecord(text) {
     if (!/"(?:session_meta|task_started|turn_started|task_complete|turn_complete|turn_aborted|thread_rolled_back|thread_goal_(?:updated|cleared)|item_completed|user_message|plan_update|token_count|token_usage_record|thread_settings_applied|turn_context|response_item|compacted|context_compacted)"/.test(text)) return
-    let record
-    try { record = JSON.parse(text) } catch { return }
+    try { return JSON.parse(text) } catch { return }
+  }
+
+  function consume(record, location) {
     const value = record.payload
     if (record.type === 'token_usage_record') {
       const turn = turns.findLast(turn => turn.id === value?.turn_id)
@@ -494,6 +494,74 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
     pendingTurns.clear()
   }
 
+  function resetRollout() {
+    plans.clear()
+    weeklyReader = readRates && createWeeklyReader(attachWeight)
+    forkedFromId = undefined
+    settingsChanges = 0
+    ownedPermission = legacyPermission = undefined
+    savedPlanMode = undefined
+    recordedGoal = pendingGoalInput = undefined
+    followsOwner = false
+    permissionSequence = 0
+    forgetImages(turns)
+    turns = []
+    pendingTurns.clear()
+    pendingPlans.clear()
+    pendingToolCalls.clear()
+  }
+
+  function fileCursor() {
+    return { offset: 0, lineStart: 0, line: '', decoder: new StringDecoder('utf8') }
+  }
+
+  // history_base.thread_id 是旧日志 ID。多次回退时每段的截点只相对于该文件，
+  // 先重放更早的前缀，再消费本段。活动文件的增量游标和图片位置始终独立。
+  async function readPrefix(filePath, meta, files) {
+    if (files && meta?.id !== threadId) throw new Error('Codex 回退日志不属于当前会话。')
+    const base = meta?.history_base
+    if (!base || meta.id !== threadId || historyProjectionId({ path: filePath, id: threadId }) === threadId) return
+    const end = base.end_byte_offset
+    if (!Number.isSafeInteger(end) || end <= 0) return
+    try {
+      const paths = files ?? await findThreadRollouts(filePath, threadId, signal)
+      const path = paths.get(base.thread_id)
+      if (!path) return
+      paths.delete(base.thread_id)
+      const { file, read } = await openRollout(path, signal)
+      await using handle = file
+      const prefix = fileCursor()
+      await readRecords(path, read(0, end - 1), prefix, paths)
+      if (prefix.lineStart !== end || (prefix.nextOrdinal != null && base.end_ordinal_exclusive != null
+        && prefix.nextOrdinal !== base.end_ordinal_exclusive)) throw new Error('Codex 回退日志截点不符。')
+    } catch (error) {
+      if (files || signal.aborted) throw error
+      // 旧段损坏时丢弃未核实的前缀，当前文件仍可独立提供用量。
+      resetRollout()
+    }
+  }
+
+  async function readRecords(filePath, chunks, position, files) {
+    for await (const chunk of chunks) {
+      position.offset += chunk.length
+      // 只在新块里找换行。图片可能跨数百个块，反复切分已读前缀会产生平方级拷贝。
+      const lines = position.decoder.write(chunk).split('\n')
+      lines[0] = position.line + lines[0]
+      position.line = lines.pop()
+      for (const text of lines) {
+        const start = position.lineStart
+        position.lineStart += Buffer.byteLength(text) + 1
+        const record = parseRecord(text)
+        if (!start) await readPrefix(filePath, record?.type === 'session_meta' ? record.payload : undefined, files)
+        // 旧格式可能没有序号。已知序号时，不参与统计的完整行也占一个位置。
+        if (files && record?.ordinal != null) position.nextOrdinal = record.ordinal
+        if (position.nextOrdinal != null) position.nextOrdinal++
+        if (!record) continue
+        consume(record, images && { path: filePath, start, end: position.lineStart - 2 })
+      }
+    }
+  }
+
   async function scan(filePath, changesOnly) {
     signal.throwIfAborted()
     const { file, compressed, read } = await openRollout(filePath, signal)
@@ -502,42 +570,16 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
       signal.throwIfAborted()
       // 压缩文件没有可续读的 JSONL 偏移。只在版本变化时重新解压，未变化时仍能补发周额度系数。
       const current = compressed ? `${dev}:${ino}:${size}:${mtimeMs}` : `${dev}:${ino}`
-      const replaced = identity !== current || size < offset
+      const replaced = identity !== current || (!compressed && size < cursor.offset)
       if (replaced) {
         if (identity !== undefined) invalidateProjection()
         identity = current
         generation++
-        plans.clear()
-        weeklyReader = readRates && createWeeklyReader(attachWeight)
-        forkedFromId = undefined
-        settingsChanges = 0
-        ownedPermission = legacyPermission = undefined
-        savedPlanMode = undefined
-        recordedGoal = pendingGoalInput = undefined
-        followsOwner = false
-        permissionSequence = 0
-        forgetImages(turns)
-        turns = []
-        pendingPlans.clear()
-        pendingToolCalls.clear()
-        offset = lineStart = 0
-        line = ''
-        decoder = new StringDecoder('utf8')
+        resetRollout()
+        cursor = fileCursor()
       }
-      if (compressed ? replaced : size > offset) {
-        for await (const chunk of compressed ? read() : read(offset, size - 1)) {
-          if (!compressed) offset += chunk.length
-          // 只在新块里找换行。图片可能跨数百个块，反复切分已读前缀会产生平方级拷贝。
-          const lines = decoder.write(chunk).split('\n')
-          lines[0] = line + lines[0]
-          line = lines.pop()
-          // UTF-8 中文路径的字符数与字节数不同。半行保留到下一批才推进起点。
-          for (const text of lines) {
-            const end = lineStart + (images ? Buffer.byteLength(text) : 0)
-            consume(text, images && { path: filePath, start: lineStart, end: end - 1 })
-            if (images) lineStart = end + 1
-          }
-        }
+      if (compressed ? replaced : size > cursor.offset) {
+        await readRecords(filePath, compressed ? read() : read(cursor.offset, size - 1), cursor)
         weeklyReader?.estimatePending()
       }
       // 每种记录只标记自己影响的字段。上下文用量变动时无需遍历旧轮次或序列化其元数据。

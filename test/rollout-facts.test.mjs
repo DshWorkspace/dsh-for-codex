@@ -19,6 +19,86 @@ test('分叉来源只读当前线程的原生元数据，历史替换后撤回',
   assert.deepEqual(await facts.read({ changesOnly: true }), { forkedFromId: null })
 })
 
+test('分页回退按同一会话的日志边界保留用量，连续回退、续聊和重开不混入已删除轮次', async t => {
+  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'usage-revert-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const active = join(dir, 'sessions', '2026', '12', '25')
+  const archived = join(dir, 'archived_sessions')
+  await mkdir(active, { recursive: true })
+  await mkdir(archived)
+  const id = '019af000-0000-7000-8000-000000000001'
+  const second = '019af000-0000-7000-8000-000000000002'
+  const third = '019af000-0000-7000-8000-000000000003'
+  const original = join(archived, `rollout-2026-12-24T20-00-00-${id}.jsonl`)
+  const revised = join(active, `rollout-2026-12-25T01-00-00-${id}_${second}.jsonl`)
+  const current = join(active, `rollout-2026-12-25T02-00-00-${id}_${third}.jsonl`)
+  const row = (ordinal, type, payload) => JSON.stringify({ ordinal, type, payload }) + '\n'
+  const meta = (ordinal, thread_id, prefix) => row(ordinal, 'session_meta', { id, history_mode: 'paginated',
+    history_base: { thread_id, end_ordinal_exclusive: ordinal, end_byte_offset: Buffer.byteLength(prefix) } })
+  const tokens = n => ({ input_tokens: n, cached_input_tokens: 0, output_tokens: 0, total_tokens: n })
+  const round = (i, turn_id, amount, total) =>
+    row(i, 'event_msg', { type: 'task_started', turn_id })
+    + row(i + 1, 'response_item', { type: 'message', role: 'user', content: turn_id })
+    + row(i + 2, 'token_usage_record', { turn_id, response_id: turn_id, usage: tokens(amount),
+      turn_token_usage: tokens(amount), thread_token_usage: tokens(total) })
+    + row(i + 3, 'event_msg', { type: 'task_complete', turn_id, duration_ms: amount })
+  const kept = row(0, 'session_meta', { id, history_mode: 'paginated' }) + round(1, '保留', 30, 30)
+  await writeFile(original + '.zst', zstdCompressSync(kept + round(5, '撤销', 100, 130)))
+  const facts = createRolloutFacts(original, t.signal, id, undefined, true)
+  const before = await facts.read()
+  assert.equal(before.tokenUsage.totalTokens, 130)
+  const first = meta(5, id, kept)
+  await writeFile(revised, first)
+  const back = await facts.read({ path: revised, changesOnly: true })
+  assert.equal(back.tokenUsage?.totalTokens, 30)
+  assert.deepEqual(back.turnStats, { 撤销: null })
+  assert.equal(back.turnModelCalls.撤销, null)
+  assert.equal(back.turnModelCalls.保留[0].usage.uncachedInputTokens, 30)
+  const added = round(6, '续聊', 20, 50)
+  await appendFile(revised, added + round(10, '再撤销', 10, 60))
+  const next = await facts.read({ path: revised, changesOnly: true })
+  assert.deepEqual(Object.keys(next.turnStats), ['续聊', '再撤销'])
+  assert.equal(next.tokenUsage.totalTokens, 60)
+  await writeFile(current, meta(10, second, first + added) + round(11, '新消息', 7, 57))
+  const final = await facts.read({ path: current })
+  assert.deepEqual(Object.keys(final.turnStats), ['保留', '续聊', '新消息'])
+  assert.deepEqual(Object.values(final.turnStats).map(turn => turn.durationMs), [30, 20, 7])
+  assert.equal(final.tokenUsage.totalTokens, 57)
+  assert.equal(final.turnContexts.新消息.turn, 3)
+  assert.equal(await facts.read({ path: current }), null)
+  assert.deepEqual(await createRolloutFacts(current, t.signal, id, undefined, true).read(), final)
+})
+
+test('回退不读取分支父会话，旧段归属或截点不符时仍展示当前段', async t => {
+  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'usage-owner-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const id = '019af000-0000-7000-8000-000000000001'
+  const parent = '019af000-0000-7000-8000-000000000002'
+  const replacement = '019af000-0000-7000-8000-000000000003'
+  const file = name => join(dir, `rollout-2026-12-25T00-00-00-${name}.jsonl`)
+  const meta = (id, history_base) => JSON.stringify({ type: 'session_meta', payload: { id, history_base } }) + '\n'
+  const event = (ordinal, type, turn_id) => JSON.stringify({ ordinal, type: 'event_msg', payload: { type, turn_id, duration_ms: 100 } }) + '\n'
+  const previous = event(1, 'task_started', 'old') + event(2, 'task_complete', 'old')
+  const current = event(4, 'task_started', 'new') + event(5, 'task_complete', 'new')
+  const end = Buffer.byteLength(meta(id) + previous)
+  const read = async (thread_id, bytes = end) => {
+    const path = file(`${id}_${replacement}`)
+    await writeFile(path, meta(id, { thread_id, end_byte_offset: bytes, end_ordinal_exclusive: 3 }) + current)
+    const facts = await createRolloutFacts(path, t.signal, id).read()
+    assert.deepEqual(facts.turnStats, { new: { durationMs: 100 } })
+  }
+  await writeFile(file(parent), meta(parent) + previous)
+  await read(parent)
+  await read(id)
+  await writeFile(file(id), meta(parent) + previous)
+  await read(id)
+  await writeFile(file(id), meta(id) + previous)
+  await read(id, end + 1)
+  const deleted = event(3, 'task_started', 'deleted') + event(4, 'task_complete', 'deleted')
+  await appendFile(file(id), deleted)
+  await read(id, end + Buffer.byteLength(deleted))
+})
+
 test('超长图片行跨块和跨次读取时只提交完整行，字节位置包含多字节字符', async t => {
   const dir = await mkdtemp(join(process.cwd(), '.runtime', 'long-image-'))
   t.after(() => rm(dir, { recursive: true, force: true }))

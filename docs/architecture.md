@@ -552,7 +552,7 @@ Host 在 Profile 的 `compact-followups.json` 原子保存待发输入（含内�
 
 带正文的 `/plan` 复用模式切换的原生确认，确认和入队在同一线程提交顺序内完成。Codex 保存的 `plan` 条目沿用会话的消息锚点，以文档卡展示。右侧栏根据会话、轮次和条目 ID 读取同一份历史，下载使用原始 Markdown。
 
-DSH 的任务清单投影自原生 rollout 中已确认的 `update_plan` 调用。上下文占用来自同一原生记录的最近上下文 token 总量与模型窗口容量，在原生输入栏和 `/status` 中显示。实时连接复用已扫描的字节位置，追加记录只更新受影响的元数据字段。工作目录按轮次 ID 合并，SSE 只传新增、更正和移除的目录。回退时显式清除已删除轮次的补充记录，重连时重新读取当前 rollout。实时连接关闭时取消该连接的扫描。
+DSH 的任务清单投影自原生 rollout 中已确认的 `update_plan` 调用。上下文占用来自同一原生记录的最近上下文 token 总量与模型窗口容量，在原生输入栏和 `/status` 中显示。实时连接复用已扫描的字节位置，追加记录只更新受影响的元数据字段。工作目录按轮次 ID 合并，SSE 只传新增、更正和移除的目录。分页回退换文件或重连时，先按 `history_base` 重放同一会话保留的日志前缀，再读取当前 rollout，显式清除已删除轮次的补充记录。实时连接关闭时取消该连接的扫描。
 
 输入栏的 `contextBreakdown` 独立估算当前窗口的组成，沿用 DSH 的 `@deepseek-ai/dsh-token-meter/estimate`。从 `response_item` 读取系统和开发者指令、工具定义、消息及工具往返，跳过会话元数据和事件中的副本。每轮只继承分类计数，回退恢复上一轮的值。压缩时用 `compacted.replacement_history` 整体替换，按 Codex 的 `estimate_compaction_content_length` 口径将加密摘要折算为对话 Token。缺少分类依据时清除明细。三项不参与 `contextPressure` 和累计用量的计算。
 
