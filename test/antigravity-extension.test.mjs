@@ -471,29 +471,40 @@ test('本地存储禁止写入时提示失败，当前页仍可查看未确认�
   assert.equal(drafts.getSnapshot().review[0].text, '保留我')
 })
 
-test('用量通道只发送当前页面的轮尾步号，切换后拒绝迟到和未展示的步骤', async t => {
+test('用量通道限于当前轮尾摘要，换页后拒绝迟到、越界和未展示的步骤并按 iframe 定位', async t => {
   const { connectAntigravityExtension } = await import('../src/client/native-acp/antigravity-extension/channel.js')
   const opened = []
   let publish, port
-  const frame = { contentWindow: { postMessage(_, origin, [next]) { port = next; t.after(() => next.close()) } } }
-  const value = { id: 'first', steps: [0, 3], label: '本轮用量', open: step => opened.push(step), private: 'excluded' }
+  const frame = { contentWindow: { postMessage(_, origin, [next]) { port = next; t.after(() => next.close()) } },
+    getBoundingClientRect: () => ({ left: 300, top: 80, width: 800, height: 600 }) }
+  const value = { id: 'first', steps: [0, 3], readings: ['用量 12 tok', '用量 23 tok'], label: '本轮用量',
+    selected: 3, open: step => opened.push(step), private: 'excluded' }
   const usage = { getSnapshot: () => value, subscribe(fn) { publish = fn; return () => { publish = undefined } } }
   const bind = connectAntigravityExtension(frame, 'http://localhost:3190', { drafts: fixture()(), usage }, t.signal)
   bind('first')
-  assert.deepEqual((await once(port, 'message'))[0], { type: 'usage', label: value.label, steps: [0, 3] })
+  assert.deepEqual((await once(port, 'message'))[0], { type: 'usage', label: value.label, steps: [0, 3],
+    readings: value.readings, selected: 3 })
+  const rect = { left: 20, top: 100, right: 120, bottom: 130 }
   const old = port
   bind('second')
-  old.postMessage({ type: 'usage', step: 3 })
-  assert.deepEqual((await once(port, 'message'))[0].steps, [])
+  old.postMessage({ type: 'usage', step: 3, rect })
+  assert.deepEqual((await once(port, 'message'))[0], { type: 'usage', label: value.label, steps: [] })
   value.id = 'second'
   value.steps = [7]
+  value.readings = ['用量 20 tok']
+  value.selected = undefined
   publish()
   assert.deepEqual((await once(port, 'message'))[0].steps, [7])
   const called = Promise.withResolvers()
-  value.open = step => { opened.push(step); called.resolve() }
-  for (const step of [3, '7', 7]) port.postMessage({ type: 'usage', step })
+  value.open = (step, anchor) => { opened.push([step, anchor]) }
+  value.dismiss = () => called.resolve()
+  for (const bad of [undefined, { ...rect, left: NaN }, { ...rect, top: 700, bottom: 730 }]) {
+    port.postMessage({ type: 'usage', step: 7, rect: bad })
+  }
+  for (const step of [3, '7', 7]) port.postMessage({ type: 'usage', step, rect })
+  port.postMessage({ type: 'usage-dismiss' })
   await called.promise
-  assert.deepEqual(opened, [7])
+  assert.deepEqual(opened, [[7, { left: 320, top: 180, right: 420, bottom: 210 }]])
 })
 
 test('页面端口随会话解绑，旧窗口的编辑、回填和文件导航不影响新会话', async t => {

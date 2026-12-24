@@ -1,4 +1,4 @@
-import { Button, MenuSurface, Modal, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, MenuSurface, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import { fiveHourMinutes, weeklyMinutes, liveQuotaWindows, nextQuotaReset } from '../../shared/account-quota.js'
 import css from './account-quota.module.css'
@@ -7,14 +7,14 @@ const slot = 'conversation.input.right'
 const locale = 'codex.accountQuota'
 const lowQuota = 10
 const copy = {
-  zh: { close: '关闭', title: '{source} 账户额度', summary: '{source} 账户额度，剩余 {percent}%',
+  zh: { title: '{source} 账户额度', summary: '{source} 账户额度，剩余 {percent}%',
     splitSummary: '{source} 账户额度，5 小时剩余 {short}%，7 天剩余 {week}%',
     viewQuota: '查看 {source} 账户额度', lastUpdated: '额度暂未更新，上次读取于 {time}',
     remaining: '剩余 {percent}%', resetsAt: '{time} 重置', resetsIn: '{duration}后重置',
     shortDays: '{count} 天', shortHours: '{count} 小时', shortMinutes: '{count} 分钟',
     minutes: '{count} 分钟限额', hours: '{count} 小时限额',
     days: '{count} 天限额', weekly: '每周限额', primary: '主要限额', secondary: '次要限额', plan: '订阅限额', dateLocale: 'zh-CN' },
-  en: { close: 'Close', title: '{source} account limits', summary: '{source} usage, {percent}% left',
+  en: { title: '{source} account limits', summary: '{source} usage, {percent}% left',
     splitSummary: '{source} usage, {short}% left for 5 hours, {week}% left for 7 days',
     viewQuota: 'View {source} account limits', lastUpdated: 'Quota refresh pending. Last read at {time}',
     remaining: '{percent}% left', resetsAt: 'Resets {time}', resetsIn: 'Resets in {duration}',
@@ -95,8 +95,7 @@ function lowestRemaining(windows, minutes) {
   return values.length ? Math.min(...values) : undefined
 }
 
-export function AccountQuota({ source, t, header = false }) {
-  const [open, setOpen] = useState(false)
+export function AccountQuota({ source, t }) {
   const { store, name } = source
   const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
   const id = useId()
@@ -114,11 +113,6 @@ export function AccountQuota({ source, t, header = false }) {
     return () => clearTimeout(timer)
   }, [expiresAt, time])
   useEffect(() => {
-    if (open) {
-      void source.refresh?.()
-      const timer = setInterval(() => setTime(Date.now()), 30_000)
-      return () => clearInterval(timer)
-    }
     const element = panel.current
     if (!element) return
     let timer
@@ -136,7 +130,7 @@ export function AccountQuota({ source, t, header = false }) {
       element.removeEventListener('toggle', onToggle)
       clearInterval(timer)
     }
-  }, [available, source, open])
+  }, [available, source])
   if (!available) return null
   const anchorName = `--codex-account-quota-${id.replaceAll(':', '')}`
   const short = lowestRemaining(windows, fiveHourMinutes)
@@ -149,26 +143,22 @@ export function AccountQuota({ source, t, header = false }) {
   const summary = split ? t('splitSummary', { source: name, short: format(short), week: format(week) })
     : Number.isFinite(remaining) ? t('summary', { source: name, percent: format(remaining) })
       : t('viewQuota', { source: name })
-  const details = <>
-    {snapshot?.staleUntil && <div className={css.meta}>{t('lastUpdated', {
-      time: new Intl.DateTimeFormat(t('dateLocale'), { hour: 'numeric', minute: '2-digit' }).format(snapshot.updatedAt),
-    })}</div>}
-    <ul className={css.windows}>
-      {windows.map(window => <QuotaWindow key={window.key} window={window} now={now} t={t} format={format} />)}
-    </ul>
-  </>
-  // 标题栏上方没有输入区浮层所需的空间，改用 DSH 原生对话框承载相同的额度明细。
   return <>
-    <Tooltip label={summary} side={header ? 'bottom' : 'top'} delayMs={300} portal>
-      <Button className={css.trigger} size="sm" variant="ghost" aria-label={summary}
-        {...(header ? { onClick: () => setOpen(true) } : { popoverTarget: id, style: { anchorName } })}>
+    <Tooltip label={summary} side="top" delayMs={300} portal>
+      <Button className={css.trigger} size="sm" variant="ghost" popoverTarget={id} aria-label={summary} style={{ anchorName }}>
         <QuotaRing remaining={remaining} short={short} week={week} format={format} />
       </Button>
     </Tooltip>
-    {header ? <Modal open={open} title={title} closeLabel={t('close')} onClose={() => setOpen(false)}>{details}</Modal>
-      : <section ref={panel} id={id} popover="auto" aria-label={title} className={css.panel} style={{ positionAnchor: anchorName }}>
-        <MenuSurface className={css.content}>{details}</MenuSurface>
-      </section>}
+    <section ref={panel} id={id} popover="auto" aria-label={title} className={css.panel} style={{ positionAnchor: anchorName }}>
+      <MenuSurface className={css.content}>
+        {snapshot?.staleUntil && <div className={css.meta}>{t('lastUpdated', {
+          time: new Intl.DateTimeFormat(t('dateLocale'), { hour: 'numeric', minute: '2-digit' }).format(snapshot.updatedAt),
+        })}</div>}
+        <ul className={css.windows}>
+          {windows.map(window => <QuotaWindow key={window.key} window={window} now={now} t={t} format={format} />)}
+        </ul>
+      </MenuSurface>
+    </section>
   </>
 }
 

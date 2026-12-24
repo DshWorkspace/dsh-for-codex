@@ -1,10 +1,12 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { createPortal } from 'react-dom'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { sessionFileAddress } from '@deepseek-ai/dsh-util-workspace-path'
 import { WEB_BROWSER_SANDBOX } from '@deepseek-ai/dsh-client-ui-sidebar-browser/src/client/view/IframePresentation.ts'
 import browser from '@deepseek-ai/dsh-client-ui-sidebar-browser/src/client/view/Browser.module.css'
 import conversation from '@deepseek-ai/dsh-client-ui-conversation/src/client/skeleton/ConversationRoot.module.css'
+import input from '@deepseek-ai/dsh-client-ui-conversation/src/client/skeleton/InputBar.module.css'
 import { adaptSlot } from '../native-dsh/slot-adapter.js'
 import { SourceMark } from '../native-dsh/source-brand.jsx'
 import { createAntigravityDrafts } from './antigravity-extension/drafts.js'
@@ -173,6 +175,7 @@ function Main({ scope, combined, t, children }) {
   const activeId = info && !info.parentId ? sessionId : undefined
   const [blocked, setBlocked] = useState()
   const [panel, setPanel] = useState()
+  const [dock, setDock] = useState(null)
   const visit = panel?.visit
   const canPark = sessionId && source?.brand !== 'antigravity'
   if (visit?.id !== activeId || (panel && !activeId && !canPark)) {
@@ -194,8 +197,11 @@ function Main({ scope, combined, t, children }) {
   return <>
     {!visit && children}
     {panel && <div hidden={!visit} className={visit ? conversation.root : undefined} data-antigravity-session={visit?.id}>
-      {visit && <WebVisit.Provider value={visit}>{children}</WebVisit.Provider>}
+      {visit && <WebVisit.Provider value={{ visit, dock }}>{children}</WebVisit.Provider>}
       <HubFrame key={panel.source.id} {...{ scope, visit, t, discard }} busy={setBlocked} />
+      {visit && <div className={input.root}>
+        <div ref={setDock} className={input.dock} data-composer-dock="" />
+      </div>}
     </div>}
   </>
 }
@@ -236,14 +242,15 @@ export function installAntigravityWeb(ctx, combined, agents) {
     // 首发前 DSH 会隐藏标题栏的 utilities，只有角落插槽在空白会话仍然挂载。
     adaptSlot(scope, 'conversation.session.header.corner', () => true, (inject, Native) => ({
       inject, component: function DraftCorner(props) {
-        const visit = useContext(WebVisit)
+        const { visit, dock } = useContext(WebVisit) ?? {}
         // 官方页面没有 DSH 输入栏。仍从原生用量插槽取得同一个实时偏好。
         const performance = visit && scope.slots.entries('conversation.composer.dock')
           .find(entry => entry.options.id === 'usage')?.inject?.(props.sessionId)?.hooks?.performanceUsage
         return <>
           {visit && <DraftReview drafts={visit.drafts} t={t} />}
-          {performance && <WebUsage key={props.sessionId} useProjection={props.useProjection}
-            {...{ visit, performance, t, chat, label, quotaText }} />}
+          {/* 标题栏持有 DSH 会话投影，底栏随主面板常驻。只移动统计控件，保留原 iframe。 */}
+          {performance && dock && createPortal(<WebUsage key={props.sessionId} useProjection={props.useProjection}
+            {...{ visit, dock, performance, t, chat, label, quotaText }} />, dock)}
           <Native {...props} />
         </>
       },

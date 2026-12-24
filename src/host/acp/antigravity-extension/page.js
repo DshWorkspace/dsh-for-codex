@@ -37,8 +37,8 @@ if (parent !== window && address && address.origin === host && /^https?:$/.test(
         if (!usage && data.steps.length) {
           const module = await import('./usage.js').catch(() => undefined)
           if (!module || !active() || latestUsage !== data) return
-          usage ??= module.bindUsage(active, step => {
-            if (active()) port.postMessage({ type: 'usage', step })
+          usage ??= module.bindUsage(active, (step, rect) => {
+            if (active()) port.postMessage(step == null ? { type: 'usage-dismiss' } : { type: 'usage', step, rect })
           })
         }
         return usage?.update(data)

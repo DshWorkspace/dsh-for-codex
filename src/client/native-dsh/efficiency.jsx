@@ -131,7 +131,7 @@ function StatAnchor({ rootRef, anchorName }) {
 }
 
 // 和会话统计、Token 用量共用原生定位、关闭行为及卡片布局。只在打开后挂载内容。
-function EfficiencyPill({ turn, title, text, icon, children }) {
+export function EfficiencyPill({ turn, title, text, icon, children }) {
   const { open, setOpen, rootRef, panelRef, anchorName } = useStatDialog()
   return <span ref={rootRef} className={turn ? pill.root : dock.anchor}>
     <Tooltip label={title} side="top" portal delayMs={200} onlyWhenClipped disabled={open}>
@@ -152,7 +152,7 @@ function EfficiencyPill({ turn, title, text, icon, children }) {
 
 const textButton = link.path + ' ' + dialog.titleLabel
 
-function Heading({ icon, title, help, label, children }) {
+export function Heading({ icon, title, help, label, children }) {
   return <>
     <div className={dialog.title}>
       <span className={dialog.titleLabel}>
@@ -182,39 +182,48 @@ const batchSize = 10
 /** 摘要、分类和单次调用共用一张卡。按页取当前记录，补发或回退后不显示旧调用的值。 */
 function CallGroup({ group, rows, back, session, label, t, useProjection }) {
   const rates = useProjection('codexStats', stats => stats?.weeklyRates)
-  const [page, setPage] = useState(0)
-  const [selected, setSelected] = useState()
-  const start = Math.min(page, Math.floor((rows.length - 1) / batchSize)) * batchSize
-  const visible = rows.slice(start, start + batchSize)
-  const item = visible.find(row => row.turn === selected?.turn && row.call.index === selected.index)
   const name = ({ turn, call }) => (session ? label('turnId', { number: turn }) + ' · ' : '')
     + label('callId', { number: call.index + 1 }) + (call.compaction ? ' · ' + label('compaction') : '')
   const metric = group === 'single' ? 'thought' : group === 'polls' ? 'cached' : 'equivalent'
-  const showWeekly = visible.some(row => weeklyCall(row.call, rates) != null)
   function value(call) {
     if (metric === 'thought') return call.reasoningTokens
     if (!call.usage) return undefined
     return metric === 'cached' ? call.usage.cacheReadTokens : Math.round(equivalentTokens(call.usage))
   }
+  const showWeekly = visible => visible.some(row => weeklyCall(row.call, rates) != null)
+  return <UsagePages rows={rows} back={back} label={label} title={label(group)} name={name}
+    metric={visible => showWeekly(visible) ? label(metric) + ' · ' + label('weekly') : label(metric)}
+    value={(row, visible) => {
+      const tokens = value(row.call)
+      return <>{tokens == null ? label('unknown') : formatExactTokens(tokens, t)}
+        {showWeekly(visible) && ' · ' + (formatWeekly(weeklyCall(row.call, rates)) ?? '—')}</>
+    }}>
+    {row => <CallUsage call={row.call} label={label} t={t} useProjection={useProjection} />}
+  </UsagePages>
+}
+
+// 轮次和调用列表复用同一套 DSH 分页和返回操作。按原生位置保留选中行，数据刷新后重新取值。
+export function UsagePages({ rows, back, label, title, name, metric, value, children }) {
+  const [page, setPage] = useState(0)
+  const [selected, setSelected] = useState()
+  const start = Math.min(page, Math.floor((rows.length - 1) / batchSize)) * batchSize
+  const visible = rows.slice(start, start + batchSize)
+  const key = row => row.turn + '/' + (row.call?.step ?? row.call?.index ?? '')
+  const item = visible.find(row => key(row) === selected)
   return <>
     <Heading title={<button type="button" className={textButton} aria-label={label(item ? 'backToList' : 'back')}
       onClick={item ? () => setSelected(undefined) : back}>
-      <IconChevronLeftOutlineMedium />{item ? name(item) : label(group)}
+      <IconChevronLeftOutlineMedium />{item ? name(item) : title}
     </button>}>
-      {!item && (showWeekly ? label(metric) + ' · ' + label('weekly') : label(metric))}
+      {!item && metric(visible)}
     </Heading>
-    {item ? <CallUsage call={item.call} label={label} t={t} useProjection={useProjection} /> : <dl className={dialog.details}>
-      {visible.map(row => {
-        const tokens = value(row.call)
-        return <Fragment key={row.turn + '/' + row.call.index}>
-          <dt><button type="button" className={textButton}
-            onClick={() => setSelected({ turn: row.turn, index: row.call.index })}>
-            {name(row)}<IconChevronRightOutlineRegular />
-          </button></dt>
-          <dd>{tokens == null ? label('unknown') : formatExactTokens(tokens, t)}
-            {showWeekly && ' · ' + (formatWeekly(weeklyCall(row.call, rates)) ?? '—')}</dd>
-        </Fragment>
-      })}
+    {item ? children(item) : <dl className={dialog.details}>
+      {visible.map(row => <Fragment key={key(row)}>
+        <dt><button type="button" className={textButton} onClick={() => setSelected(key(row))}>
+          {name(row)}<IconChevronRightOutlineRegular />
+        </button></dt>
+        <dd>{value(row, visible)}</dd>
+      </Fragment>)}
       {rows.length > batchSize && <>
         <dt>
           <Button size="sm" disabled={!start} aria-label={label('previousPage')}
@@ -226,6 +235,12 @@ function CallGroup({ group, rows, back, session, label, t, useProjection }) {
       </>}
     </dl>}
   </>
+}
+
+export function UsageLink({ title, onClick, children }) {
+  return <button type="button" className={textButton} aria-label={title} onClick={onClick}>
+    {children}<IconChevronRightOutlineRegular />
+  </button>
 }
 
 function EfficiencyReport({ title, turnId, useProjection, label, t }) {
@@ -241,9 +256,7 @@ function EfficiencyReport({ title, turnId, useProjection, label, t }) {
 
   function drillDown(key, text) {
     if (!report[key].length) return text
-    return <button type="button" className={textButton} aria-label={label(key)} onClick={() => setGroup(key)}>
-      {text}<IconChevronRightOutlineRegular />
-    </button>
+    return <UsageLink title={label(key)} onClick={() => setGroup(key)}>{text}</UsageLink>
   }
   const help = [label('weights'), label('weeklyHelp'), label('note', { length: minimumRun, limit: reasoningLimit })].join('\n')
   return <>

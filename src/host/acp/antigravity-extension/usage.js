@@ -20,9 +20,11 @@ function replyStep(toolbar, active) {
   }
 }
 
-/** 官方操作行只负责发出打开请求。允许展示的原生步骤由当前 DSH 会话确认。 */
+/** 复用官方操作行的文字和按钮交互。跨域页面仅报告触发位置，统计浮卡由 DSH 持有。 */
 export function bindUsage(active, send) {
-  let steps, label, frame
+  let readings, label, frame, selected
+  const life = new AbortController()
+  const capture = { capture: true, signal: life.signal }
   const buttons = new Map()
   const selector = '[data-testid="cascade-system-message-toolbar"]'
   const observer = new MutationObserver(() => {
@@ -32,29 +34,51 @@ export function bindUsage(active, send) {
     frame = undefined
     if (!active()) return
     for (const [toolbar, button] of buttons) {
-      if (!button.isConnected || !steps.has(replyStep(toolbar, active))) {
+      if (!button.isConnected || !readings.has(replyStep(toolbar, active))) {
         button.remove()
         buttons.delete(toolbar)
       }
     }
+    let visible = false
     for (const toolbar of document.querySelectorAll(selector)) {
-      if (buttons.has(toolbar) || !steps.has(replyStep(toolbar, active))) continue
-      const row = toolbar.querySelector('button')?.parentElement
-      if (!row) continue
-      const button = document.createElement('button')
-      button.type = 'button'
-      button.className = toolbar.querySelector('[data-screenshot-volatile]')?.className ?? ''
-      button.textContent = label
-      button.setAttribute('aria-haspopup', 'dialog')
-      button.addEventListener('click', () => {
-        const step = replyStep(toolbar, active)
-        if (steps.has(step)) send(step)
-      })
-      buttons.set(toolbar, button)
-      row.append(button)
+      const step = replyStep(toolbar, active)
+      if (!readings.has(step)) continue
+      let button = buttons.get(toolbar)
+      if (!button) {
+        const row = toolbar.querySelector('button')?.parentElement
+        if (!row) continue
+        button = document.createElement('button')
+        button.type = 'button'
+        button.className = toolbar.querySelector('[data-screenshot-volatile]')?.className ?? ''
+        button.classList.add('cursor-pointer', 'hover:text-foreground')
+        button.setAttribute('aria-haspopup', 'dialog')
+        button.addEventListener('click', () => {
+          const current = replyStep(toolbar, active)
+          if (!readings.has(current)) return
+          const { left, right, top, bottom } = button.getBoundingClientRect()
+          send(current, { left, right, top, bottom })
+        })
+        buttons.set(toolbar, button)
+        row.append(button)
+      }
+      const text = readings.get(step)
+      if (button.textContent !== text) button.textContent = text
+      button.setAttribute('aria-label', label)
+      button.setAttribute('aria-description', text)
+      button.setAttribute('aria-expanded', String(selected === step))
+      visible ||= selected === step
     }
+    if (selected != null && !visible) send()
   }
-  function close() {
+  // iframe 内的点击和 Esc 不会冒泡到持有浮卡的父文档。
+  document.addEventListener('pointerdown', event => {
+    if (buttons.get(event.target.closest?.(selector)) !== event.target) send()
+  }, capture)
+  document.addEventListener('keydown', event => { if (event.key === 'Escape') send() }, capture)
+  const moved = () => { if (selected != null) send() }
+  document.addEventListener('scroll', moved, capture)
+  window.addEventListener('resize', moved, capture)
+  function clear() {
     observer.disconnect()
     if (frame != null) cancelAnimationFrame(frame)
     frame = undefined
@@ -62,12 +86,12 @@ export function bindUsage(active, send) {
     buttons.clear()
   }
   return {
-    close,
+    close() { life.abort(); clear() },
     update(data) {
-      if (!data.steps.length || label !== data.label) close()
-      if (!data.steps.length) return
-      steps = new Set(data.steps)
+      selected = data.selected
+      if (!data.steps.length) return clear()
       label = data.label
+      readings = new Map(data.steps.map((step, i) => [step, data.readings?.[i] || label]))
       observer.observe(document.getElementById('root'), { childList: true, subtree: true })
       frame ??= requestAnimationFrame(render)
     },

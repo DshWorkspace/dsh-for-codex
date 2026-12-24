@@ -32,7 +32,7 @@ const labels = {
   },
 }
 
-function SessionActivity({ Native, label, useProjection, t, ...props }) {
+export function SessionActivity({ Native, label, useProjection, t, ...props }) {
   const stats = useProjection('codexStats')
   const detailed = props.usePerformanceUsage(mode => mode === 'detailed')
   const hasCalls = useProjection('codexCallDetails', turns => !!turns?.size)
@@ -59,7 +59,7 @@ function SessionActivity({ Native, label, useProjection, t, ...props }) {
   </>
 }
 
-function SessionUsage({ Native, label, t, ...props }) {
+export function SessionUsage({ Native, label, t, ...props }) {
   const detailed = props.usePerformanceUsage(mode => mode === 'detailed')
   const usage = props.useProjection('tokenUsage')
   const stats = props.useProjection('codexStats')

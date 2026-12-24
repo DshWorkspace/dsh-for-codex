@@ -7,6 +7,7 @@ export function connectAntigravityExtension(frame, origin, { drafts, openFile, u
     clearTimeout(timer)
     unsubscribe?.()
     unsubscribe = undefined
+    if (port) usage?.getSnapshot()?.dismiss?.()
     port?.postMessage({ type: 'release' })
     port?.close()
     port = path = undefined
@@ -23,7 +24,10 @@ export function connectAntigravityExtension(frame, origin, { drafts, openFile, u
     if (usage && id) {
       const sync = () => {
         const value = usage.getSnapshot()
-        port1.postMessage({ type: 'usage', label: value?.label, steps: value?.id === id ? value.steps : [] })
+        // 只传当前会话的可见摘要，逐次调用和账户快照留在 DSH。
+        const current = value?.id === id && value
+        port1.postMessage({ type: 'usage', label: value?.label, steps: current ? current.steps : [],
+          ...(current?.readings && { readings: current.readings, selected: current.selected }) })
       }
       unsubscribe = usage.subscribe(sync)
       sync()
@@ -34,9 +38,17 @@ export function connectAntigravityExtension(frame, origin, { drafts, openFile, u
     timer = setTimeout(failed, 7000)
     port1.onmessage = ({ data }) => {
       if (port !== port1 || !data) return
-      if (data.type === 'usage') {
+      if (data.type === 'usage' || data.type === 'usage-dismiss') {
         const value = usage?.getSnapshot()
-        if (id && value?.id === id && value.steps.includes(data.step)) value.open(data.step)
+        if (!id || value?.id !== id) return
+        if (data.type === 'usage-dismiss') return value.dismiss?.()
+        if (!value.steps.includes(data.step)) return
+        const { left, right, top, bottom } = data.rect ?? {}
+        if (![left, right, top, bottom].every(Number.isFinite) || right <= left || bottom <= top) return
+        const bounds = frame.getBoundingClientRect()
+        if (right <= 0 || bottom <= 0 || left >= bounds.width || top >= bounds.height) return
+        value.open(data.step, { left: bounds.left + left, right: bounds.left + right,
+          top: bounds.top + top, bottom: bounds.top + bottom })
         return
       }
       if (data.type === 'openFile') {
