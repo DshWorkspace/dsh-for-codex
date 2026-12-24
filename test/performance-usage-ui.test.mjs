@@ -65,6 +65,7 @@ const hook = registerHooks({
 })
 const { installPerformanceUsage } = await import('../src/client/native-dsh/performance-usage.jsx')
 const { installReplyActions } = await import('../src/client/native-dsh/reply-actions.jsx')
+const { installForkSource } = await import('../src/client/native-dsh/fork-source.jsx')
 const { installThreadReferences } = await import('../src/client/native-dsh/thread-references.jsx')
 const { installToolRows } = await import('../src/client/native-dsh/tool-rows.jsx')
 const { installModelCalls } = await import('../src/client/native-dsh/model-calls.jsx')
@@ -86,6 +87,32 @@ const { TurnProcessNodeView } = await import('@deepseek-ai/dsh-client-ui-chat/sr
 const { zh } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/locale.ts')
 const { zh: common } = await import('@deepseek-ai/dsh-client-locale/src/locales/zh.ts')
 hook.deregister()
+
+test('分叉横条只显示同一来源的上一级标题，开关、改名和删除立即反映到标题栏', () => {
+  let setting, labels
+  const header = { component: () => createElement('header') }
+  const ctx = {
+    effect: run => run(), on: () => () => {}, inject: (_, run) => run(ctx),
+    slots: { entries: () => [header], inject: (_, run) => run(), register: options => { setting = options.inject() } },
+    locale: { register: (_, copy) => { labels = copy.zh }, bind: () => key => labels[key] },
+  }
+  installForkSource(ctx)
+  const session = { forkedFromId: 'agy:source' }
+  const byId = { source: { displayTitle: '另一个来源' }, 'agy:source': { displayTitle: '原会话' } }
+  const render = () => renderToStaticMarkup(createElement(header.component, {
+    sessionId: 'agy:branch', useSession: read => read(session), useSessions: read => read({ byId }),
+  }))
+  assert.equal(render(), '<header></header>')
+  setting.change(true)
+  assert.match(render(), /分叉自.*原会话/)
+  byId['agy:source'].displayTitle = '新标题'
+  assert.match(render(), /分叉自.*新标题/)
+  session.subagent = {}
+  assert.equal(render(), '<header></header>')
+  delete session.subagent
+  delete byId['agy:source']
+  assert.equal(render(), '<header></header>')
+})
 
 function statsTable() {
   const slot = { options: { id: 'stats' }, inject: () => ({}), component: StatsView }

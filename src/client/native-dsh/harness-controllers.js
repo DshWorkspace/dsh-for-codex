@@ -95,6 +95,7 @@ function projectSession(session, sessionId) {
   const methods = new WeakMap()
   const snapshot = combineSnapshots([session], ([value]) => ({
     ...value, sessionId: sessionId(value.sessionId),
+    ...(value.forkedFromId && { forkedFromId: sessionId(value.forkedFromId) }),
     ...(value.subagent && { subagent: { ...value.subagent, address: projectAddress(value.subagent.address, sessionId) } }),
   }))
   // 保留来源对象作为方法接收者。原生动作、事件流和内部状态继续使用原 ID。

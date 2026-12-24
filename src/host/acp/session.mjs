@@ -151,6 +151,7 @@ export class AcpSession {
       info: this.catalogInfo, status: this.#status, revision: this.#revision, log: this.#preview ?? this.#log,
       ...(this.#preview && { historyWasPartial: true }),
       ...(this.#agyCalls && { agyCalls: this.#agyCalls }),
+      ...(this.#transcript?.forkedFromId && { forkedFromId: this.#transcript.forkedFromId }),
       ...(grokMetrics && { grokMetrics }),
       ...(this.#transcript?.toolLabels && { agyToolLabels: this.#transcript.toolLabels }),
       capabilities: this.capabilities, commands: this.#commands ?? this.capabilities.commands ?? [],

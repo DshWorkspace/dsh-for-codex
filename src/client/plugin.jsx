@@ -14,6 +14,8 @@ import { installToolRows } from './native-dsh/tool-rows.jsx'
 import { installTurnChanges } from './native-dsh/turn-changes.jsx'
 import { installPerformanceUsage } from './native-dsh/performance-usage.jsx'
 import { installReplyActions } from './native-dsh/reply-actions.jsx'
+import { installForkSource } from './native-dsh/fork-source.jsx'
+import { installCodexSettings } from './native-dsh/codex-settings.jsx'
 import { installTurnViews } from './native-dsh/turn-views.jsx'
 import { installImageViews } from './native-dsh/image-view.jsx'
 import { installSubmissionPreview } from './native-dsh/submission-preview.jsx'
@@ -120,6 +122,10 @@ function installAcpPage(ctx, signal, agent, open) {
   installAcpWorkspace(ctx)
   installTurnViews(ctx, true)
   installReplyActions(ctx, owns)
+  if (source.brand === 'antigravity' && !source.web) {
+    installCodexSettings(ctx)
+    installForkSource(ctx)
+  }
   installPerformanceUsage(ctx, owns)
   installCodexSchedule(ctx, signal, open)
   installToolRows(ctx, owns)

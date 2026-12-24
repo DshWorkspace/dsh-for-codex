@@ -1,29 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import protobuf from 'protobufjs'
-import { mainSummaries, webConversation } from '../host/acp/antigravity-directory.mjs'
-
-// 只解码 agy 1.6.1 的目录字段。与官方 CascadeTrajectorySummary、侧栏的根会话
-// 过滤条件核对，不能仅凭 SQL 中的 parent_conversation_id 判断能否展示。
-const { root } = protobuf.parse(`
-syntax = "proto3";
-message Summary {
-  Time created = 7; Time lastInput = 10; Annotations annotations = 15; Metadata metadata = 17;
-  uint32 source = 20; uint32 type = 22; bool cloud = 27; bool offlineRemote = 33;
-}
-message Time { int64 seconds = 1; int32 nanos = 2; }
-message Marker {}
-message Annotations {
-  repeated string tags = 3; bool archived = 4; Time viewed = 7; bool unread = 8;
-  bool pinned = 12; string group = 15; Marker coordinator = 20;
-}
-message Metadata {
-  string parent = 5; Marker subagent = 8; Source source = 12; bool battleFork = 16;
-  string environment = 19;
-}
-message Source { bool hidden = 3; }
-`)
-const summary = root.lookupType('Summary')
+import { decodeAntigravitySummary, mainSummaries, webConversation } from '../host/acp/antigravity-directory.mjs'
 
 function visible({ source, type, cloud, offlineRemote, metadata, annotations }) {
   if (cloud || offlineRemote || !metadata || metadata.parent || metadata.subagent || metadata.battleFork
@@ -59,14 +36,8 @@ export function readSidebar({ home, app }) {
       || !row.raw_summary?.length) continue
     const info = webConversation(row)
     if (!info?.updatedAt) continue
-    let raw
-    try {
-      raw = summary.decode(row.raw_summary)
-    } catch {
-      // 无法判断可见性的单条记录留给官方页面。
-      continue
-    }
-    if (!visible(raw)) continue
+    const raw = decodeAntigravitySummary(row)
+    if (!raw || !visible(raw)) continue
     const a = raw.annotations
     rows.set(info.sessionId, {
       id: info.sessionId, title: info.title, preview: !row.native_title, running: info.running, modified: Date.parse(info.updatedAt),

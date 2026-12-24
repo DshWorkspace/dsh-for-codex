@@ -10,7 +10,7 @@ import { replayEntry } from './history-read.mjs'
 import { antigravityDiagnostic, antigravityError, antigravityInactiveTasks, antigravityOutcome,
   antigravityParentSteps, antigravityPendingStep, antigravityTimings } from './antigravity-outcome.mjs'
 import { antigravityLaunch, antigravityMessage, antigravityNotification, antigravityTasks } from './antigravity-tasks.mjs'
-import { antigravityDirectories, runningSummary } from './antigravity-directory.mjs'
+import { antigravityDirectories, decodeAntigravitySummary, runningSummary } from './antigravity-directory.mjs'
 import { antigravityAnswers, antigravityQuestions } from './antigravity-questions.mjs'
 import { projectAntigravityArtifacts } from './antigravity-artifacts.mjs'
 
@@ -319,6 +319,9 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
   if (!next?.stepCount) return next
   const measurements = antigravityTimings(home, sessionId, next.measurements)
   const summary = sessionSummary(home, sessionId)
+  const raw = !parent && !summary?.parent_conversation_id && decodeAntigravitySummary(summary)
+  const forkedFromId = raw?.forkedFromId && !raw.metadata?.battleFork && raw.forkedFromId !== sessionId
+    ? raw.forkedFromId : undefined
   const stopped = parent && summary?.killed
   const idle = idleSummary(summary, next.stepCount)
   const inactive = antigravityInactiveTasks(home, sessionId, next.jobs, idle)
@@ -370,14 +373,14 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
   }
   const ending = !active && end
   if (next === previous && measurements === next.measurements && next.status === status && jobs === next.jobs && parentId === next.toolLabels?.parentId
-    && isDeepStrictEqual(tasks, next.tasks) && isDeepStrictEqual(progress, next.progress)
+    && forkedFromId === next.forkedFromId && isDeepStrictEqual(tasks, next.tasks) && isDeepStrictEqual(progress, next.progress)
     && Boolean(ending) === (next.log !== openLog)
     && (!ending || ending.update.error === next.log.at(-1)?.update?.error)) return next
   const log = ending ? openLog.concat(ending) : openLog
   // 管理和发信发生在启动之后，任务结束仍要能回看。只带显示名称，不附带命令和委派正文。
   const toolLabels = parentId || jobs.size ? { parentId, jobs: Object.fromEntries(
     [...jobs.values()].filter(job => typeof job.label === 'string' && job.label).map(job => [job.id, job.label])) } : undefined
-  return { ...next, measurements, jobs, tasks, status, log, openLog, progress, toolLabels, waking }
+  return { ...next, measurements, jobs, tasks, status, log, openLog, progress, toolLabels, waking, forkedFromId }
 }
 
 /** agy 会原地重写已落盘步骤，即使 inode 不变且文件变长也不能只看尾行。

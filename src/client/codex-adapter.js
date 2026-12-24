@@ -38,6 +38,7 @@ import { installWorkspaceLinks } from './native-dsh/workspace-links.jsx'
 import { installHistoryDetails } from './native-dsh/history-details.jsx'
 import { installPerformanceUsage } from './native-dsh/performance-usage.jsx'
 import { installReplyActions } from './native-dsh/reply-actions.jsx'
+import { installForkSource } from './native-dsh/fork-source.jsx'
 import { installThreadReferences } from './native-dsh/thread-references.jsx'
 import { installPermissions } from './native-dsh/permissions.js'
 import { installBackgroundTerminals } from './native-dsh/background-terminals.jsx'
@@ -94,6 +95,9 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
       installWorkspaceLinks(ctx, ownsWorkspace)
       installHistoryDetails(ctx)
       installReplyActions(ctx, ownsWorkspace)
+      installForkSource(ctx, (id, signal) => {
+        if (ownsSession(id)) return loadCodexThread(catalog, aggregate ? nativeThreadId(id) : id, signal)
+      })
       installPerformanceUsage(ctx, ownsWorkspace)
       installThreadTitleHistory(ctx)
       const renderDelegation = installThreadReferences(ctx, catalog, signal, displaySessionId, sources)

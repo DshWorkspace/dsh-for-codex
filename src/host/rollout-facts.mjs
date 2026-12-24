@@ -62,7 +62,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
   const turnAgentMessages = new Map()
   const plans = new Map()
   let weeklyReader
-  let forked = false
+  let forkedFromId
   let rebuildTurns = false
   let turns = []
   let offset = 0
@@ -148,7 +148,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
       const turn = turns.findLast(turn => turn.id === value?.turn_id)
       if (recordModelUsage(turn, value, record.timestamp)) {
         weeklyReader?.(record, turn)
-        const firstInFork = forked && turn.modelCalls.length === 1 && turns.find(row => row.id) === turn
+        const firstInFork = Boolean(forkedFromId) && turn.modelCalls.length === 1 && turns.find(row => row.id) === turn
           && (!value.thread_id || value.thread_id === threadId)
         recordResponseUsage(turn, value, firstInFork)
         pending.add('tokenUsage')
@@ -158,7 +158,12 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
     }
     weeklyReader?.(record)
     if (record.type === 'session_meta') {
-      forked = !!value?.forked_from_id
+      // 继承的元数据不能把直接来源改成更早的祖先。
+      if (!value?.id || value.id === threadId) {
+        const id = value?.forked_from_id
+        forkedFromId = typeof id === 'string' && id && id !== threadId ? id : undefined
+        pending.add('forkedFromId')
+      }
       return
     }
     if (record.type === 'compacted') {
@@ -402,6 +407,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
   }
 
   const project = {
+    forkedFromId: () => forkedFromId,
     weeklyRates() {
       const result = []
       for (const { row } of plans.values()) {
@@ -503,7 +509,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
         generation++
         plans.clear()
         weeklyReader = readRates && createWeeklyReader(attachWeight)
-        forked = false
+        forkedFromId = undefined
         settingsChanges = 0
         ownedPermission = legacyPermission = undefined
         savedPlanMode = undefined

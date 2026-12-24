@@ -7,6 +7,18 @@ import { zstdCompressSync } from 'node:zlib'
 import { estimateMessage, estimateToolsTokens } from '@deepseek-ai/dsh-token-meter/estimate'
 import { createRolloutFacts } from '../src/host/rollout-facts.mjs'
 
+test('分叉来源只读当前线程的原生元数据，历史替换后撤回', async t => {
+  const dir = await mkdtemp(join(process.cwd(), '.runtime', 'fork-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const path = join(dir, 'native.jsonl')
+  const facts = createRolloutFacts(path, t.signal, 'child')
+  const meta = (id, forked_from_id) => JSON.stringify({ type: 'session_meta', payload: { id, forked_from_id } }) + '\n'
+  await writeFile(path, meta('child', 'parent') + meta('parent', 'root'))
+  assert.equal((await facts.read()).forkedFromId, 'parent')
+  await writeFile(path, meta('child'))
+  assert.deepEqual(await facts.read({ changesOnly: true }), { forkedFromId: null })
+})
+
 test('超长图片行跨块和跨次读取时只提交完整行，字节位置包含多字节字符', async t => {
   const dir = await mkdtemp(join(process.cwd(), '.runtime', 'long-image-'))
   t.after(() => rm(dir, { recursive: true, force: true }))

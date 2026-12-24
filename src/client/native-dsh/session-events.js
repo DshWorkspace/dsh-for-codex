@@ -34,6 +34,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   const address = subagentAddress(thread)
   const state = createSnapshotStore({
     sessionId: thread.id,
+    forkedFromId: thread.forkedFromId,
     historyMode: thread.historyMode,
     ...(thread.localDraft && { localDraft: true }),
     archived: Boolean(thread.archived),
@@ -588,6 +589,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   }
 
   function publishThreadSummary(summary) {
+    if (summary.forkedFromId) state.update(current => { current.forkedFromId = summary.forkedFromId })
     // 线程读取不会报告归档筛选的标签。保留目录已确认的归档状态。
     catalog?.acceptThread({ ...summary, ...(state.getSnapshot().archived && { archived: true }) })
   }
@@ -645,6 +647,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       }
       if (frame.type === 'unread') return catalog?.applyUnread(frame)
       if (frame.type === 'rollout-facts') {
+        if ('forkedFromId' in frame) state.update(current => { current.forkedFromId = frame.forkedFromId ?? thread.forkedFromId })
         if ('todos' in frame) todos.set(frame.todos ?? undefined)
         if ('contextPressure' in frame) contextPressure.set(frame.contextPressure ?? undefined)
         if ('contextBreakdown' in frame) contextBreakdown.set(frame.contextBreakdown ?? undefined)
@@ -718,6 +721,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       clearPreviews()
       // 新连接会重新扫描 rollout，旧文件被替换时不保留上一连接的补充条目。
       if (mode === 'connecting') {
+        state.update(current => { current.forkedFromId = thread.forkedFromId })
         titleHistory.set(new Map())
         contextPressure.set(undefined)
         contextBreakdown.set(undefined)

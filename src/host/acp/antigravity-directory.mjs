@@ -2,7 +2,36 @@ import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
+import protobuf from 'protobufjs'
 import { watchNativeFiles } from '../history-watch.mjs'
+
+// 只解码 agy 1.6.1 的目录字段。与官方 CascadeTrajectorySummary、侧栏的根会话
+// 过滤条件核对，不能仅凭 SQL 中的 parent_conversation_id 判断能否展示。
+const { root } = protobuf.parse(`
+syntax = "proto3";
+message Summary {
+  Time created = 7; Time lastInput = 10; Annotations annotations = 15; Metadata metadata = 17;
+  string forkedFromId = 24; uint32 source = 20; uint32 type = 22; bool cloud = 27; bool offlineRemote = 33;
+}
+message Time { int64 seconds = 1; int32 nanos = 2; }
+message Marker {}
+message Annotations {
+  repeated string tags = 3; bool archived = 4; Time viewed = 7; bool unread = 8;
+  bool pinned = 12; string group = 15; Marker coordinator = 20;
+}
+message Metadata {
+  string parent = 5; Marker subagent = 8; Source source = 12; bool battleFork = 16;
+  string environment = 19;
+}
+message Source { bool hidden = 3; }
+`)
+const summary = root.lookupType('Summary')
+
+/** 旧版摘要可能缺少原文。未知格式不作为分叉或可见性的依据。 */
+export function decodeAntigravitySummary(row) {
+  if (!row?.raw_summary?.length) return
+  try { return summary.decode(row.raw_summary) } catch { return }
+}
 
 /** Hub 和 ACP 共用同一个原生会话库。cli_dir_name 只影响日志及 CLI 设置。 */
 export function antigravityDirectories(args, env, acp = false) {
