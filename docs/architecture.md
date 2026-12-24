@@ -86,7 +86,7 @@ Grok Agent Host 的 `turnSettled.stopReason` 和历史每轮的 `Run.interruptRe
 
 Linux 上的独立命令可按端口配置[局域网入口](superpowers/specs/2026-12-23-agy-hub-design.md#局域网入口)。Nginx 连接专用 Unix 套接字，代理按监听器核对 Host 和 Origin，使用对应来源交付官方地址。两个入口共享上游和目录订阅。DSH 嵌入模式始终只创建回环入口。
 
-配置 [Telegram Link](superpowers/specs/2026-12-23-agy-hub-design.md#telegram-link-启动通知) 后，独立命令在显示局域网链接后向指定私聊推送一次。一次性 Worker 加载本机插件的配置和发送客户端，随 Hub 退出，不挂载 DSH 插件或启动其他服务。
+配置 [Telegram Link](superpowers/specs/2026-12-23-agy-hub-design.md#telegram-link-启动通知) 后，独立命令在显示局域网链接后更新指定私聊中本端口的消息。一次性 Worker 调用本机插件的消息更新接口，随 Hub 退出。DSH 和 agy-hub 分别复用自己的消息 ID，互不触发启动通知。
 
 [官方聊天区接入](superpowers/specs/2026-12-21-antigravity-web-ui-design.md)沿用同一个来源和会话 ID。新建 Antigravity 预设将 `connection` 设为 `web-ui`。旧配置不变。仅 `localhost` 和 `127.0.0.1` 的 DSH 页面使用官方聊天，其他页面仍使用 ACP。精确的 POST 入口由 DSH 限定为 Host 所有者，并在转发前核对回环 Origin 与 Host。包含启动凭据的地址只随当前视图的响应交付，不写入会话目录或偏好。
 

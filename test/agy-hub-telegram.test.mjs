@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { buildAgyHub } from '../scripts/build-agy-hub.mjs'
 import { localPort } from '../src/host/acp/antigravity-extension/launch.mjs'
 
-test('单文件 agy-hub 只在成功启动局域网入口后向固定私聊发送一次完整链接', {
+test('单文件 agy-hub 只在成功启动局域网入口后更新本端口的私聊消息', {
   skip: process.platform !== 'linux', timeout: 15000,
 }, async t => {
   await mkdir('.runtime', { recursive: true })
@@ -35,15 +35,15 @@ test('单文件 agy-hub 只在成功启动局域网入口后向固定私聊发�
       const chatId = process.env.MODE === 'missing' ? undefined : process.env.MODE === 'group' ? -123 : 123
       return { botToken: 'private-bot', proxy: 'local-proxy', chatId }
     }
+    export async function updateStartupMessage(service, url, request) {
+      console.log(JSON.stringify({ service, url, ...request }))
+      if (process.env.MODE === 'error') throw new Error(request.token + request.params.text)
+      if (process.env.MODE === 'hang') await new Promise(() => setInterval(() => {}, 1000))
+      return process.env.MODE !== 'incomplete'
+    }
   `)
   await writeFile(join(plugin, 'lib/telegram.js'), `
     export function parseProxy(value) { return { host: value } }
-    export async function telegramApi(request) {
-      console.log(JSON.stringify(request))
-      if (process.env.MODE === 'error') throw new Error(request.token + request.params.text)
-      if (process.env.MODE === 'hang') await new Promise(() => setInterval(() => {}, 1000))
-      return { chat: { id: request.params.chat_id }, text: process.env.MODE === 'incomplete' ? '' : request.params.text }
-    }
   `)
   // 只给测试子进程模拟终端。记录线程退出后再断言，避免靠固定延时判断是否已通知。
   const preload = join(home, 'terminal.mjs')
@@ -97,10 +97,11 @@ test('单文件 agy-hub 只在成功启动局域网入口后向固定私聊发�
     } else if (['missing', 'group', 'error', 'incomplete'].includes(mode)) assert.match(warnings, /Telegram Link/)
     else assert.equal(warnings, '')
     if (mode !== 'ok') return
-    const { token, method, params, proxy } = JSON.parse(calls[0])
+    const { token, service, url, params, proxy } = JSON.parse(calls[0])
     assert.equal(token, 'private-bot')
     assert.deepEqual(proxy, { host: 'local-proxy' })
-    assert.equal(method, 'sendMessage')
+    assert.equal(service, 'agy-hub:' + port)
+    assert.equal(url, links[1])
     assert.equal(params.chat_id, 123)
     assert.equal(params.link_preview_options.is_disabled, true)
     assert.match(params.text, /agy-hub/)

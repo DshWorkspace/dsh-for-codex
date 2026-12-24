@@ -83,9 +83,9 @@ export async function runHub(argv, page) {
       await done
       return 1
     }
-    // 只在两条链接都交付终端后通知一次。回环链接和官方原始地址不离开本机。
+    // 只在两条链接都交付终端后更新本端口的消息。回环链接和官方原始地址不离开本机。
     const [, lan] = addresses
-    if (lan) notifyTelegramLink(lan, signal, warn)
+    if (lan) notifyTelegramLink(lan, port, signal, warn)
     await done
   } catch (error) {
     if (!stopping) {

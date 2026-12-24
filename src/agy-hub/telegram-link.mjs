@@ -4,15 +4,15 @@ import { pathToFileURL } from 'node:url'
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads'
 import { hubConfigDirectory } from './lan.mjs'
 
-const failed = 'Telegram Link 发送失败，请检查插件配置和网络。'
+const failed = 'Telegram Link 更新失败，请检查插件配置和网络。'
 
 /** Telegram Link 的网络请求不接受 AbortSignal。单次通知随 Hub 退出，避免连接阻塞关停。 */
-export function notifyTelegramLink(url, signal, warn) {
+export function notifyTelegramLink(url, port, signal, warn) {
   if (signal.aborted) return
   try {
     const plugin = join(hubConfigDirectory(), 'telegram-link')
     if (!lstatSync(plugin, { throwIfNoEntry: false })?.isSymbolicLink()) return
-    const worker = new Worker(new URL(import.meta.url), { workerData: { plugin, url } })
+    const worker = new Worker(new URL(import.meta.url), { workerData: { plugin, url, port } })
     const stop = () => { void worker.terminate() }
     signal.addEventListener('abort', stop, { once: true })
     worker.once('message', warn)
@@ -25,18 +25,22 @@ export function notifyTelegramLink(url, signal, warn) {
   }
 }
 
-// 只加载插件的配置和 Bot 客户端，不挂载 DSH 启动流程，也不轮询发现新收件人。
-async function sendLink(plugin, url) {
-  const { loadSettings } = await import(pathToFileURL(join(plugin, 'lib/index.js')).href)
+// 不挂载 DSH 启动流程，也不轮询发现新收件人。消息 ID 及失效处理统一交给 Telegram Link。
+async function updateLink(plugin, url, port) {
+  const { loadSettings, updateStartupMessage } = await import(pathToFileURL(join(plugin, 'lib/index.js')).href)
+  if (!updateStartupMessage) {
+    parentPort.postMessage('请更新 dsh-telegram-link 插件以支持编辑启动消息。')
+    return
+  }
   const { botToken, chatId, proxy } = await loadSettings()
   if (!botToken || !/^[1-9]\d*$/.test(String(chatId))) {
     parentPort.postMessage('Telegram Link 缺少 Bot 凭据或固定私聊 ID，已跳过通知。')
     return
   }
-  const { parseProxy, telegramApi } = await import(pathToFileURL(join(plugin, 'lib/telegram.js')).href)
+  const { parseProxy } = await import(pathToFileURL(join(plugin, 'lib/telegram.js')).href)
   const heading = '🔗 agy-hub 已启动\n\n'
-  const sent = await telegramApi({
-    token: botToken, proxy: parseProxy(proxy), method: 'sendMessage',
+  const confirmed = await updateStartupMessage('agy-hub:' + port, url, {
+    token: botToken, proxy: parseProxy(proxy),
     params: {
       chat_id: chatId,
       text: heading + url + '\n\n仅在本次运行期间有效，请勿转发。',
@@ -45,9 +49,9 @@ async function sendLink(plugin, url) {
       link_preview_options: { is_disabled: true },
     },
   })
-  if (!sent?.text?.includes(url) || String(sent.chat?.id) !== String(chatId)) {
+  if (!confirmed) {
     parentPort.postMessage('Telegram Link 未确认完整的局域网链接已送达，请检查目标私聊。')
   }
 }
 
-if (import.meta.main && !isMainThread) await sendLink(workerData.plugin, workerData.url)
+if (import.meta.main && !isMainThread) await updateLink(workerData.plugin, workerData.url, workerData.port)
