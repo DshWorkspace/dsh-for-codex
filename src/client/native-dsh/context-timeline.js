@@ -36,7 +36,8 @@ export function createContextTimeline(events, modelCalls, headers) {
         // 文件重写可保留原来的 ID，并改变轮次顺序。
         turns = new Map([...turns].sort(([, a], [, b]) => a.turn - b.turn))
       }
-      if ('contextComposition' in frame) current = frame.contextComposition
+      // 回退换文件时 null 表示清空，缺字段的增量才沿用上次分类。
+      if ('contextComposition' in frame) current = frame.contextComposition ?? undefined
       facts.set({ turns, current })
     },
     reset() {

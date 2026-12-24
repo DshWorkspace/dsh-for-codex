@@ -378,6 +378,7 @@ test('dsh-context 复用原生聊天序号，晚到调用与历史分页不会�
   const last = { index: 1, messageId: 'answer', time: 106000, usage, context }
   await send({ type: 'rollout-facts', turnModelCalls: { active: [last] } })
   const next = view.getSnapshot()
+  assert.deepEqual(next.current, start.current)
   assert.equal(next.requests.length, 3)
   assert.equal(next.requests[2].seq, seq('assistant/message'))
   assert.deepEqual(next.nodes.map(node => node.text), ['native question', 'native reply'])
@@ -399,6 +400,28 @@ test('dsh-context 复用原生聊天序号，晚到调用与历史分页不会�
   await source().onopen()
   assert.equal(view.getSnapshot().requests.length, 0)
   assert.equal(view.getSnapshot().current.total, 0)
+})
+
+test('回退换文件清空上下文后，dsh-context 可继续读取保留的对话和下一轮数据', async t => {
+  const source = mockTransport(t)
+  const slots = { entries: name => name === 'conversation.input.overlay' ? [{ options: { id: 'context-modal' } }] : [] }
+  const { session } = createCodexHistory({ slots, effect: install => t.after(install()) }, { id: 'thread' })
+  const send = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const view = session.projections.faceOf('contextTimeline')
+  const kept = turn('kept', 'completed', [ask, answer])
+  const removed = turn('removed', 'completed', [{ ...ask, id: 'later' }])
+  await send({ type: 'snapshot', mode: 'live', page: { data: [removed, kept] } })
+  await send({ type: 'rollout-facts', contextComposition: { user: 42 }, turnContexts: { kept: { turn: 1 }, removed: { turn: 2 } } })
+  assert.equal(view.getSnapshot().current.total, 42)
+  const unsubscribe = view.subscribe(() => view.getSnapshot())
+  await send({ type: 'snapshot', mode: 'live', replace: true, page: { data: [kept] } })
+  await send({ type: 'rollout-facts', contextComposition: null, turnContexts: { kept: null, removed: null } })
+  unsubscribe()
+  assert.equal(view.getSnapshot().current.total, 0)
+  assert.deepEqual(view.getSnapshot().nodes.map(node => node.text), ['native question', 'native reply'])
+  assert.equal(session.getSnapshot().openState, 'open')
+  await send({ type: 'rollout-facts', contextComposition: { system: 8, user: 4 } })
+  assert.equal(view.getSnapshot().current.total, 12)
 })
 
 test('子会话按原生能力开启输入、插话和继续队列，保留父子地址', async t => {
