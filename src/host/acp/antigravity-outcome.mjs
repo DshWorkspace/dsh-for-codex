@@ -3,12 +3,19 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import protobuf from 'protobufjs'
 
-// agy 1.5 的 steps.step_payload。只声明已与原生日志核对的字段，工具参数和调用栈不出库。
+// agy 1.5、1.6 的 steps.step_payload。只声明已与原生日志核对的字段，工具参数和调用栈不出库。
 const { root } = protobuf.parse(`
 syntax = "proto3";
 message Step { Input input = 19; Reply reply = 20; Failure failure = 24; }
-message Input { string text = 2; repeated Part parts = 3; }
+message Input { string text = 2; repeated Part parts = 3; repeated ArtifactComment artifacts = 7; }
 message Part { string text = 1; }
+message ArtifactComment { string uri = 1; string comment = 4; FullFile file = 5; Selections target = 6; uint32 approval = 7; }
+message FullFile { Media media = 2; }
+message Selections { repeated Selection items = 1; }
+message Selection { TextSelection text = 1; ImageSelection image = 2; }
+message TextSelection { string content = 1; }
+message ImageSelection { Media cropped = 6; }
+message Media { string mimeType = 1; bytes data = 2; }
 message Reply { string text = 1; repeated bytes tools = 7; string visible = 8; }
 message Failure { Detail detail = 3; }
 message Detail { string message = 2; }
@@ -84,6 +91,26 @@ function readSteps(home, sessionId, read) {
 
 function milliseconds(time) {
   if (time) return Number(time.seconds) * 1000 + Math.round(time.nanos / 1e6)
+}
+
+/** agy 1.6.1 将截图直接保存在评论的选区内。一次只读事务只取日志里有评论的输入，
+ * 不解析 URI 指向的文件。分支可能仍引用原会话的文件，核对时用步骤号和原生时间。 */
+export function antigravityArtifactInputs(home, sessionId, candidates) {
+  return readSteps(home, sessionId, db => {
+    const lookup = db.prepare('SELECT metadata, step_payload FROM steps WHERE idx = ? AND step_type = ? AND status = ? AND step_format = 0')
+    const results = new Map()
+    for (const { entry } of candidates) {
+      const row = lookup.get(Number(entry.update.messageId), user, done)
+      if (!row?.metadata || !row.step_payload) continue
+      try {
+        const created = metadata.decode(row.metadata).created
+        if (Number(created?.seconds) !== Math.floor(entry.time / 1000)) continue
+        const input = step.decode(row.step_payload).input
+        if (input?.artifacts.length) results.set(entry, input.artifacts)
+      } catch { /* 单条损坏时保留该步的日志文字。 */ }
+    }
+    return results
+  })
 }
 
 /** 分支会继承原会话的工具回执。parent_references 逐级记录祖先会话和保留的最后一步。 */

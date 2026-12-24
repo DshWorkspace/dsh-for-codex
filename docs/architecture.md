@@ -110,6 +110,8 @@ agy 1.6.1 的扩展布局把 `auxPaneComponent.overviewPanelMode` 设为 `null`�
 
 ### ACP 来源
 
+Antigravity 的 [Artifact 评论与批准](superpowers/specs/2026-12-24-antigravity-artifact-comments-design.md)沿用原生用户输入的轮次。只在日志的请求正文之前识别评论头，按步骤号、类型和时间从只读步骤库取回评论和裁剪图。聊天、复制、搜索与导出共享可读文字，截图复用 ACP 的内联附件。连接时先核对重放的输入、回复和工具，再补回可确认的评论，最后执行已有的历史完整性检查。
+
 ACP 的发送进度由 DSH 输入栏负责。空闲会话等待 Host 受理时保持空闲，受理回执或运行快照到达后才进入运行状态。向已在运行的轮次追加消息时仍可停止原轮次。
 
 ACP 输入栏复用 DSH 的模型选择器。每个会话绑定持有一份 `ModelDirectory`，输入栏、`/model` 和全局搜索共享该会话的选项。思考档位只归属当前模型，切换后以 Agent 更新的配置为准。无法对应到当前模型的档位保留独立选项。模型和档位分别沿用原生配置 ID 写回。

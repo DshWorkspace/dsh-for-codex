@@ -29,6 +29,8 @@ export function contentBlocks(entry, key, attachments) {
     if (part?.type === 'text') return [{ type: 'text', text: part.text }]
     if (part?.type === 'image') {
       const value = attachments.get(inlineAttachmentId(key, index))
+      // 评论的缺图提示在各自的选区显示。导出也不能把缺图占位符追加到用户附言。
+      if (!value && entry.agyArtifacts) return []
       return [value ? { type: 'image', attachment: value.attachment } : { type: 'text', text: '[图片]' }]
     }
     const file = acpFileBlock(part)

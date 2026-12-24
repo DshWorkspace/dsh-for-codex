@@ -4,6 +4,7 @@ import { McpRequestCard, mcpInteractionLabels } from '../native-dsh/mcp-interact
 import { FileChangesRow, changeLabels } from '../native-dsh/turn-changes.jsx'
 import { acpChanges } from './content.js'
 import { installAntigravityToolRows } from './antigravity-tool-rows.jsx'
+import { installAntigravityArtifacts } from './antigravity-artifacts.jsx'
 import { optionChoices } from '../../shared/acp-presets.js'
 import { installAcpPermissionPicker } from './permissions.jsx'
 import { installAcpCommands } from './commands.jsx'
@@ -126,6 +127,7 @@ function ConfigControls({ acpSourceSession: session, t, useSession }) {
 export function installAcpControls(ctx, ownsSession) {
   installAcpCommands(ctx, ownsSession)
   installAntigravityToolRows(ctx)
+  installAntigravityArtifacts(ctx)
   // 极简 Host 没有原生 DSH 模型和权限服务。全局预热读取空目录，各会话按来源查询真实选项。
   if (globalThis.__DSH_CODEX_WEB_MODE__?.standalone) {
     ctx.inject(['remote.models'], scope => scope.effect(() =>

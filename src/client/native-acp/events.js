@@ -256,6 +256,8 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           }
           const rpcId = item.rpcId ?? requestId
           const message = { id, role: 'user', content: item.blocks.map(block => ({ ...block })), source: { kind: 'user', acpPosition: item.position, ...(rpcId && { rpcId }) } }
+          const artifacts = log[item.position]?.agyArtifacts
+          if (artifacts) message.source.agyArtifacts = artifacts
           row.user(item.time, message, item.steer ? 'next-step' : undefined)
         } else if (item.kind === 'compact') {
           row.compact(item.time, 'acp:' + turn, item.start)

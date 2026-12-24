@@ -12,6 +12,7 @@ import { antigravityDiagnostic, antigravityError, antigravityInactiveTasks, anti
 import { antigravityLaunch, antigravityMessage, antigravityNotification, antigravityTasks } from './antigravity-tasks.mjs'
 import { antigravityDirectories, runningSummary } from './antigravity-directory.mjs'
 import { antigravityAnswers, antigravityQuestions } from './antigravity-questions.mjs'
+import { projectAntigravityArtifacts } from './antigravity-artifacts.mjs'
 
 /** 只解析本机 agy 的数据目录。CLI 自身的日志目录 cli_dir_name 不影响会话库。 */
 export function antigravityPaths({ command, args = [], env = {} }) {
@@ -249,10 +250,13 @@ function projectStep(row, state, entries, sessionId, compact, parentId) {
     state.input = String(index)
     state.inputTime = Date.parse(time)
     calls.length = 0
-    const input = assignment || userText(content ?? '')
+    const start = !assignment && content?.startsWith('Comments on artifact URI: ') ? content.indexOf('\n<USER_REQUEST>') : -1
+    const request = assignment || userText(start < 0 ? content ?? '' : content.slice(start + 1))
+    const input = start < 0 ? request : [content.slice(0, start).trimEnd(), request].filter(Boolean).join('\n\n')
     state.inputText = input.trim()
     state.expectAnswer = Boolean(input.trim()) && !input.trimStart().startsWith('/')
     const entry = text('user_message_chunk', input)
+    if (start >= 0) (state.artifacts ??= []).push({ entry, request })
     if (assignment) entry.agyParentId = parentId
     // 清空计划属于新轮次，不能让它的时间戳延长上一轮。
     if (state.hasPlan) {
@@ -384,13 +388,13 @@ async function readAntigravitySteps(home, sessionId, previous, signal, parent) {
     await using file = await open(path, 'r').catch(error => {
       if (error.code !== 'ENOENT') throw error
     })
-    if (file) return await scanSteps(file, sessionId, index !== 0, previous, signal, parent)
+    if (file) return await scanSteps(file, home, sessionId, index !== 0, previous, signal, parent)
   }
   if (!parent) return previous
 }
 
 // 每次只保留一个读缓冲区和当前跨块行。半行不进入摘要，追加后按原始字节从行首重读。
-async function scanSteps(file, sessionId, compact, previous, signal, parent) {
+async function scanSteps(file, home, sessionId, compact, previous, signal, parent) {
   const { size } = await file.stat()
   if (!size) return { log: [] }
   const buffer = Buffer.allocUnsafe(Math.min(size, 512 * 1024))
@@ -444,6 +448,10 @@ async function scanSteps(file, sessionId, compact, previous, signal, parent) {
     if (start < chunk.length) parts.push(Buffer.from(chunk.subarray(start)))
   }
   if (!end || append && end === offset) return previous ?? { log: [] }
+  if (state.artifacts) {
+    projectAntigravityArtifacts(home, sessionId, state.artifacts)
+    delete state.artifacts
+  }
   const prefix = previous?.openLog ?? previous?.log
   const log = append ? entries.length ? prefix.concat(entries) : prefix : entries
   return { ...state, offset: end, digest: hash.digest(), log, stepCount,
