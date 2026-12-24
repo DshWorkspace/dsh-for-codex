@@ -1152,7 +1152,7 @@ test('目录转换部分失败后重试，仅向同目录已有项目迁移余�
 
 async function titleFixture(t, { initialItem, modelResult = 'success', waitForModel, waitForClaim, provider = 'openai',
   account = 'chatgpt', luna = true, defer = false, emptyRollout = false, unindexedHistory = false,
-  followTitle = '排查会话队列', waitForFollow, loseSteerReceipt = false, lunaEfforts = ['low', 'medium'], dshTitles } = {}) {
+  followTitle = '排查会话队列', waitForFollow, loseSteerReceipt = false, lunaEfforts = ['low', 'medium'], dshTitles, rejectName } = {}) {
   const thread = { id: 'main', cwd: '/workspace', historyMode: 'paginated', status: { type: 'idle' },
     model: 'main-model', modelProvider: provider, preview: initialItem ? '旧消息' : '' }
   const text = { type: 'text', text: '请检查网页标题逻辑', text_elements: [] }
@@ -1268,15 +1268,30 @@ async function titleFixture(t, { initialItem, modelResult = 'success', waitForMo
       branches.set(branch.id, { thread: branch, turns: source.turns.slice(0, end) })
       return { result: { thread: branch } }
     },
+    'thread/revert': ({ beforeTurnId }) => {
+      const index = turns.findIndex(entry => entry.id === beforeTurnId)
+      assert.ok(index >= 0)
+      revertFrom(index)
+      return { result: { thread, turnsBackwardsCursor: 'after-revert' } }
+    },
     'thread/name/set': ({ threadId, name }) => {
       const target = branches.get(threadId)?.thread ?? thread
       assert.equal(threadId, target.id)
+      if (name === rejectName) {
+        rejectName = undefined
+        return { error: { code: -32603, message: '无法保存标题' } }
+      }
       target.name = name.trim()
       fixture.broadcast({ method: 'thread/name/updated', params: { threadId, threadName: name } })
       events.emit('title-saved', name)
       return { result: {} }
     },
   })
+  function revertFrom(index) {
+    turns.splice(index)
+    turn = turns.at(-1)
+    fixture.broadcast({ method: 'thread/reverted', params: { threadId: thread.id } })
+  }
   function claim(submission) {
     queue.delete(submission.id)
     const item = { type: 'userMessage', clientId: submission.clientUserMessageId,
@@ -1315,10 +1330,14 @@ async function titleFixture(t, { initialItem, modelResult = 'success', waitForMo
       if (finish) this.finish()
       return turn.id
     },
-    revertLast() {
-      turns.pop()
-      turn = turns.at(-1)
-      fixture.broadcast({ method: 'thread/reverted', params: { threadId: thread.id } })
+    revertLast() { revertFrom(turns.length - 1) },
+    async revert(beforeTurnId) {
+      const response = await post({ action: 'revert', beforeTurnId, headTurnId: turn.id }, 'thread-action')
+      assert.equal(response.status, 200)
+      const result = await response.json()
+      assert.equal(result.turnsBackwardsCursor, 'after-revert')
+      assert.equal(result.thread.name, thread.name)
+      return result.thread
     },
   }
 }
@@ -1622,6 +1641,103 @@ test('从旧回复分叉时恢复手动改名前的标题，并按分叉保留�
   assert.equal((await postCodex(title.get, 'title-settings', { restoreOnFork: true })).status, 200)
   assert.equal((await title.fork('turn-7')).name, '第二轮标题')
   assert.equal(title.inferenceCount(), 0)
+})
+
+test('删除本轮及后续对话后恢复最后保留轮次的标题，重开后仍可分叉和继续回退', async t => {
+  const title = await titleFixture(t)
+  title.thread.name = '初始标题'
+  const first = title.fromCli('第一轮')
+  const second = title.fromCli('第二轮')
+  await title.post({ action: 'rename', name: '第二轮标题' }, 'thread-action')
+  const third = title.fromCli('第三轮')
+  await title.post({ action: 'rename', name: '第三轮标题' }, 'thread-action')
+  title.fromCli('第四轮')
+  await title.post({ action: 'rename', name: '第四轮标题' }, 'thread-action')
+
+  assert.equal((await title.revert(third)).name, '第二轮标题')
+  const reopened = title.openRoutes(title.profile)
+  assert.equal((await title.fork(first, title.thread.id, reopened)).name, '初始标题')
+  assert.equal((await title.revert(second)).name, '初始标题')
+  assert.equal(title.inferenceCount(), 0)
+})
+
+test('删除手动改名轮次后恢复自动更新资格和保留轮次的拟标题注记', async t => {
+  const title = await titleFixture(t)
+  await postCodex(title.get, 'title-settings', { follow: true, showHistory: true })
+  const first = title.wait('title-saved')
+  await title.send()
+  await first
+  title.finish()
+  const update = async prefix => {
+    const saved = title.wait('title-saved')
+    for (const id of ['topic', 'detail']) {
+      assert.equal((await title.send(prefix + id, [{ type: 'text', text: '换个任务，调查会话队列丢失的消息' }])).status, 200)
+      title.finish()
+      await delay(200)
+    }
+    assert.deepEqual(await saved, ['排查会话队列'])
+  }
+  await update('before-')
+  const manual = title.fromCli('手动保存同名标题')
+  await title.post({ action: 'rename', name: title.thread.name }, 'thread-action')
+  assert.equal((await title.revert(manual)).name, '排查会话队列')
+  const notes = async () => (await (await title.get('/api/codex/turns?threadId=main&opening=1')).json()).titleUpdates ?? []
+  assert.deepEqual(await notes(), [{
+    turnId: 'turn-3', outcome: 'renamed', oldTitle: '检查网页标题', newTitle: '排查会话队列',
+  }])
+  await postCodex(title.get, 'title-settings', { restoreManualOnFork: false })
+  assert.equal((await title.revert('turn-3')).name, '检查网页标题')
+  assert.deepEqual(await notes(), [])
+  assert.equal(title.inferenceCount(), 2)
+  await update('after-')
+})
+
+test('删除本轮及后续对话遵守分叉的两个开关，无法核对的标题保持原样', async t => {
+  const title = await titleFixture(t)
+  title.thread.name = '初始标题'
+  title.fromCli('第一轮')
+  for (const settings of [{ restoreOnFork: false }, { restoreOnFork: true, restoreManualOnFork: false }]) {
+    await postCodex(title.get, 'title-settings', settings)
+    const last = title.fromCli('准备删除这一轮')
+    const name = `手动标题-${last}`
+    await title.post({ action: 'rename', name }, 'thread-action')
+    assert.equal((await title.revert(last)).name, name)
+  }
+  await postCodex(title.get, 'title-settings', { restoreManualOnFork: true })
+  const last = title.fromCli('改名后在 CLI 再改一次')
+  await title.post({ action: 'rename', name: '网页标题' }, 'thread-action')
+  title.thread.name = 'CLI 标题'
+  assert.equal((await title.revert(last)).name, 'CLI 标题')
+  assert.equal(title.messages.filter(({ method }) => method === 'thread/name/set').length, 3)
+})
+
+test('删除后恢复标题失败仍返回原生回退回执，后续分叉可以重试恢复', async t => {
+  const title = await titleFixture(t, { rejectName: '初始标题' })
+  title.thread.name = '初始标题'
+  const first = title.fromCli('保留')
+  const last = title.fromCli('随后删除')
+  await title.post({ action: 'rename', name: '新标题' }, 'thread-action')
+  assert.equal((await title.revert(last)).name, '新标题')
+  assert.deepEqual(title.messages.filter(({ method }) => method === 'thread/name/set').map(({ params }) => params.name),
+    ['新标题', '初始标题'])
+  assert.equal(title.messages.filter(({ method }) => method === 'thread/revert').length, 1)
+  assert.equal((await title.fork(first)).name, '初始标题')
+})
+
+test('删除轮次后迟到的拟标题结果不会覆盖同一位置的新请求', async () => {
+  const { createThreadTitleHistory } = await import('../src/host/thread-title-history.mjs')
+  const history = createThreadTitleHistory()
+  history.show(true)
+  await history.recordName('main', 'first', null, '初始标题', 'automatic')
+  const old = await history.begin('main', 'removed')
+  const restored = await history.retainedTitle(async () => ({ data: [{ id: 'first' }] }),
+    'main', { id: 'main', name: '初始标题' }, true)
+  await history.revert('main', restored)
+  const next = await history.begin('main', 'next')
+  await history.finish('main', old, { outcome: 'not-applied' })
+  assert.deepEqual(await history.list('main'), [{ turnId: 'next', outcome: 'pending' }])
+  await history.finish('main', next, { outcome: 'kept' })
+  assert.deepEqual(await history.list('main'), [{ turnId: 'next', outcome: 'kept' }])
 })
 
 test('分叉点没有标题或源标题由外部改名时保留原生标题', async t => {

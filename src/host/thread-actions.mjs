@@ -143,7 +143,11 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
               return json({ error: blocked ?? '会话状态已变化，请重试。' }, 409)
             }
             if (await stale()) return historyChanged()
-            if (!revised) return json(await request(method, params))
+            if (!revised) {
+              const result = await request(method, params)
+              if (titles) result.thread = await titles.restoreTitle(request, result.thread)
+              return json(result)
+            }
             try {
               await request(method, params)
             } catch (error) {
@@ -170,9 +174,8 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
           if (action === 'fork') {
             const config = codexTaskToolsConfig(request.socketPath, models?.directory)
             const result = await request(method, { ...params, ...threadModelOptions(await models?.get(), config) })
-            return forkAtTurn && titles
-              ? { ...result, thread: await titles.restoreForkTitle(request, threadId, result.thread) }
-              : result
+            if (forkAtTurn && titles) result.thread = await titles.restoreTitle(request, result.thread, threadId)
+            return result
           }
           if (action === 'rename' && titles) return titles.manualRename(request, params, unarchived)
           return request(method, params)

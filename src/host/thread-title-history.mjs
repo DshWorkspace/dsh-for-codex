@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { iterateCodexPages } from './app-server.mjs'
 import { createDefaultPreference } from './default-preference.mjs'
@@ -9,7 +10,7 @@ function titleEntry(stored) {
 }
 
 function titleNotes(updates = []) {
-  return updates.filter(update => update.source === undefined).map(({ oldManaged, ...note }) => note)
+  return updates.filter(update => update.source === undefined).map(({ oldManaged, attemptId, ...note }) => note)
 }
 
 /** 在同一份 Profile 数据中记录拟标题请求和最新自动标题，展示开关只过滤读回。 */
@@ -43,43 +44,45 @@ export function createThreadTitleHistory(cacheDirectory) {
     for (const observer of observers) if (observer.threadId === threadId) observer.publish(notes)
   }
 
-  async function forkTitle(request, threadId, branch, restoreManual) {
+  async function retainedTitle(request, threadId, target, restoreManual) {
     const entry = await read(threadId)
-    let name = branch.name
+    let name = target.name
     let managed = Boolean(name && entry.name === name)
     const changes = (entry.updates ?? []).filter(change => Object.hasOwn(change, 'oldManaged'))
     if (!name || (!restoreManual && !managed) || changes.at(-1)?.newTitle !== name) return
 
     // 以 Codex 实际保留的轮次为准，回退过的轮次 ID 也可能仍留在标题记录中。
-    const remaining = new Set(changes.map(change => change.turnId))
-    remaining.delete(null)
-    const retained = new Set([null])
-    if (remaining.size) {
+    const removed = new Set(entry.updates.map(update => update.turnId))
+    removed.delete(null)
+    if (removed.size) {
       const pages = iterateCodexPages(cursor => readThreadTurns(request, {
-        threadId: branch.id, limit: 100, itemsView: 'notLoaded', ...(cursor != null && { cursor }),
+        threadId: target.id, limit: 100, itemsView: 'notLoaded', ...(cursor != null && { cursor }),
       }))
       for await (const { data } of pages) {
-        for (const turn of data) if (remaining.delete(turn.id)) retained.add(turn.id)
-        if (!remaining.size) break
+        for (const turn of data) removed.delete(turn.id)
+        if (!removed.size) break
       }
     }
 
     let end = changes.length
     while (end > 0) {
       const change = changes[end - 1]
-      // 外部改名可以在两次网页写入之间打断记录，无法核对时保留原生分支名称。
+      // 外部改名可以在两次网页写入之间打断记录，无法核对时保留原生标题。
       if (change.newTitle !== name) return
-      if (retained.has(change.turnId)) break
+      if (!removed.has(change.turnId)) break
       name = change.oldTitle
       managed = change.oldManaged
       end--
     }
-    // 已回退轮次的标题仍可能连接前后两次改名，保留变更链以便从分支再次恢复。
-    if (name) return { name, managed, changes: changes.slice(0, end) }
+    if (!name) return
+    // 此前从其他客户端回退过的轮次仍可能连接前后两次改名，保留这段变更链。
+    const kept = changes.slice(0, end)
+    for (const change of kept) removed.delete(change.turnId)
+    return { name, managed, changes: kept, removed }
   }
 
   return {
-    list, forkTitle,
+    list, retainedTitle,
     async managedName(threadId) { return (await read(threadId)).name },
     async recordName(threadId, turnId, oldTitle, newTitle, source) {
       await update(threadId, entry => ({
@@ -95,19 +98,31 @@ export function createThreadTitleHistory(cacheDirectory) {
         updates: changes.map(change => ({ ...change, source: change.source ?? 'automatic' })),
       }))
     },
+    async revert(threadId, { name, managed, removed }) {
+      if (!removed.size) return
+      // 原会话继续展示保留轮次的拟标题请求，包括未改名的请求。
+      const { updates } = await update(threadId, entry => ({
+        name: managed ? name : undefined,
+        updates: entry.updates.filter(update => !removed.has(update.turnId)),
+      }))
+      notify(threadId, updates)
+    },
     async releaseName(threadId) {
       await update(threadId, entry => entry.updates?.length ? { updates: entry.updates } : undefined)
     },
     async begin(threadId, turnId) {
+      // 回退会移除记录并改变下标。迟到的请求只能完成自己的注记。
+      const attemptId = randomUUID()
       const { updates } = await update(threadId, entry => ({
-        ...entry, updates: [...entry.updates ?? [], { turnId, outcome: 'pending' }],
+        ...entry, updates: [...entry.updates ?? [], { turnId, outcome: 'pending', attemptId }],
       }))
       notify(threadId, updates)
-      // 记录按会话追加，同一轮有多次请求时也能各自更新。
-      return updates.length - 1
+      return attemptId
     },
-    async finish(threadId, index, result) {
+    async finish(threadId, attemptId, result) {
       const { updates } = await update(threadId, entry => {
+        const index = entry.updates?.findIndex(update => update.attemptId === attemptId) ?? -1
+        if (index < 0) return entry
         const updates = entry.updates.with(index, { turnId: entry.updates[index].turnId, ...result,
           ...(result.outcome === 'renamed' && { oldManaged: Boolean(result.oldTitle && result.oldTitle === entry.name) }) })
         return { ...entry, updates, ...(result.outcome === 'renamed' && { name: result.newTitle }) }

@@ -380,29 +380,34 @@ export function createThreadTitles(socketPath, ownerSignal, submit, cacheDirecto
         .then(turn => turn?.id ?? null).catch(() => undefined)
       const result = await request('thread/name/set', { threadId, name })
       manualNames.add(threadId)
-      // 同名改名也撤销自动管理。只有核对过轮次才能把这次操作用于历史分叉。
+      // 同名改名也撤销自动管理。只有核对过轮次才能把这次操作用于标题恢复。
       const saved = turnId === undefined ? history.releaseName(threadId)
         : history.recordName(threadId, turnId, before.name ?? null, name.trim(), 'manual')
       await saved.catch(() => {})
       return result
     },
-    async restoreForkTitle(request, threadId, branch) {
+    async restoreTitle(request, thread, forkedFrom) {
       await ready
       const { restoreOnFork, restoreManualOnFork } = settings
-      if (!restoreOnFork) return branch
-      // 分支可能已出现在实时目录中，写回前用同一队列及原生读回保护并发改名。
-      return submit(branch.id, async () => {
-        if (manualNames.has(branch.id)) return (await request('thread/read', { threadId: branch.id })).thread
-        const restored = await history.forkTitle(request, threadId, branch, restoreManualOnFork)
-        if (!restored) return branch
-        if (restored.name !== branch.name) {
-          const { thread: current } = await request('thread/read', { threadId: branch.id })
-          if (current.name !== branch.name) return current
-          await writeName(request, branch.id, restored.name)
+      if (!restoreOnFork || !thread.name) return thread
+      const restore = async () => {
+        if (forkedFrom && manualNames.has(thread.id)) return (await request('thread/read', { threadId: thread.id })).thread
+        const restored = await history.retainedTitle(request, forkedFrom ?? thread.id, thread, restoreManualOnFork)
+        if (!restored) return thread
+        if (restored.name !== thread.name) {
+          const { thread: current } = await request('thread/read', { threadId: thread.id })
+          if (current.name !== thread.name) return current
+          await writeName(request, thread.id, restored.name)
         }
-        await history.inherit(branch.id, restored).catch(() => {})
-        return { ...branch, name: restored.name }
-      }).catch(() => branch) // 新分支已创建，恢复失败仍返回原生成功回执。
+        if (forkedFrom) await history.inherit(thread.id, restored).catch(() => {})
+        else {
+          await history.revert(thread.id, restored).catch(() => {})
+          if (restored.managed) manualNames.delete(thread.id)
+        }
+        return { ...thread, name: restored.name }
+      }
+      // 原会话回退已在提交队列中。只有新分支需要另外排队，防止覆盖并发改名。
+      return (forkedFrom ? submit(thread.id, restore) : restore()).catch(() => thread)
     },
   }
 }
