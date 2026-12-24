@@ -4857,6 +4857,32 @@ test('归档队列按原生顺序只读显示，并跟随队列清空', { timeou
   await reader.cancel()
 })
 
+test('入队回执未确认时保留输入预测，确认接纳后清除', async t => {
+  const thread = { id: 'thread', status: { type: 'idle' }, preview: '已有会话' }
+  const prediction = { text: '继续检查', turnId: 'original', updatedAt: 123 }
+  let confirmed = false
+  const { directory, openRoutes } = await fakeCodex(t, {
+    'thread/read': () => ({ result: { thread } }),
+    'thread/queue/add': () => confirmed
+      ? { result: { queuedSubmission: { id: 'queued' } } }
+      : { error: { code: -32000, message: '未确认回执' } },
+    'thread/queue/list': () => ({ result: { data: [] } }),
+  })
+  await writeFile(join(directory, 'web-predictions.json'), JSON.stringify({ predictions: { thread: prediction } }))
+  const get = openRoutes(directory)
+  const read = async () => (await get('/api/codex/predictions-cache?threadId=thread')).json()
+  const send = clientUserMessageId => postCodex(get, 'conversation-action', {
+    action: 'prompt', threadId: thread.id, mode: 'queue', clientUserMessageId, input: [{ type: 'text', text: prediction.text }],
+  })
+  assert.deepEqual(await read(), { prediction })
+  const failed = await send('first')
+  assert.match((await failed.json()).error, /未确认回执/)
+  assert.deepEqual(await read(), { prediction })
+  confirmed = true
+  assert.equal((await send('retry')).status, 200)
+  assert.deepEqual(await read(), { prediction: null })
+})
+
 test('显式订阅输入预测时，历史快照后推送当前预测缓存', { timeout: 5000 }, async t => {
   const { get } = await fakeCodex(t, {
     'thread/read': () => ({ result: { thread: { id: 'thread', status: { type: 'idle' } } } }),

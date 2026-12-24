@@ -175,16 +175,14 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
           })
 
           const cacheAbort = new AbortController()
-          const accept = text => {
-            tracker.dismiss()
-            input.actions.setDraft(text)
-          }
+          // 填入草稿只通过输入状态隐藏预测，发送是否成功由原生队列和轮次确认。
+          const fillDraft = text => input.actions.setDraft(text)
           const tracker = createSessionPredictionTracker({
             onChange: prediction => setSessionPrediction(sessionId, prediction && {
               prediction,
               bindSend: element => bindPredictionSubmit(element, input, conversationT('input.send'), () => {
                 if (tracker.getActive() !== prediction) return false
-                accept(prediction.text)
+                fillDraft(prediction.text)
                 return true
               }),
             }),
@@ -236,7 +234,7 @@ export function installComposerPredictions(ctx, ownerSignal, ownsSession = () =>
             getPrediction: () => tracker.getActive(),
             isInputEmpty: () => isInputStateEmpty(input?.state?.getSnapshot()),
             accept: text => {
-              accept(text)
+              fillDraft(text)
               input?.focus?.()
             },
             dismiss: () => tracker.dismiss(),

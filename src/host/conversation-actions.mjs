@@ -318,7 +318,7 @@ export async function checkIdleTarget(rpc, threadId, expectedIdleTurnId, steers,
 }
 
 /** 普通发送与压缩后发送共用运行时、引用解析和入队回执。调用方持有线程提交顺序。 */
-export function createPromptActions(socketPath, permissions, enablePlan, steers, scheduleTitle, models) {
+export function createPromptActions(socketPath, permissions, enablePlan, steers, scheduleTitle, models, scheduleUnconfirmedTitle = scheduleTitle) {
   // 仅显式引用依赖历史读取工具就绪，普通发送和命令无需查询 MCP 状态。
   async function prepare(rpc, thread, fields, parts, signal, creationPermission, steering = false) {
     const ready = await submissionRuntime(rpc, thread, fields, signal, permissions,
@@ -355,7 +355,8 @@ export function createPromptActions(socketPath, permissions, enablePlan, steers,
         }
         if (expectedIdleTurnId !== undefined) await checkIdleTarget(rpc, threadId, expectedIdleTurnId, steers)
         const result = await (write ? write(rpc, 'thread/queue/add', params) : rpc('thread/queue/add', params)).catch(error => {
-          if (!explicitlyRejected(error)) scheduleTitle(thread, clientUserMessageId)
+          // 回执丢失时拟标题仍需核对历史，但不能据此认定消息已送达。
+          if (!explicitlyRejected(error)) scheduleUnconfirmedTitle(thread, clientUserMessageId)
           throw error
         })
         const queuedId = result.queuedSubmission?.id

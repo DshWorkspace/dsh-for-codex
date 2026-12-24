@@ -73,7 +73,7 @@ test('canDisplayPrediction 与 isInputStateEmpty 对齐真实 DSH InputState 契
   assert.equal(canDisplayPrediction({ ...ctx, sessionState: { ...ctx.sessionState, live: { ...ctx.sessionState.live, status: { type: 'notLoaded' }, mode: 'history' } } }), true)
 })
 
-test('Host 推送预测在输入后删空、notLoaded、切走复用时保留，接受/忽略/新轮次/压缩时清除', () => {
+test('Host 推送预测在输入后删空、notLoaded、切走复用时保留，忽略/新轮次/压缩时清除', () => {
   assert.deepEqual(normalizePredictionEntry({ turnId: 't1', text: '  保留  ', updatedAt: 10 }), { turnId: 't1', text: '保留', updatedAt: 10 })
   assert.equal(normalizePredictionEntry({ turnId: '', text: 'x' }), null)
   assert.equal(normalizePredictionEntry({ turnId: 't2', text: '   ' }), null)
@@ -307,7 +307,7 @@ test('仅在原生发送可用且预测仍显示时接受，保留普通提交�
   assert.equal(bindPredictionSubmit(element, input, '发送消息', accept), undefined)
 })
 
-test('installComposerPredictions 通过占位接入原生按钮与发送快捷键，按轮次清除已接受的预测', async t => {
+test('installComposerPredictions 在草稿编辑和发送失败后恢复原预测，忽略或新轮次开始时清除', async t => {
   const storeUrl = `data:text/javascript,${encodeURIComponent(`
     export function createSnapshotStore(initial) {
       let value = initial
@@ -430,7 +430,7 @@ test('installComposerPredictions 通过占位接入原生按钮与发送快捷�
   assert.ok(registered.has('settings.codex.item:codex-composer-predictions'))
 
   const bindingCleanups = []
-  provider.resolve({
+  const bindSession = () => provider.resolve({
     sessionId: 'codex:t1',
     ctx: { effect: fn => { const stop = fn(); if (typeof stop === 'function') bindingCleanups.push(stop) } },
     session: {
@@ -438,13 +438,16 @@ test('installComposerPredictions 通过占位接入原生按钮与发送快捷�
       projections: { faceOf: key => key === 'codexPrediction' ? predictionStore : makeStore(undefined) },
     },
   })
+  bindSession()
 
   // 未收到预测前无占位登记（交回 DSH 原生 fallback）。
-  assert.equal(registered.has('conversation.input.placeholder:codex-composer-predictions:codex:t1'), false)
+  const placeholderKey = 'conversation.input.placeholder:codex-composer-predictions:codex:t1'
+  const visible = () => registered.get(placeholderKey)?.entry.select({ sessionId: 'codex:t1' })
+  assert.equal(visible(), undefined)
 
   // Host 经 SSE 推送预测后立刻挂载占位。
   predictionStore.set({ text: '下一步跑构建', turnId: 'turn-1' })
-  const holder = registered.get('conversation.input.placeholder:codex-composer-predictions:codex:t1')
+  const holder = registered.get(placeholderKey)
   assert.ok(holder)
   const matched = holder.entry.select({ sessionId: 'codex:t1' })
   assert.deepEqual(matched, { text: '下一步跑构建', turnId: 'turn-1' })
@@ -460,24 +463,42 @@ test('installComposerPredictions 通过占位接入原生按钮与发送快捷�
 
   // 输入非空时暂时隐藏，删空后立即恢复。
   inputState.set({ phase: 'plain', draft: 'x', attachmentIds: [] })
-  assert.equal(registered.has('conversation.input.placeholder:codex-composer-predictions:codex:t1'), false)
+  assert.equal(visible(), undefined)
   inputState.set({ phase: 'plain', draft: '', attachmentIds: [] })
-  assert.ok(registered.has('conversation.input.placeholder:codex-composer-predictions:codex:t1'))
+  assert.deepEqual(visible(), matched)
 
-  // 按 Tab 接受后填入草稿、卸载占位并通知 Host 精确清除。
+  // 填入并编辑后删空，无需 Host 重新推送就能继续使用原预测。
   const tab = root.dispatch('keydown', { key: 'Tab' })
   assert.equal(tab.defaultPrevented, true)
   assert.deepEqual(drafts, ['下一步跑构建'])
-  assert.equal(registered.has('conversation.input.placeholder:codex-composer-predictions:codex:t1'), false)
-  assert.deepEqual(clearedCalls, [['t1', 'turn-1']])
+  assert.equal(visible(), undefined)
+  input.actions.setDraft('下一步跑构建，再检查日志')
+  assert.equal(visible(), undefined)
+  input.actions.setDraft('')
+  assert.deepEqual(visible(), matched)
+  assert.deepEqual(clearedCalls, [])
+
+  // 切到移动端后，软键盘 Space 填入也遵循相同的保留规则。
+  for (const stop of bindingCleanups.splice(0)) stop()
+  t.mock.getter(globalThis, 'navigator', () => ({ userAgent: 'iPhone' }))
+  bindSession()
+  assert.equal(root.dispatch('beforeinput', { inputType: 'insertText', data: ' ' }).defaultPrevented, true)
+  assert.equal(inputState.getSnapshot().draft, matched.text)
+  assert.equal(visible(), undefined)
+  input.actions.setDraft('')
+  assert.deepEqual(visible(), matched)
+  assert.deepEqual(clearedCalls, [])
   assert.deepEqual(submissions, [])
+  root.dispatch('keydown', { key: 'Escape' })
+  assert.equal(visible(), undefined)
+  assert.deepEqual(clearedCalls, [['t1', 'turn-1']])
 
   const mount = (turnId, text) => {
     const session = sessionStore.getSnapshot()
     sessionStore.set({ ...session, live: { ...session.live, lastTurnId: turnId } })
     inputState.set(baseContext().inputState)
     predictionStore.set({ text, turnId })
-    const { entry, component } = registered.get('conversation.input.placeholder:codex-composer-predictions:codex:t1')
+    const { entry, component } = registered.get(placeholderKey)
     const placeholder = component({ matched: entry.select({ sessionId: 'codex:t1' }), ...entry.inject() })
     const detach = placeholder.props.ref(element)
     assert.equal(button.disabled, false)
@@ -489,10 +510,13 @@ test('installComposerPredictions 通过占位接入原生按钮与发送快捷�
   button.dispatch('click', {})
   button.dispatch('click', {})
   assert.deepEqual(submissions, [[full, 'queue', 'click']])
+  assert.deepEqual(clearedCalls, [['t1', 'turn-1']])
   stopClick()
   // 原生发送失败只会解除锁定，完整草稿应可继续编辑。
   inputState.set({ ...inputState.getSnapshot(), phase: 'plain' })
   assert.equal(inputState.getSnapshot().draft, full)
+  input.actions.setDraft('')
+  assert.deepEqual(visible(), { text: full, turnId: 'turn-2' })
 
   const stopStale = mount('turn-3', '已失效')
   input.submit('queue', 'enter')
@@ -506,7 +530,18 @@ test('installComposerPredictions 通过占位接入原生按钮与发送快捷�
   await Promise.resolve()
   stopEnter()
   assert.deepEqual(submissions[1], ['键盘发送', 'queue', 'enter'])
-  assert.deepEqual(clearedCalls, [['t1', 'turn-1'], ['t1', 'turn-2'], ['t1', 'turn-4']])
+  assert.deepEqual(clearedCalls, [['t1', 'turn-1']])
+
+  // 编辑器可先于新轮次回显清空，此时不能再次发送旧预测。
+  const session = sessionStore.getSnapshot()
+  sessionStore.set({ ...session, pendingSubmissions: [{ requestId: 'sending' }] })
+  inputState.set(baseContext().inputState)
+  assert.equal(visible(), undefined)
+  assert.deepEqual(clearedCalls, [['t1', 'turn-1']])
+  sessionStore.set({ ...session, running: true, live: { ...session.live, activeTurnId: 'turn-5', lastTurnId: 'turn-5' } })
+  assert.deepEqual(clearedCalls, [['t1', 'turn-1'], ['t1', 'turn-4']])
+  sessionStore.set({ ...session, live: { ...session.live, lastTurnId: 'turn-5' } })
+  assert.equal(visible(), undefined)
 
   for (const stop of [...bindingCleanups, ...cleanups]) stop()
 })

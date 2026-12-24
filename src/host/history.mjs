@@ -98,7 +98,7 @@ export function createHistoryRoutes(socketPath = process.env.DSH_CODEX_SOCKET, o
   const submitFirst = createFirstSubmission(socketPath, submit, permissions, openProject, models, onDraftAccepted)
   const readDraftPlanMode = threadId => planModeOf(permissions.readDraftSettings(threadId))
   const enablePlan = (threadId, signal) => selectPlanMode(socketPath, signal, threadId, 'plan', false, permissions.observeDraftSettings, models.directory)
-  const prompts = createPromptActions(socketPath, permissions, enablePlan, steers, scheduleTitle, models)
+  const prompts = createPromptActions(socketPath, permissions, enablePlan, steers, scheduleTitle, models, titles.schedule)
   const { watchCompact, ...commands } = createCommandActionRoute(socketPath, ownerSignal, submit, permissions, submitFirst,
     models, steers, files?.resolve, prompts, available)
   const route = (path, read) => ({

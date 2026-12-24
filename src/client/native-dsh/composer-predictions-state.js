@@ -25,6 +25,8 @@ export function canDisplayPrediction({
   if (!allowsDirectInput(sessionState)) return false
   if (sessionState.openState !== 'open') return false
   if (sessionState.running || sessionState.live?.hasCompaction) return false
+  // 输入框可能先于原生队列或历史清空，交接期间不能再次展示或发送旧预测。
+  if (sessionState.pendingSubmissions?.length) return false
   if (planActive || sessionState.planChanging || goalActive) return false
   if (queuedCount > 0 || pendingInteractions > 0) return false
   if (modelSelection?.provider && modelSelection.provider !== 'openai') return false
@@ -35,7 +37,7 @@ export function canDisplayPrediction({
 /**
  * 管理单条 Codex 会话预测在浏览器侧的展示与清除（生成与后台采样完全由 Host 端驱动并通过 SSE 推送）。
  * 切走、刷新、会话卸载为 notLoaded、输入后删空均只隐藏而不清除；
- * 仅在用户接受、Esc 忽略、新轮次开始、或会话归档/移除/压缩时清除并通知 Host。
+ * 仅在 Esc 忽略、新轮次开始或会话归档/移除/压缩时清除并通知 Host。
  */
 export function createSessionPredictionTracker({
   onChange,
