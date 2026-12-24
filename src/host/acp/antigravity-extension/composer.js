@@ -111,10 +111,11 @@ export function observeComposer(active, send) {
         // 通过官方编辑器自身的纯文本粘贴逻辑回填，不读取或替换系统剪贴板。
         restoring = true
         const input = field
-        const data = new DataTransfer()
-        data.setData('text/plain', value)
+        const event = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: new DataTransfer() })
+        // Firefox 会为合成事件另建 DataTransfer，必须填入编辑器实际收到的对象。
+        event.clipboardData.setData('text/plain', value)
         input.focus({ preventScroll: true })
-        input.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }))
+        input.dispatchEvent(event)
         await Promise.resolve()
         return input === field && input.isConnected && active() && text() === value
       } catch { return false } finally { restoring = false }

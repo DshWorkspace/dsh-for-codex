@@ -509,10 +509,11 @@ test('页面端口随会话解绑，旧窗口的编辑、回填和文件导航�
   assert.equal(open().current.text, 'draft')
 })
 
-test('主输入框保留中文及换行，忽略输入法确认、其他编辑器及换页清空，点击和快捷键提交均不丢稿', async t => {
+async function composerFixture(t) {
   const { observeComposer } = await import('../src/host/acp/antigravity-extension/composer.js')
   const doc = new EventTarget()
-  const field = { isConnected: true, matches: () => true, contains: el => el === field, closest: () => field }
+  const field = Object.assign(new EventTarget(), { isConnected: true, matches: () => true,
+    contains: el => el === field, closest: () => field, focus() {} })
   const state = text => ({ toJSON: () => ({ root: { type: 'root', children: [{ type: 'paragraph',
     children: text ? [{ type: 'text', text }] : [] }] } }) })
   let editorState = state(''), changed
@@ -534,6 +535,11 @@ test('主输入框保留中文及换行，忽略输入法确认、其他编辑�
     editorState = state(text)
     changed({ editorState, tags: new Set(tags), dirtyElements: new Set(['root']), dirtyLeaves: new Set() })
   }
+  return { composer, doc, field, messages, update, deactivate() { active = false } }
+}
+
+test('主输入框保留中文及换行，忽略输入法确认、其他编辑器及换页清空，点击和快捷键提交均不丢稿', async t => {
+  const { doc, field, messages, update, deactivate } = await composerFixture(t)
   const key = (target, changes = {}) => {
     const event = Object.assign(new Event('keydown'), { key: 'Enter', ...changes })
     Object.defineProperty(event, 'target', { value: target })
@@ -559,8 +565,32 @@ test('主输入框保留中文及换行，忽略输入法确认、其他编辑�
   update('回车换行')
   key(field)
   update('回车\n换行')
-  active = false
+  deactivate()
   update('其他会话')
   assert.deepEqual(messages.slice(2), [['submit', '一\n二'], ['edit', '三'], ['submit', '三'], ['edit', '四'], ['edit', '手动清空'], ['edit', ''],
     ['edit', '回车换行'], ['submit', '回车换行'], ['continued', '回车换行'], ['edit', '回车\n换行']])
+})
+
+test('草稿回填使用粘贴事件实际提供的剪贴数据，已有输入时不覆盖', async t => {
+  class DataTransfer {
+    values = new Map()
+    setData(type, text) { this.values.set(type, text) }
+    getData(type) { return this.values.get(type) ?? '' }
+  }
+  // Firefox 创建自己的 clipboardData，忽略传给构造函数的 DataTransfer。
+  class ClipboardEvent extends Event {
+    clipboardData = new DataTransfer()
+  }
+  pageGlobals(t, { DataTransfer, ClipboardEvent })
+  const { composer, field, update, messages } = await composerFixture(t)
+  const pasted = []
+  field.addEventListener('paste', event => {
+    const text = event.clipboardData.getData('text/plain')
+    pasted.push(text)
+    update(text)
+  })
+  assert.equal(await composer.restore('第一行\n第二行'), true)
+  assert.equal(await composer.restore('另一条草稿'), false)
+  assert.deepEqual(pasted, ['第一行\n第二行'])
+  assert.deepEqual(messages, [['editor', '']])
 })
