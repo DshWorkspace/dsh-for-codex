@@ -12,7 +12,7 @@ import { installMessageSearch } from '../native-dsh/message-search.jsx'
 import { installTurnFork } from '../native-dsh/turn-fork.jsx'
 import { installTurnRevert } from '../native-dsh/turn-revert.jsx'
 import { adaptSlot } from '../native-dsh/slot-adapter.js'
-import { installAntigravityWeb } from './antigravity-web.jsx'
+import { deferAntigravityRead, installAntigravityWeb } from './antigravity-web.jsx'
 
 function installCatalogAccess(ctx, combined) {
   const access = ctx.remoteAccess
@@ -79,7 +79,8 @@ function installReading(ctx, combined, agents) {
   installReadingAcknowledgements(ctx, sessions, { state,
     async acknowledge(id) {
       const target = sessions.acpSession(id)
-      if (target) target.source.sessions.mark(target.raw, false)
+      if (!target || (target.source.web && deferAntigravityRead(target.source.sessions.binding(target.raw)))) return
+      target.source.sessions.mark(target.raw, false)
     },
   })
   return () => {

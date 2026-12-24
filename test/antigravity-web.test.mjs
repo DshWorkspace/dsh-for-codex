@@ -16,7 +16,7 @@ import { background, input, notification, sessionId, step } from './support/acp-
 import { acpAgentPresets, hubParent } from '../src/shared/acp-presets.js'
 import { acpAgentMetadata, readAcpAgents } from '../src/host/acp-configuration.mjs'
 import { createAcpRuntime } from '../src/host/acp/routes.mjs'
-import { installAntigravityBridge, openAntigravityFrame } from '../src/client/native-acp/antigravity-bridge.js'
+import { installAntigravityBridge, openAntigravityFrame, parkAntigravityFrame, disposeAntigravityFrame } from '../src/client/native-acp/antigravity-bridge.js'
 import { acpSourcesChanged } from '../src/client/native-acp/settings-state.js'
 
 const preset = acpAgentPresets.find(agent => agent.id === 'antigravity')
@@ -44,7 +44,7 @@ test('宿主只接受当前 iframe 与回环来源的扩展消息，不能调用
   const replies = [], paths = []
   const origin = 'http://localhost:59123'
   const child = { postMessage(data, target) { assert.equal(target, origin); replies.push(data) } }
-  const open = installAntigravityBridge({ contentWindow: child }, origin, {}, { navigate: path => paths.push(path) }, owner.signal)
+  const { open } = installAntigravityBridge({ contentWindow: child }, origin, {}, { navigate: path => paths.push(path) }, owner.signal)
   function send(overrides, message) {
     const data = { type: 'postmessage-rpc', channel: 'agy-ext-extension-api', source: 'antigravity-iframe',
       requestId: 1, rpcPath: '/gemini_coder.agent_ui_toolkit.iframe.ExtensionApi/OnDidChangeUrl',
@@ -459,16 +459,21 @@ test('关页逐条释放，原生锁保留占用，外部续聊换进程时不�
   warm.close()
 })
 
-test('侧栏通过同一页面切换历史，只认目标导航，切换未完成或进程变化则重新直达', async t => {
+function navigationFixture(t) {
   const previous = { window: globalThis.window, document: globalThis.document }
   const events = globalThis.window = new EventTarget()
   globalThis.document = { baseURI: 'http://localhost/' }
   t.after(() => Object.assign(globalThis, previous))
   let url = 'http://localhost:3333/#test'
-  const loads = [], requested = [], ready = [], adopted = [], drafts = []
+  const loads = [], requested = [], ready = [], adopted = [], drafts = [], views = [], messages = []
+  let discarded = 0
+  const origin = () => new URL(url).origin
   const frame = {
+    removeAttribute(name) { assert.equal(name, 'src') },
     contentWindow: { postMessage(message) {
-      if (message.channel === 'agy-ext-antigravity-api') requested.push(message.payload.cascadeId)
+      if (message.channel !== 'agy-ext-antigravity-api') return
+      messages.push(message)
+      if (message.rpcPath.endsWith('/OpenConversation')) requested.push(message.payload.cascadeId)
     } },
     set src(value) { loads.push(new URL(value)) },
   }
@@ -477,10 +482,17 @@ test('侧栏通过同一页面切换历史，只认目标导航，切换未完�
     data: { source: 'antigravity-iframe', type: 'postmessage-rpc', channel: 'agy-ext-extension-api',
       requestId: 1, rpcPath: '/gemini_coder.agent_ui_toolkit.iframe.ExtensionApi/' + method, payload },
   }))
-  const navigate = id => receive('OnDidChangeUrl', { path: '/c/' + id })
+  const navigate = id => receive('OnDidChangeUrl', { path: id ? '/c/' + id : '/' })
+  function reply(path, request = messages.at(-1)) {
+    events.dispatchEvent(Object.assign(new Event('message'), {
+      source: frame.contentWindow, origin: origin(),
+      data: { ...request, source: 'antigravity-iframe', error: false, payload: { path } },
+    }))
+  }
   t.mock.method(globalThis, 'fetch', (_, { signal, body }) => {
     const { view, sessionId, cwd } = JSON.parse(body)
     if (view) return Response.json({ session: { sessionId } })
+    views.push({ sessionId, signal })
     return new Response(new ReadableStream({ start(controller) {
       controller.enqueue(new TextEncoder().encode(JSON.stringify({ url, view: sessionId, workspaceUri: pathToFileURL(cwd).href }) + '\n'))
       signal.addEventListener('abort', () => controller.close())
@@ -492,11 +504,22 @@ test('侧栏通过同一页面切换历史，只认目标导航，切换未完�
     owner?.abort()
     owner = new AbortController()
     connections.push(openAntigravityFrame(frame, { id: 'fixture' }, { sessionId: id, cwd }, 'light', {
-      ready: () => ready.push(id), adopt: row => adopted.push(row.sessionId), draft: () => drafts.push(id), failed: assert.fail,
+      ready: confirmed => { if (confirmed) ready.push(id) },
+      adopt: row => adopted.push(row.sessionId), draft: same => drafts.push([id, same]), failed: assert.fail,
     }, owner.signal))
     await delay(0)
   }
-  t.after(() => { owner?.abort(); return Promise.all(connections) })
+  function leave() {
+    owner.abort()
+    parkAntigravityFrame(frame, () => { discarded++ })
+  }
+  t.after(() => { owner?.abort(); disposeAntigravityFrame(frame); return Promise.all(connections) })
+  return { select, leave, loads, views, requested, ready, adopted, drafts, messages, receive, reply, navigate,
+    replace() { url = 'http://localhost:3334/#replacement' }, discarded: () => discarded }
+}
+
+test('侧栏连续选择只排队最后目标，进程变化时重新直达', async t => {
+  const { select, loads, requested, ready, adopted, drafts, receive, reply, navigate, replace } = navigationFixture(t)
   await select('one')
   receive('OnAntigravityReady')
   navigate('one')
@@ -511,36 +534,159 @@ test('侧栏通过同一页面切换历史，只认目标导航，切换未完�
   navigate('two')
   assert.deepEqual(ready, ['one', 'two'])
   await select('three')
+  await select('skipped')
   await select('four')
-  navigate('three')
-  receive('OnAntigravityReady')
-  navigate('four')
   assert.deepEqual(requested, ['two', 'three'])
-  assert.deepEqual(loads.map(url => url.pathname), ['/c/one', '/c/four'])
+  navigate('three')
+  assert.deepEqual(requested, ['two', 'three', 'four'])
+  navigate('four')
+  assert.deepEqual(loads.map(url => url.pathname), ['/c/one'])
   assert.deepEqual(ready, ['one', 'two', 'four'])
-  url = 'http://localhost:3334/#replacement'
+  replace()
   await select('five')
   assert.equal(loads.at(-1).pathname, '/c/five')
   assert.equal(loads.at(-1).port, '3334')
   receive('OnAntigravityReady')
   navigate('five')
-  await select('web-new-' + randomUUID())
+  const draftId = 'web-new-' + randomUUID()
+  await select(draftId)
   assert.equal(loads.at(-1).pathname, '/')
   receive('OnAntigravityReady')
   receive('OnDidStartConversation', { cascadeId: 'new' })
   navigate('new')
   await delay(0)
   assert.deepEqual(adopted, ['new'])
-  assert.equal(loads.length, 4)
-  receive('OnDidChangeUrl', { path: '/' })
-  assert.equal(drafts.length, 1)
+  assert.equal(loads.length, 3)
+  navigate()
+  reply('/')
+  assert.deepEqual(drafts, [[draftId, true]])
   await select('web-new-' + randomUUID())
-  assert.equal(loads.length, 4)
+  assert.equal(loads.length, 3)
   const other = join(process.cwd(), 'other')
   await select('six', other)
   navigate('six')
-  receive('OnDidChangeUrl', { path: '/' })
+  navigate()
+  reply('/')
+  assert.deepEqual(drafts.at(-1), ['six', false])
   await select('web-new-' + randomUUID(), other)
-  assert.equal(loads.length, 5)
+  assert.equal(loads.length, 4)
   assert.equal(loads.at(-1).searchParams.get('workspaceUri'), pathToFileURL(other).href)
+})
+
+test('离开 agy 退到首页并关闭视图，快速返回同一会话也必须等两次导航确认', async t => {
+  const f = navigationFixture(t)
+  await f.select('one')
+  f.receive('OnAntigravityReady')
+  f.navigate('one')
+  f.leave()
+  assert.equal(f.views[0].signal.aborted, true)
+  const home = f.messages.at(-1)
+  assert.ok(home.rpcPath.endsWith('/NewConversation'))
+  assert.equal(home.payload.workspaceUri, pathToFileURL(process.cwd()).href)
+  await f.select('two')
+  await f.select('one')
+  assert.deepEqual(f.views.map(v => v.signal.aborted), [true, true, false])
+  f.reply('/', home)
+  f.navigate('one')
+  assert.deepEqual(f.requested, [])
+  f.navigate()
+  assert.deepEqual(f.requested, ['one'])
+  f.receive('OnDidSendChatMessage', { cascadeId: 'late' })
+  assert.deepEqual(f.ready, ['one'])
+  f.navigate('one')
+  assert.deepEqual(f.ready, ['one', 'one'])
+  f.navigate()
+  f.reply('/c/one')
+  f.navigate('late')
+  f.reply('/c/one')
+  await delay(0)
+  assert.deepEqual(f.drafts, [])
+  assert.deepEqual(f.adopted, [])
+  assert.equal(f.loads.length, 1)
+})
+
+test('后台首页不创建草稿，Hub 换代后重新加载，未确认初始路由或离开草稿时卸载', async t => {
+  const f = navigationFixture(t)
+  await f.select('one')
+  f.receive('OnAntigravityReady')
+  f.navigate()
+  assert.deepEqual(f.ready, [])
+  assert.equal(f.drafts.length, 0)
+  f.leave()
+  assert.equal(f.discarded(), 1)
+  await f.select('two')
+  f.receive('OnAntigravityReady')
+  f.navigate('two')
+  f.leave()
+  f.navigate()
+  f.receive('OnDidStartConversation', { cascadeId: 'late' })
+  assert.equal(f.drafts.length, 0)
+  f.replace()
+  await f.select('three')
+  assert.equal(f.loads.at(-1).port, '3334')
+  assert.equal(f.loads.at(-1).pathname, '/c/three')
+  await f.select('web-new-' + randomUUID())
+  f.receive('OnAntigravityReady')
+  f.navigate()
+  f.leave()
+  assert.equal(f.discarded(), 2)
+  assert.deepEqual(f.adopted, [])
+})
+
+test('退回首页超时销毁隐藏页，导航超时只加载最新目标', async t => {
+  const f = navigationFixture(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  await f.select('one')
+  f.receive('OnAntigravityReady')
+  f.navigate('one')
+  f.leave()
+  t.mock.timers.tick(5000)
+  assert.equal(f.discarded(), 1)
+  await f.select('two')
+  f.receive('OnAntigravityReady')
+  f.navigate('two')
+  await f.select('three')
+  await f.select('four')
+  t.mock.timers.tick(5000)
+  assert.deepEqual(f.loads.map(url => url.pathname), ['/c/one', '/c/two', '/c/four'])
+  f.receive('OnAntigravityReady')
+  f.navigate('four')
+  assert.deepEqual(f.ready, ['one', 'two', 'four'])
+})
+
+test('退回首页后忽略过期路由，后台确实重新打开历史时卸载', async t => {
+  const f = navigationFixture(t)
+  await f.select('one')
+  f.receive('OnAntigravityReady')
+  f.navigate('one')
+  f.leave()
+  f.navigate()
+  f.navigate('one')
+  f.reply('/')
+  assert.equal(f.discarded(), 0)
+  f.navigate('two')
+  f.reply('/c/two')
+  assert.equal(f.discarded(), 1)
+  assert.deepEqual(f.drafts, [])
+  assert.deepEqual(f.adopted, [])
+})
+
+test('回切后等不到首页确认时只重载当前目标，旧页核对回执不能创建草稿', async t => {
+  const f = navigationFixture(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  await f.select('one')
+  f.receive('OnAntigravityReady')
+  f.navigate('one')
+  f.navigate()
+  const stale = f.messages.at(-1)
+  f.leave()
+  await f.select('two')
+  f.reply('/', stale)
+  assert.deepEqual(f.drafts, [])
+  t.mock.timers.tick(5000)
+  assert.deepEqual(f.loads.map(url => url.pathname), ['/c/one', '/c/two'])
+  assert.equal(f.discarded(), 0)
+  f.receive('OnAntigravityReady')
+  f.navigate('two')
+  assert.deepEqual(f.ready, ['one', 'two'])
 })

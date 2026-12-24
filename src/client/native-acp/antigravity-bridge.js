@@ -32,6 +32,7 @@ function preferences(agentId) {
 /** 使用官方扩展的窗口消息契约。只接受本次 iframe 的消息，不代理编辑器、终端和语言服务。 */
 export function installAntigravityBridge(frame, origin, storage, callbacks, signal) {
   let sequence = 0
+  let check
   const send = data => frame.contentWindow?.postMessage({
     source: 'antigravity-extension', type: 'postmessage-rpc', ...data,
   }, origin)
@@ -49,7 +50,10 @@ export function installAntigravityBridge(frame, origin, storage, callbacks, sign
       case 'RequestAgentEditsState':
       case 'RequestDiffZonesState': return { states: [] }
       case 'OnAntigravityReady': callbacks.ready(); return {}
-      case 'OnDidChangeUrl': callbacks.navigate(payload.path); return {}
+      case 'OnDidChangeUrl':
+        check = undefined
+        callbacks.navigate(payload.path)
+        return {}
       case 'OnDidStartConversation':
       case 'OnDidSendChatMessage': callbacks.sent(payload.cascadeId); return {}
       case 'OnDidChangeConversations': callbacks.changed(payload.conversations); return {}
@@ -66,19 +70,97 @@ export function installAntigravityBridge(frame, origin, storage, callbacks, sign
     if (event.origin !== origin || event.source !== frame.contentWindow || !event.source) return
     const data = event.data
     if (data?.type === 'dsh-agy-ready') return callbacks.extensionReady?.()
-    if (data?.source !== 'antigravity-iframe' || data.type !== 'postmessage-rpc'
-      || data.channel !== 'agy-ext-extension-api' || data.error != null
+    if (data?.source !== 'antigravity-iframe' || data.type !== 'postmessage-rpc') return
+    if (data.channel === 'agy-ext-antigravity-api' && data.rpcPath === outgoing + 'GetUrl'
+      && check && data.requestId === check.id) {
+      const { path, accept } = check
+      check = undefined
+      if (!data.error && data.payload?.path === path) accept()
+      return
+    }
+    if (data.channel !== 'agy-ext-extension-api' || data.error != null
       || typeof data.rpcPath !== 'string' || !data.rpcPath.startsWith(incoming)) return
     const { channel, requestId, rpcPath } = data
     const payload = handle(rpcPath.slice(incoming.length), data.payload ?? {})
     send({ channel, requestId, rpcPath, ...(payload === undefined
       ? { error: true, errorVal: { code: 12, message: 'Unavailable in DSH' } } : { error: false, payload }) })
   }, { signal })
-  return id => request('OpenConversation', { cascadeId: id })
+  return {
+    open: id => request('OpenConversation', { cascadeId: id }),
+    home: workspaceUri => request('NewConversation', { workspaceUri }),
+    // 官方导航通知没有请求 ID。对会改变 DSH 选择的页内跳转，再向当前窗口核对内存路由。
+    verify(path, accept) {
+      check = { id: sequence + 1, path, accept }
+      request('GetUrl', {})
+    },
+  }
 }
 
-// 只在官方页面已经确认导航后才允许下次复用。切换中途再次点选，直接按最新目标加载。
-const readyFrames = new WeakMap()
+// 窗口和导航属于 iframe，视图流、草稿端口及页面操作只属于当次选择。
+const pages = new WeakMap()
+
+/** 面板卸载或文档换代时一并撤销旧窗口的监听。 */
+export function disposeAntigravityFrame(frame) {
+  const page = pages.get(frame)
+  if (!page) return
+  pages.delete(frame)
+  clearTimeout(page.navigation?.timer)
+  page.owner.abort()
+}
+
+function createPage(frame, agentId, url, workspaceUri) {
+  const owner = new AbortController()
+  const page = { owner, url, workspaceUri }
+  const bridge = installAntigravityBridge(frame, new URL(url).origin, preferences(agentId), {
+    ready: () => page.visit?.ready(),
+    extensionReady: () => page.visit?.extensionReady(),
+    changed: rows => page.visit?.changed(rows),
+    sent: id => page.visit?.sent(id),
+    navigate(path) {
+      const moving = page.navigation
+      if (!moving) {
+        // 后台若自行离开首页，核对实际路由后卸载，避免重连的隐藏页重新占用会话。
+        if (page.discard && path !== '/') bridge.verify(path, () => page.discard?.())
+        else page.visit?.navigate(path)
+        return
+      }
+      if (path !== moving.path) return
+      clearTimeout(moving.timer)
+      page.navigation = undefined
+      page.id = moving.id
+      page.confirmed = true
+      // 上一个请求可能早已被撤销。只让仍然选中的视图决定下一步。
+      page.visit?.show()
+    },
+  }, owner.signal)
+  page.bridge = bridge
+  page.move = id => {
+    page.confirmed = false
+    const timer = setTimeout(() => {
+      if (page.visit) return page.visit.load()
+      disposeAntigravityFrame(frame)
+      // 视图请求仍在等待 Host 时，也要让未退出的文档交还原生锁。
+      frame.removeAttribute('src')
+      page.discard?.()
+    }, 5000)
+    page.navigation = { id, path: id ? '/c/' + id : '/', timer }
+    if (id) bridge.open(id)
+    else bridge.home(workspaceUri)
+  }
+  pages.set(frame, page)
+  return page
+}
+
+/** 只保留已经到达的历史页面。后台首页没有草稿身份，也不持有任何 DSH 会话视图。 */
+export function parkAntigravityFrame(frame, discard) {
+  const page = pages.get(frame)
+  if (!page?.confirmed || !page.id) {
+    disposeAntigravityFrame(frame)
+    return discard()
+  }
+  page.discard = discard
+  page.move()
+}
 
 /** Hub 返回的 URL 只在当前页面使用。保持响应打开以便 Host 跟踪视图释放和进程退出。 */
 export async function openAntigravityFrame(frame, source, info, theme, callbacks, signal) {
@@ -122,36 +204,35 @@ function navigateFrame(frame, agentId, sessionId, theme, { url, view, workspaceU
   signal.throwIfAborted()
   if (callbacks.drafts) target.searchParams.set('dshParent', location.origin)
   const bind = callbacks.drafts && connectAntigravityExtension(frame, target.origin, callbacks, signal)
-  const previous = readyFrames.get(frame)
-  readyFrames.delete(frame)
-  // 官方新建按钮已经回到首页。跨工作区时必须重新传入草稿的 workspaceUri。
-  const reuse = previous?.url === url && (first !== undefined || !previous.id && previous.workspaceUri === workspaceUri)
-  let initialWorkspace = reuse ? previous.workspaceUri : workspaceUri
-  let onboarding = false
+  let page = pages.get(frame)
   let current = first
   let pending
-  let switching = reuse
-  let initialized = reuse
-  let fallback
+  let onboarding = false
   function rememberPage() {
-    readyFrames.set(frame, { url, workspaceUri: initialWorkspace, id: current })
+    const confirmed = page.confirmed
+    page.id = current
+    page.confirmed = true
+    if (!confirmed) callbacks.ready(true)
   }
-  function arrived() {
-    clearTimeout(fallback)
-    switching = false
-    rememberPage()
+  function show() {
+    if (page.navigation) return
+    if (current !== page.id) return page.move(current)
     bind?.(current)
-    callbacks.ready()
+    callbacks.ready(true)
   }
   function load() {
-    switching = initialized = false
-    initialWorkspace = workspaceUri
+    disposeAntigravityFrame(frame)
+    callbacks.loading?.()
+    page = createPage(frame, agentId, url, workspaceUri)
+    page.visit = visit
     frame.src = target.href
   }
-  signal.addEventListener('abort', () => clearTimeout(fallback), { once: true })
+  signal.addEventListener('abort', () => {
+    if (page.visit === visit) page.visit = undefined
+  }, { once: true })
   const claim = async id => {
     if (signal.aborted || !id || current === id || pending === id || !/^[\w-]+$/u.test(id)) return
-    readyFrames.delete(frame)
+    page.confirmed = false
     pending = id
     try {
       // 交接时只发标识。切走后仍让服务记录已启动的任务，但旧页面不能再改变选中项。
@@ -168,61 +249,61 @@ function navigateFrame(frame, agentId, sessionId, theme, { url, view, workspaceU
       if (pending === id) pending = undefined
     }
   }
-  const open = installAntigravityBridge(frame, target.origin, preferences(agentId), {
+  const visit = {
+    load, show,
     extensionReady() {
-      if (initialized && !switching) bind?.(current, true)
+      if (page.initialized && !page.navigation) bind?.(current, true)
     },
     ready() {
-      if (initialized) return
-      initialized = true
+      if (page.initialized) return
+      page.initialized = true
       bind?.(current)
-      callbacks.ready()
+      // 引导页也需要可见，只有后续目标路由通知才能确认已读。
+      callbacks.ready(false)
     },
     navigate(path) {
-      if (!initialized) return
-      // OpenConversation 的调用回执不能证明导航成功。旧页面迟到的 URL 和发送事件不做交接。
-      if (switching) {
-        if (path === '/c/' + current) arrived()
-        return
-      }
+      if (!page.initialized) return
       if (path === '/onboarding') {
         onboarding = true
-        readyFrames.delete(frame)
+        page.confirmed = false
+        return
       }
-      if (path === '/') {
-        // 首次引导会丢掉 /c/<id>。只恢复用户原来打开的目标，不重发任何输入。
-        if (onboarding && current) open(current)
-        else if (current) {
-          current = pending = undefined
-          // 先让 DSH 取得新建身份，不能把上一条会话的草稿填进已回到首页的编辑器。
-          rememberPage()
-          callbacks.draft()
-          return
-        }
-        if (!current && !pending) {
-          rememberPage()
-          bind?.(current, onboarding)
-        }
+      if (path === '/' && onboarding && current) {
         onboarding = false
+        page.move(current)
+        return
       }
       const id = /^\/c\/([\w-]+)$/u.exec(path)?.[1]
-      if (id && id === current) {
+      if (!id && path !== '/') return
+      if (id === current) {
+        if (pending) return
         rememberPage()
         bind?.(current, onboarding)
         onboarding = false
-      } else if (id) void claim(id)
+        return
+      }
+      // 初始首页可能晚于 OnAntigravityReady 到达。只有已交互的历史才允许新建草稿。
+      if (current && !page.confirmed) return
+      if (id && pending === id) return
+      page.bridge.verify(path, () => {
+        if (signal.aborted || page.visit !== visit || page.navigation) return
+        if (id) return void claim(id)
+        // 旧视图不再接收发送和编辑器通知，首页等草稿视图取得独立引用后再绑定。
+        page.visit = undefined
+        current = pending = undefined
+        rememberPage()
+        callbacks.draft(page.workspaceUri === workspaceUri)
+      })
     },
-    sent(id) { if (initialized && !switching && !current) void claim(id) },
+    sent(id) { if (page.initialized && !page.navigation && !current) void claim(id) },
     changed(rows) {
-      if (!Array.isArray(rows)) return
-      callbacks.changed(rows)
+      if (Array.isArray(rows)) callbacks.changed(rows)
     },
-  }, signal)
-  if (!reuse) load()
-  else if (previous.id === first) arrived()
-  else {
-    // 版本变化或页面未响应时仅重载目标，不重发用户输入。
-    fallback = setTimeout(load, 5000)
-    open(first)
   }
+  // 新建必须确认初始目录。历史会话可在同一 Hub 跨目录导航。
+  if (page?.url !== url || (!page.confirmed && !page.navigation)) return load()
+  if (!first && (page.id || page.navigation || page.workspaceUri !== workspaceUri)) return load()
+  page.discard = undefined
+  page.visit = visit
+  show()
 }
