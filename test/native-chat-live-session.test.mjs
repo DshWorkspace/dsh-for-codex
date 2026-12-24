@@ -48,7 +48,8 @@ const hook = registerHooks({
         IconEditOutlineRegular = null, IconQueueOutlineRegular = null, IconSendOutlineRegular = null,
         IconApiOutlineRegular = null, IconBrowseOutlineRegular = null, IconCodeOutlineRegular = null, IconGlobeOutlineRegular = null,
         IconSparkleRegular = null, IconSearchOutlineRegular = null, IconAgentsOutlineRegular = null, IconTerminalOutlineRegular = null,
-        IconTrashOutlineRegular = null, Tooltip = null`,
+        IconTrashOutlineRegular = null, Tooltip = null, MarkdownText = 'markdown',
+        useMarkdownDelegate = () => ({ fileImages: { resolve: path => '/api/file?path=' + encodeURIComponent(path) } })`,
       react: `export const createElement = (type, props, ...children) => ({ type, props, children }), cloneElement = null, isValidElement = null;
         export const useState = value => [value, () => {}], useCallback = fn => fn, useEffect = () => {}, useId = null, useLayoutEffect = null,
           useMemo = read => read(), useRef = value => ({ current: value }), useSyncExternalStore = null`,
@@ -78,6 +79,7 @@ const { installWorkspaceLinks } = await import('../src/client/native-dsh/workspa
 const { installWorkspacePreview } = await import('../src/client/native-dsh/workspace-preview.js')
 const { installComposer } = await import('../src/client/native-dsh/composer.jsx')
 const { installSubmissionPreview } = await import('../src/client/native-dsh/submission-preview.jsx')
+const { installInlineAudio } = await import('../src/client/native-dsh/inline-audio.jsx')
 const { installNativeQuestions } = await import('../src/client/native-dsh/question-ui.jsx')
 const { AskQuestionRow } = await import('@deepseek-ai/dsh-client-ui-tool/src/client/tool/toolviews/ask-question-row.tsx')
 const { toolDefinition } = await import('@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/tool.ts')
@@ -1287,6 +1289,68 @@ test('已接纳的插话随目标轮中断撤下，回落待发的消息交由�
   await emit({ type: 'queue', submissions: [{ id: 'kept', clientUserMessageId: waiting, input: content }] })
   assert.deepEqual(history.session.getSnapshot().pendingSubmissions, [])
   assert.equal(history.session.projections.faceOf('inbox').getSnapshot()['next-turn'][0].id, 'kept')
+})
+
+test('Codex 完整回复只在显示时嵌入本地音频，原始文本和其他来源保持不变', t => {
+  const assistant = { options: { key: 'assistant-step' }, inject: () => ({}), component: () => null }
+  let fence
+  const ctx = {
+    effect: start => t.after(start()), on: () => () => {},
+    locale: { register: () => () => {}, bind: () => key => key },
+    slots: {
+      entries: name => name === 'conversation.chat.node' ? [assistant] : [],
+      inject: (_, install) => install(),
+      register(options, component) {
+        if (options.name === 'conversation.chat.markdown.fence') fence = { ...options, component }
+      },
+    },
+  }
+  installInlineAudio(ctx, id => id === 'codex:one')
+  const original = [
+    '![分镜](/repo/分镜.png)', '试听', '![播放第四次拟音](第四次.wav)',
+    '[WAV](第四次.wav) · [MP3](第四次.mp3)', '![](<demo 2.MP3>)',
+    '', '![试听](/repo 1/音频 文件.flac)', '', '![短片](file:///repo%201/clip.m4a "说明")',
+  ].join('\r\n')
+  const turns = [{ id: 'turn', status: 'completed', items: [{ id: 'reply', type: 'agentMessage', text: original }] }]
+  const textOf = options => projectCodexTurns(turns, options)
+    .find(({ event }) => event.type === 'assistant/message').event.data.message.content[0].text
+  const text = textOf({ turnWorkingDirectories: { turn: '/repo 1' } })
+  const display = (value, status = 'settled', sessionId = 'codex:one') => {
+    const node = { data: { status, blocks: [{ kind: 'text', text: value }] } }
+    const rendered = assistant.component({ node, sessionId })
+    assert.equal(node.data.blocks[0].text, value)
+    return rendered.props.node.data.blocks[0].text
+  }
+  assert.equal(display(text, 'running'), text)
+  assert.equal(display(text, 'settled', 'dsh'), text)
+  assert.equal(textOf({ forExport: true }), original)
+  const markdown = display(text)
+  assert.ok(markdown.startsWith('![分镜](/repo/分镜.png)\r\n试听\r\n'))
+  assert.ok(markdown.includes('[WAV](/repo%201/第四次.wav) · [MP3](/repo%201/第四次.mp3)'))
+  const players = [...markdown.matchAll(/^```(\S+)(?: (.*))?\n([\s\S]*?)\n```$/gm)].map(([, lang, meta, code]) => {
+    assert.equal(lang, fence.key)
+    const props = { lang, code, meta, sessionId: 'codex:one', children: 'code', t: key => key }
+    assert.equal(fence.component({ ...props, sessionId: 'dsh' }), 'code')
+    let element = fence.component(props)
+    while (typeof element.type === 'function') element = element.type(element.props)
+    assert.equal(element.type, 'audio')
+    assert.equal(element.props.controls, true)
+    assert.equal(element.props.preload, 'none')
+    assert.ok(!element.props.autoPlay)
+    return [element.props['aria-label'], new URL(element.props.src, 'http://localhost').searchParams.get('path')]
+  })
+  assert.deepEqual(players, [
+    ['播放第四次拟音', '/repo 1/第四次.wav'], ['demo 2.MP3', '/repo 1/demo 2.MP3'],
+    ['试听', '/repo 1/音频 文件.flac'], ['短片', '/repo 1/clip.m4a'],
+  ])
+  const untouched = [
+    '![在线](https://example.test/sound.wav)', '![](//server/share/test.wav)', '![图片](/a.wav.png)',
+    '![坏路径](/a%FF.mp3)', '行内 ![试听](/sample.wav)', '[![](/sample.wav)](/file)',
+    '\\![示例](/test.wav)', '`![行内](/test.wav)`', '```md\n![代码](/test.wav)\n```',
+    '    ![缩进](/test.wav)', '<!--\n![注释](/test.wav)\n-->',
+    '```\n![示例](/repo 1/clip.ogg)\n```', '![外部](https://example.test/a clip.opus)',
+  ].join('\n\n')
+  assert.equal(display(untouched), untouched)
 })
 
 test('回执替换临时缩略图并释放草稿后，大图保留选中的图片直到手动关闭', async t => {

@@ -31,6 +31,7 @@ import { installComposer } from './native-dsh/composer.jsx'
 import { installNativeQuestions } from './native-dsh/question-ui.jsx'
 import { installCodexApprovals } from './native-dsh/approval-ui.jsx'
 import { installVisualizePreview } from './native-dsh/visualize-preview.jsx'
+import { installInlineAudio } from './native-dsh/inline-audio.jsx'
 import { installSubagentActivity } from './native-dsh/subagent-activity.jsx'
 import { installProjectWorkspaces } from './native-dsh/project-workspaces.js'
 import { installFileReferences } from './native-dsh/file-references.js'
@@ -116,6 +117,7 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
       installImageViews(ctx)
       installSubmissionPreview(ctx, ownsWorkspace)
       installVisualizePreview(ctx, nativeThreadId)
+      installInlineAudio(ctx, ownsSession)
       installSubagentActivity(ctx, catalog, displaySessionId)
       installTurnFork(ctx)
       installTurnRevert(ctx, nativeThreadId)
