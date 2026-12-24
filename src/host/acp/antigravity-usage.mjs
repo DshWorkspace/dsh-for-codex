@@ -54,6 +54,7 @@ export function antigravityActivity(history, log) {
       answer = tool = 0
     }
     const call = { step: row.step, time: row.time, usage: row.usage, ...row.timing }
+    if (history.forkedFromId) call.inherited = history.forkedThrough == null ? null : row.step <= history.forkedThrough
     if (!row.compaction && typeof row.model === 'string' && row.model) call.model = row.model
     if (row.compaction) call.compaction = true
     if (typeof row.answer === 'string' && row.answer) {
@@ -61,6 +62,7 @@ export function antigravityActivity(history, log) {
       if (candidate?.text.trim() === row.answer.trim()) call.messagePosition = candidate.position
     }
     if (row.tools?.length) {
+      call.toolCount = row.tools.length
       const group = model.tools.slice(tool, tool + row.tools.length)
       tool += row.tools.length
       if (group.length === row.tools.length && group.every((item, i) =>

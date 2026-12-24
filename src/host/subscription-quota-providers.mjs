@@ -1,4 +1,5 @@
 import { acpAgentBrand } from '../shared/acp-presets.js'
+import { antigravityDirectories } from './acp/antigravity-directory.mjs'
 import { fiveHourMinutes, weeklyMinutes } from '../shared/account-quota.js'
 
 const claudeRequest = {
@@ -155,7 +156,10 @@ export async function readSubscriptionQuota(subprocess, startup, signal, request
   switch (brand) {
     case 'grok': return readGrok(subprocess, startup, signal, requestGrokBilling)
     case 'antigravity': {
-      const stdout = await readCommand(subprocess, startup.env, signal, [startup.command, 'usage', '--json'])
+      // usage 子命令不接受目录选项，需放在命令名前，且与受管 Hub 使用同一个登录环境。
+      const paths = startup.connection === 'web-ui' && antigravityDirectories(startup.args.slice(1), startup.env, true)
+      const args = paths ? ['--gemini_dir=' + paths.gemini, '--app_data_dir=' + paths.app] : []
+      const stdout = await readCommand(subprocess, startup.env, signal, [startup.command, ...args, 'usage', '--json'])
       return stdout && !unavailable(stdout) ? antigravityWindows(JSON.parse(stdout)) : []
     }
     case 'claude': return readClaude(subprocess, startup, signal)

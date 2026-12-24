@@ -5,14 +5,14 @@ import { acpRequest } from './transport.js'
 const retryDelay = 60_000
 
 /** 额度读取独立于目录和消息订阅，只有挂载输入栏时才定期查询。 */
-export function createAcpAccountQuota(agent, signal, capabilities) {
+export function createAcpAccountQuota(agent, signal, capabilities, web = false) {
   const store = createSnapshotStore(null)
   const available = () => Boolean(agent.brand || capabilities.getSnapshot()?.quota)
   let pending
 
   async function read() {
     try {
-      const snapshot = await acpRequest('quota', { agentId: agent.id }, signal)
+      const snapshot = await acpRequest('quota', { agentId: agent.id, ...(web && { web: '1' }) }, signal)
       if (available() && !signal.aborted) store.set(snapshot)
     } catch (error) {
       if (signal.aborted || !available()) return

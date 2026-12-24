@@ -143,7 +143,7 @@ test('重装插件后同一常驻 Hub 的新页面读取当前安装的扩展脚
   })
   const installed = join(dir, 'installed')
   const source = new URL('../src/host/acp/antigravity-extension/', import.meta.url)
-  const scripts = ['page.js', 'panel.js', 'composer.js']
+  const scripts = ['page.js', 'panel.js', 'composer.js', 'usage.js']
   async function install(revision) {
     await cp(source, installed, { recursive: true })
     for (const file of scripts) await writeFile(join(installed, file), revision + '/' + file)
@@ -469,6 +469,31 @@ test('本地存储禁止写入时提示失败，当前页仍可查看未确认�
   drafts.submit('保留我')
   assert.equal(drafts.getSnapshot().failed, true)
   assert.equal(drafts.getSnapshot().review[0].text, '保留我')
+})
+
+test('用量通道只发送当前页面的轮尾步号，切换后拒绝迟到和未展示的步骤', async t => {
+  const { connectAntigravityExtension } = await import('../src/client/native-acp/antigravity-extension/channel.js')
+  const opened = []
+  let publish, port
+  const frame = { contentWindow: { postMessage(_, origin, [next]) { port = next; t.after(() => next.close()) } } }
+  const value = { id: 'first', steps: [0, 3], label: '本轮用量', open: step => opened.push(step), private: 'excluded' }
+  const usage = { getSnapshot: () => value, subscribe(fn) { publish = fn; return () => { publish = undefined } } }
+  const bind = connectAntigravityExtension(frame, 'http://localhost:3190', { drafts: fixture()(), usage }, t.signal)
+  bind('first')
+  assert.deepEqual((await once(port, 'message'))[0], { type: 'usage', label: value.label, steps: [0, 3] })
+  const old = port
+  bind('second')
+  old.postMessage({ type: 'usage', step: 3 })
+  assert.deepEqual((await once(port, 'message'))[0].steps, [])
+  value.id = 'second'
+  value.steps = [7]
+  publish()
+  assert.deepEqual((await once(port, 'message'))[0].steps, [7])
+  const called = Promise.withResolvers()
+  value.open = step => { opened.push(step); called.resolve() }
+  for (const step of [3, '7', 7]) port.postMessage({ type: 'usage', step })
+  await called.promise
+  assert.deepEqual(opened, [7])
 })
 
 test('页面端口随会话解绑，旧窗口的编辑、回填和文件导航不影响新会话', async t => {

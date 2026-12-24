@@ -11,6 +11,7 @@ import { AcpSession } from './session.mjs'
 import { AcpHostError, publicAcpError } from './errors.mjs'
 import { openAcpTransport } from './transport.mjs'
 import { antigravityHome } from './antigravity-history.mjs'
+import { createAntigravityCalibration } from './antigravity-calibration.mjs'
 import { createAntigravityHubs } from './antigravity-hub.mjs'
 import { openAntigravityWeb, webConversations } from './antigravity-web.mjs'
 
@@ -39,7 +40,7 @@ function directory(value) {
   return value
 }
 
-function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) {
+function createAgent(ownerSignal, subprocess, remove, changed, location, hubs) {
   const records = new Map()
   const discovered = new Map()
   const changes = new EventTarget()
@@ -48,6 +49,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) 
   let configuration
   let source
   let startup
+  let calibration, sampling
   let current
   let pendingWrites = 0
   const history = createAcpHistory({ records, discovered, session, connect, write, ownerSignal, hubs })
@@ -103,17 +105,26 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) 
   }
 
   function setConfiguration(next) {
+    const previous = startup
     configuration = next
     startup = undefined
     if (next && next.enabled !== false) {
       source = acpAgentSource(next)
       const { command, args = [], env = {}, connection, mcpServers } = next
       startup = { command, args, env, ...(mcpServers && { mcpServers }),
-        ...(connection === 'agent-host' && { connection, profileId, sourceId: next.id }),
+        ...(connection === 'agent-host' && { connection, profileId: location?.id, sourceId: next.id }),
         ...(connection === 'web-ui' && { connection }) }
     }
     if (source) hubs.configure(source.id, startup)
-    quota.configure(source?.brand || (current?.quota && !outdated()) ? startup : undefined)
+    if (!isDeepStrictEqual(previous, startup)) {
+      sampling?.abort()
+      calibration = undefined
+      if (startup?.connection === 'web-ui' && location?.directory) {
+        sampling = new AbortController()
+        calibration = createAntigravityCalibration(location.directory, source.id, startup, AbortSignal.any([ownerSignal, sampling.signal]))
+      }
+    }
+    quota.configure(source?.brand || (current?.quota && !outdated()) ? startup : undefined, calibration?.clear)
     if (outdated()) for (const record of records.values()) record.pauseQueue()
     if (current?.transport.antigravityHome && !current.startup.connection) {
       // 旧进程只保留已接收的操作。目录和历史立即按 Web 模式读取，避免旧 ACP 缓存漏掉新会话，
@@ -314,7 +325,15 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) 
     }
   }
 
-  return { setConfiguration, session, changes, create, list, watch, write, history, quota: quota.read,
+  async function readQuota(web) {
+    const current = calibration
+    const snapshot = await quota.read()
+    if (!web || !current || current !== calibration) return snapshot
+    const rates = await current(snapshot)
+    return current === calibration ? { ...snapshot, rates } : quota.read()
+  }
+
+  return { setConfiguration, session, changes, create, list, watch, write, history, quota: readQuota,
     get home() { return current?.transport.antigravityHome ?? (startup && antigravityHome(startup)) },
     openHub(id, cwd, signal) {
       if (!startup) return hubs.resume(source?.id, id, cwd, signal)
@@ -342,7 +361,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, profileId, hubs) 
 }
 
 /** 通过 DSH 同源路由公布 Agent 名称及原生操作。订阅提供 Host 保存的完整列表和解除订阅函数。 */
-export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgents, referenceTools, changed, profileId) {
+export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgents, referenceTools, changed, location) {
   const runtimes = new Map()
   const hubs = createAntigravityHubs(subprocess, ownerSignal,
     (home, id) => Array.from(runtimes.values()).some(source => source.home === home && source.history.writing(id)),
@@ -359,7 +378,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
       if (!next.has(id)) runtime.setConfiguration(undefined)
     }
     for (const [id, configuration] of next) {
-      const runtime = runtimes.get(id) ?? createAgent(ownerSignal, subprocess, () => runtimes.delete(id), changed, profileId, hubs)
+      const runtime = runtimes.get(id) ?? createAgent(ownerSignal, subprocess, () => runtimes.delete(id), changed, location, hubs)
       runtimes.set(id, runtime)
       runtime.setConfiguration(configuration)
     }
@@ -413,7 +432,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
     route('agents', 'GET', () => json({ agents: summaries })),
     route('quota', 'GET', async request => {
       const { searchParams } = new URL(request.url)
-      return json(await agent(searchParams.get('agentId')).quota())
+      return json(await agent(searchParams.get('agentId')).quota(searchParams.get('web') === '1'))
     }),
     route('sessions', 'GET', async (request, signal) => {
       const query = new URL(request.url).searchParams

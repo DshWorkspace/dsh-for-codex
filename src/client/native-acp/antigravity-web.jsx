@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { sessionFileAddress } from '@deepseek-ai/dsh-util-workspace-path'
 import { WEB_BROWSER_SANDBOX } from '@deepseek-ai/dsh-client-ui-sidebar-browser/src/client/view/IframePresentation.ts'
 import browser from '@deepseek-ai/dsh-client-ui-sidebar-browser/src/client/view/Browser.module.css'
@@ -8,16 +9,17 @@ import { adaptSlot } from '../native-dsh/slot-adapter.js'
 import { SourceMark } from '../native-dsh/source-brand.jsx'
 import { createAntigravityDrafts } from './antigravity-extension/drafts.js'
 import { draftLabels, DraftReview } from './antigravity-extension/review.jsx'
+import { usageLabels, WebUsage } from './antigravity-extension/usage.jsx'
 import { disposeAntigravityFrame, openAntigravityFrame, parkAntigravityFrame } from './antigravity-bridge.js'
 
 const locale = 'acp.antigravity.web'
 const labels = {
-  zh: { ...draftLabels.zh, loading: '正在打开 Antigravity…', retry: '重新连接', occupied: '此会话正在其他入口使用，当前仅供查看。',
+  zh: { ...draftLabels.zh, ...usageLabels.zh, loading: '正在打开 Antigravity…', retry: '重新连接', occupied: '此会话正在其他入口使用，当前仅供查看。',
     failed: '无法连接 Antigravity Web UI。请核对本机登录和 agy 版本，或在 ACP Agents 中切回 ACP。' },
-  en: { ...draftLabels.en, loading: 'Opening Antigravity…', retry: 'Reconnect', occupied: 'Another client owns this conversation. Read-only.',
+  en: { ...draftLabels.en, ...usageLabels.en, loading: 'Opening Antigravity…', retry: 'Reconnect', occupied: 'Another client owns this conversation. Read-only.',
     failed: 'Cannot reach Antigravity Web UI. Check sign-in and the local agy version, or switch to ACP in ACP Agents.' },
 }
-const WebDrafts = createContext(null)
+const WebVisit = createContext(null)
 const Reconnect = createContext(null)
 const opening = new WeakMap()
 
@@ -105,7 +107,7 @@ function HubFrame({ scope, visit, t, busy, discard }) {
     const theme = scope.get('theme')?.getTheme().active.colorScheme ?? 'light'
     const sidebar = scope.get('sidebarRight')
     const callbacks = {
-      failed, drafts: visit.drafts,
+      failed, drafts: visit.drafts, usage: visit.usage,
       openFile: sidebar && ((path, line) => {
         if (!selected() || sidebar.mounted.getSnapshot() !== visit.id) return
         sidebar.openResource(sessionFileAddress(visit.id, path), line ? { params: { line } } : undefined)
@@ -176,7 +178,7 @@ function Main({ scope, combined, t, children }) {
   if (visit?.id !== activeId || (panel && !activeId && !canPark)) {
     setBlocked(undefined)
     if (activeId) {
-      setPanel({ source, visit: { id: sessionId, raw: target.raw, source, info,
+      setPanel({ source, visit: { id: sessionId, raw: target.raw, source, info, usage: createSnapshotStore(null),
         keepDraft: visit?.nextDraft === sessionId, drafts: createAntigravityDrafts(source.id, info) } })
     } else setPanel(canPark ? { source: panel.source } : undefined)
     return null
@@ -192,7 +194,7 @@ function Main({ scope, combined, t, children }) {
   return <>
     {!visit && children}
     {panel && <div hidden={!visit} className={visit ? conversation.root : undefined} data-antigravity-session={visit?.id}>
-      {visit && <WebDrafts.Provider value={visit.drafts}>{children}</WebDrafts.Provider>}
+      {visit && <WebVisit.Provider value={visit}>{children}</WebVisit.Provider>}
       <HubFrame key={panel.source.id} {...{ scope, visit, t, discard }} busy={setBlocked} />
     </div>}
   </>
@@ -218,7 +220,7 @@ export function installAntigravityWeb(ctx, combined, agents) {
   ctx.inject(['uiWorkspace', 'conversation'], scope => {
     adaptSlot(scope, 'main.conversation', () => true, (inject, Native) => ({
       inject, component: function Conversation(props) {
-        const header = useContext(WebDrafts)
+        const header = useContext(WebVisit)
         const held = props.useSessions(list => list.byId[props.sessionId]?.hubActive)
         if (header) return props.renderSlot('conversation.header', {})
         return <>
@@ -228,12 +230,20 @@ export function installAntigravityWeb(ctx, combined, agents) {
       },
     }), { optionalInject: true })
     if (!agents.some(source => source.web)) return
+    const chat = ctx.locale.bind('chat')
+    const label = ctx.locale.bind('codex.performance')
+    const quotaText = ctx.locale.bind('codex.accountQuota')
     // 首发前 DSH 会隐藏标题栏的 utilities，只有角落插槽在空白会话仍然挂载。
     adaptSlot(scope, 'conversation.session.header.corner', () => true, (inject, Native) => ({
       inject, component: function DraftCorner(props) {
-        const drafts = useContext(WebDrafts)
+        const visit = useContext(WebVisit)
+        // 官方页面没有 DSH 输入栏。仍从原生用量插槽取得同一个实时偏好。
+        const performance = visit && scope.slots.entries('conversation.composer.dock')
+          .find(entry => entry.options.id === 'usage')?.inject?.(props.sessionId)?.hooks?.performanceUsage
         return <>
-          {drafts && <DraftReview drafts={drafts} t={t} />}
+          {visit && <DraftReview drafts={visit.drafts} t={t} />}
+          {performance && <WebUsage key={props.sessionId} useProjection={props.useProjection}
+            {...{ visit, performance, t, chat, label, quotaText }} />}
           <Native {...props} />
         </>
       },

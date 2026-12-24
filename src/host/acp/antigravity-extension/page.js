@@ -27,9 +27,22 @@ if (parent !== window && address && address.origin === host && /^https?:$/.test(
     const releasePanel = bindFilePanel(active, event.data.openFile &&
       ((path, line) => port.postMessage({ type: 'openFile', path, line })))
     const composer = observeComposer(active, send)
+    let usage, latestUsage
     port.onmessage = async ({ data }) => {
       if (data?.type === 'release') return close()
       if (!active()) return
+      if (data?.type === 'usage') {
+        latestUsage = data
+        // 重装时旧代理可能还不提供这个模块。用量不可用不能中断草稿与文件通道。
+        if (!usage && data.steps.length) {
+          const module = await import('./usage.js').catch(() => undefined)
+          if (!module || !active() || latestUsage !== data) return
+          usage ??= module.bindUsage(active, step => {
+            if (active()) port.postMessage({ type: 'usage', step })
+          })
+        }
+        return usage?.update(data)
+      }
       if (data?.type === 'restore' && typeof data.text === 'string') {
         send(await composer.restore(data.text) ? 'restored' : 'conflict', data.text)
       }
@@ -38,6 +51,7 @@ if (parent !== window && address && address.origin === host && /^https?:$/.test(
       if (release !== close) return
       release = undefined
       port.close()
+      usage?.close()
       releasePanel()
       composer.close()
     }

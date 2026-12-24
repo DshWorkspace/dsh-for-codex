@@ -20,7 +20,8 @@ message Reply { string text = 1; repeated bytes tools = 7; string visible = 8; }
 message Failure { Detail detail = 3; }
 message Detail { string message = 2; }
 message Time { int64 seconds = 1; int32 nanos = 2; }
-message Metadata { Time created = 1; Tool tool = 4; Time completed = 8; string execution = 12; Source source = 20; }
+message Metadata { Time created = 1; Tool tool = 4; Time completed = 8; ModelUsage usage = 9; string execution = 12; Source source = 20; }
+message ModelUsage { uint64 input = 2; uint64 output = 3; uint64 cached = 5; uint64 thinking = 9; uint64 response = 10; }
 message Tool { string name = 2; }
 message Source { uint32 step = 2; uint32 generation = 3; }
 message Generation { Chat chat = 1; repeated uint32 steps = 2; string execution = 4; }
@@ -164,14 +165,21 @@ export function antigravityTimings(home, sessionId, rows) {
     for (const row of rows.values()) {
       const first = row.input !== input
       input = row.input
-      if (row.compaction || !first && (!row.answer || row.tools.length)) continue
+      if (row.compaction) continue
       if (row.timing && (!first || row.timing.ttftMs != null)) continue
       const reply = read(row.step, planner, row.time)
       if (!reply) continue
-      const { completed, execution, source } = reply.item
+      const { completed, execution, source, usage } = reply.item
       const completedAt = milliseconds(completed)
       if (!(completedAt >= reply.started)) continue
-      const values = { completedAt }
+      const values = { completedAt, callMs: completedAt - reply.started }
+      // 同一秒内可能重写步骤。输入、缓存、输出和拆分全部核对后才能补入推理数。
+      let tokens = row.usage
+      if (tokens && usage && Object.hasOwn(usage, 'response') && Number(usage.input) === tokens.inputTokens
+        && Number(usage.cached) === (tokens.cachedReadTokens ?? 0) && Number(usage.output) === tokens.outputTokens
+        && Number(usage.thinking) + Number(usage.response) === tokens.outputTokens) {
+        tokens = { ...tokens, reasoningTokens: Number(usage.thinking) }
+      }
       if (first) {
         const start = read(Number(input), user, row.inputTime)
         if (start && start.started <= reply.started) {
@@ -193,7 +201,7 @@ export function antigravityTimings(home, sessionId, rows) {
       if (row.timing && row.timing.startedAt === values.startedAt && row.timing.completedAt === completedAt
         && values.ttftMs == null) continue
       result ??= new Map(rows)
-      result.set(row.step, { ...row, timing: values })
+      result.set(row.step, { ...row, timing: values, usage: tokens })
     }
     return result
   }) ?? rows

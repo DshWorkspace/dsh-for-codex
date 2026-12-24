@@ -80,6 +80,8 @@ test('agy 历史使用首个原生请求的首 Token 和最后一次回复的完
   save.run(0, 14, writer().uint32(10).bytes(time(start, 250_000_000)).finish())
   for (const [index, end] of [[1, 2], [3, 6]]) {
     save.run(index, 15, writer().uint32(10).bytes(time(start + index)).uint32(66).bytes(time(start + end))
+      .uint32(74).fork().uint32(16).uint64(20).uint32(24).uint64(10)
+      .uint32(72).uint64(3).uint32(80).uint64(index === 1 ? 7 : 9).ldelim()
       .uint32(98).string('run').uint32(162).fork().uint32(16).uint32(index).ldelim().finish())
   }
   const generation = id => writer().uint32(10).fork().uint32(90).bytes(time(0, 500_000_000)).ldelim()
@@ -103,6 +105,13 @@ test('agy 历史使用首个原生请求的首 Token 和最后一次回复的完
   assert.equal(result.codexStats.ttftTurns, 1)
   assert.equal(result.codexStats.timedTokens, 20)
   assert.equal(result.codexStats.timedMs, 5750)
+  const [call, answer] = result.acpCalls.get('1')
+  assert.equal(call.callMs, 1000)
+  assert.equal(call.toolCount, 1)
+  assert.equal(call.usage.reasoningTokens, 3)
+  assert.equal(answer.usage.reasoningTokens, undefined)
+  assert.equal(result.tokenUsage.reasoningTokens, undefined)
+  assert.equal(result.codexStats.byTurn.get('1').replyStep, 3)
   assert.deepEqual(result.codexTurnEnvironments.get('1'), { cwd, model: 'gemini-high' })
   assert.doesNotMatch(JSON.stringify(f.record.snapshot.agyCalls), /execution|unrelated|question|finished|run/)
   await writeFile(f.full, input(0, 'new') + step(1, 'PLANNER_RESPONSE', 'changed',

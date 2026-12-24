@@ -326,6 +326,8 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
   const idle = idleSummary(summary, next.stepCount)
   const inactive = antigravityInactiveTasks(home, sessionId, next.jobs, idle)
   let parents
+  if (forkedFromId) parents = antigravityParentSteps(home, sessionId)
+  const forkedThrough = parents?.get(forkedFromId)
   // 子智能体既可能主动发消息，也可能由服务代发 idle 通知。普通消息还须有同一父会话的空闲记录。
   let jobs = next.jobs
   for (const job of jobs.values()) {
@@ -373,14 +375,15 @@ export async function readAntigravityHistory(home, sessionId, previous, signal, 
   }
   const ending = !active && end
   if (next === previous && measurements === next.measurements && next.status === status && jobs === next.jobs && parentId === next.toolLabels?.parentId
-    && forkedFromId === next.forkedFromId && isDeepStrictEqual(tasks, next.tasks) && isDeepStrictEqual(progress, next.progress)
+    && forkedFromId === next.forkedFromId && forkedThrough === next.forkedThrough
+    && isDeepStrictEqual(tasks, next.tasks) && isDeepStrictEqual(progress, next.progress)
     && Boolean(ending) === (next.log !== openLog)
     && (!ending || ending.update.error === next.log.at(-1)?.update?.error)) return next
   const log = ending ? openLog.concat(ending) : openLog
   // 管理和发信发生在启动之后，任务结束仍要能回看。只带显示名称，不附带命令和委派正文。
   const toolLabels = parentId || jobs.size ? { parentId, jobs: Object.fromEntries(
     [...jobs.values()].filter(job => typeof job.label === 'string' && job.label).map(job => [job.id, job.label])) } : undefined
-  return { ...next, measurements, jobs, tasks, status, log, openLog, progress, toolLabels, waking, forkedFromId }
+  return { ...next, measurements, jobs, tasks, status, log, openLog, progress, toolLabels, waking, forkedFromId, forkedThrough }
 }
 
 /** agy 会原地重写已落盘步骤，即使 inode 不变且文件变长也不能只看尾行。

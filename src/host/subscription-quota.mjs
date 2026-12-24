@@ -11,14 +11,14 @@ const emptyQuota = { windows: [], retryAt: null }
 export function createSubscriptionQuota(subprocess, ownerSignal, requestGrokBilling, readAcpQuota) {
   let state
 
-  function configure(startup) {
+  function configure(startup, unavailable) {
     if (isDeepStrictEqual(state?.startup, startup)) return
     state?.owner.abort()
     const brand = startup?.connection === 'agent-host' ? 'grok' : acpAgentBrand(startup?.command)
     state = startup ? {
-      startup, owner: new AbortController(), windows: [], retryAt: 0,
-      // Grok 还可能需要启动后台服务，再由 CLI 查询账户。
-      timeout: brand === 'grok' ? 15_000 : 8_000,
+      startup, unavailable, owner: new AbortController(), windows: [], retryAt: 0,
+      // Grok 可能需要启动后台服务，agy 本机刷新两个额度池也可能用满 8 秒。
+      timeout: brand === 'grok' || startup.connection === 'web-ui' ? 15_000 : 8_000,
     } : undefined
   }
 
@@ -44,6 +44,8 @@ export function createSubscriptionQuota(subprocess, ownerSignal, requestGrokBill
         record.windows = windows
         record.updatedAt = Date.now()
         record.stale = false
+        // CLI 明确报告当前账户无额度时撤回校准。超时和临时读取错误不清除历史。
+        if (!windows.length) record.unavailable?.()
       }
     } catch {
       // 瞬时错误可以使用旧读数，账户明确不可用时读取器会返回空快照。

@@ -9,7 +9,7 @@ import { transformSync } from 'esbuild'
 const componentUrl = new URL('../src/client/native-dsh/account-quota.jsx', import.meta.url)
 
 async function loadQuotaSlot() {
-  const primitives = 'export const Button = "button", MenuSurface = "div", Tooltip = props => props.children'
+  const primitives = 'export const Button = "button", MenuSurface = "div", Modal = "dialog", Tooltip = props => props.children'
   const styles = 'export default new Proxy({}, { get: (_, name) => name })'
   const module = source => ({ shortCircuit: true, url: `data:text/javascript,${encodeURIComponent(source)}` })
   const hook = registerHooks({

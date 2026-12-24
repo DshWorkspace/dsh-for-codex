@@ -1,7 +1,7 @@
 import { serveHubProxy } from './hub-proxy.mjs'
 
-// ACP 服务可跨插件重装继续运行。只保留这三个安装路径，不能把页面脚本固定在进程启动时。
-const assets = new Map(['page.js', 'composer.js', 'panel.js'].map(file => [
+// ACP 服务可跨插件重装继续运行。只保留安装路径，不能把页面脚本固定在进程启动时。
+const assets = new Map(['page.js', 'composer.js', 'panel.js', 'usage.js'].map(file => [
   '/_dsh/agy/' + file, new URL(file, import.meta.url),
 ]))
 const script = '<script type="module" src="/_dsh/agy/page.js"></script>'

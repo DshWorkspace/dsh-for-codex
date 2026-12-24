@@ -1,5 +1,30 @@
 import { updateCodexStats } from '../native-dsh/rollout-projection.js'
 import { acpTurnEnded } from '../../shared/acp-history.js'
+import { equivalentTokens } from '../../shared/equivalent-tokens.js'
+import { fiveHourMinutes, weeklyMinutes, liveQuotaWindows } from '../../shared/account-quota.js'
+
+/** 估算只合计同一额度池的新增调用。没有足够历史或分叉边界不明时保留原生 Token。 */
+export function estimateAntigravityUsage(calls, quota) {
+  if (!calls?.length || !quota?.rates?.length || quota.staleUntil) return []
+  const windows = liveQuotaWindows(quota.windows, Date.now())
+  const estimates = []
+  for (const minutes of [fiveHourMinutes, weeklyMinutes]) {
+    let total
+    for (const call of calls) {
+      if (call.inherited) continue
+      const rate = quota.rates.find(row => row.minutes === minutes && row.model === call.model && call.time >= row.since)
+      const window = rate && windows.find(w => w.minutes === minutes && w.key === rate.key)
+      if (!window || call.inherited === null || call.usage?.cacheReadTokens == null || total && total.key !== rate.key) {
+        total = undefined
+        break
+      }
+      total ??= { key: rate.key, minutes, group: window.group, value: 0, branch: call.inherited === false }
+      total.value += equivalentTokens(call.usage) * rate.rate
+    }
+    if (total) estimates.push(total)
+  }
+  return estimates
+}
 
 function count(value) {
   if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value)
@@ -60,6 +85,7 @@ function projectCalls(agyCalls, entries) {
       const inputDelta = input != null && previous != null ? input - previous : undefined
       previous = row.compaction ? undefined : input
       return { index, time: row.time, usage, inputDelta, messageId: messages.get(row.messagePosition),
+        step: row.step, callMs: row.callMs, toolCount: row.toolCount, inherited: row.inherited,
         ...(!row.tools?.length && row.messagePosition != null && replies.get(id) === row.messagePosition && { finalReply: true }),
         ...(row.model && { model: row.model }),
         tools: row.tools?.map(key => ({ id: 'acp:' + id + ':' + key })), ...(row.compaction && { compaction: {} }) }
@@ -198,6 +224,7 @@ export function createAcpUsage() {
       const durationMs = row.durationMs ?? (measured ? end - start : undefined)
       const ttftMs = native?.ttftMs ?? agy?.[0]?.ttftMs
       updates[id] = { calls: details?.length ?? native?.calls ?? row.calls, durationMs, usage,
+        ...(ended && last?.finalReply && last.step != null && { replyStep: last.step }),
         ...(ttftMs != null && { ttftMs }) }
       if (showDetails && ended) {
         const environment = turnEnvironment(row, info?.cwd, native, agy)

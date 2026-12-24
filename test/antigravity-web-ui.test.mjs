@@ -10,9 +10,10 @@ import { acpAgentSource } from '../src/host/acp-configuration.mjs'
 // 首帧还未执行连接副作用。让 React 服务端渲染直接读取当前选择和会话快照。
 async function loadWeb() {
   const stubs = {
+    '@deepseek-ai/dsh-client-store': 'export const createSnapshotStore = () => ({})',
     react: `export * from '${import.meta.resolve('react')}'
       export const useSyncExternalStore = (_, read) => read()`,
-    '@deepseek-ai/dsh-client-ui-primitives': `export const Button = 'button', Modal = 'dialog', UserMessageBubble = 'p',
+    '@deepseek-ai/dsh-client-ui-primitives': `export const Button = 'button', Modal = 'dialog', MenuSurface = 'div', Tooltip = 'span', DisclosureRow = 'div', IconGaugeOutlineRegular = 'svg', IconSparkleRegular = 'svg', UserMessageBubble = 'p',
       useClipboardCopy = null, BrandWordmark = null, FISH_LOGO_PATH = '', FISH_LOGO_VIEWBOX = {}, IconAgentPresetOutlineRegular = 'svg'`,
   }
   const hook = registerHooks({

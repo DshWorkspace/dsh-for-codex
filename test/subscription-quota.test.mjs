@@ -97,6 +97,16 @@ test('Grok Agent Host 和 ACP 兼容新版周额度、旧账单和缺失读数�
   assert.deepEqual(await billing({ ...current, usedPercent: null }), [])
 })
 
+test('Web UI 使用 Hub 配置的登录和会话目录，目录参数位于 usage 子命令之前', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now })
+  const source = { ...agy, connection: 'web-ui', args: ['acp', '--gemini_dir=/profile', '--app_data_dir', 'custom'] }
+  const { read } = runtime(t, [source], ({ argv }) => {
+    assert.deepEqual(argv, [agy.command, '--gemini_dir=/profile', '--app_data_dir=custom', 'usage', '--json'])
+    return { stdout: googleQuota() }
+  })
+  assert.equal((await read(agy.id)).windows[0].remaining, 82)
+})
+
 test('订阅额度按 Agent 读取结构化的周期、模型组和零余量', async t => {
   t.mock.timers.enable({ apis: ['Date'], now })
   const { read } = runtime(t, [agy, claude], ({ argv, stdio, env }) => {
