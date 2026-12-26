@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react'
 import { Button, Menu, Toast, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import controls from '@deepseek-ai/dsh-client-ui-primitives/src/client/ZoomControls.module.css'
 
 const locale = 'codex.speed'
 const labels = {
@@ -50,7 +51,7 @@ export function installModelSpeed(ctx) {
     }
 
     const button = <Tooltip label={hint} side="top" delayMs={300} disabled={open || pending} portal>
-      <Button ref={trigger} variant="ghost" size="sm" disabled={locked} aria-disabled={locked || pending}
+      <Button ref={trigger} variant="ghost" size="sm" className={controls.zoomButton} disabled={locked} aria-disabled={locked || pending}
         aria-busy={pending} icon={<Lightning active={!!active} />}
         {...(direct
           ? { role: 'switch', 'aria-checked': !!active, 'aria-label': tiers[0].name }

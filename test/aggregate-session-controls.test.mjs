@@ -31,6 +31,8 @@ const hook = registerHooks({
       'react-dom': 'export const createPortal = null',
       '@deepseek-ai/dsh-client-ui-workspace/src/client/rows/Rows.module.css': 'export default { hoverTime: "hover-time" }',
       '@deepseek-ai/dsh-client-ui-approval/src/client/ApprovalPanel.module.css': 'export default {}',
+      '@deepseek-ai/dsh-client-ui-conversation/src/client/skeleton/ConversationRoot.module.css': 'export default {}',
+      '@deepseek-ai/dsh-client-ui-primitives/src/client/ZoomControls.module.css': 'export default {}',
       '@deepseek-ai/dsh-client-ui-chat/src/client/chat/ContextBody.module.css': 'export default {}',
       '@deepseek-ai/dsh-client-ui-chat/src/client/chat/MessageItem.module.css': 'export default {}',
       '@deepseek-ai/dsh-client-ui-primitives': `export const Toast = null, Button = null, IconChevronDownOutlineRegular = null,
@@ -490,9 +492,13 @@ test('混排模型菜单各用自己的目录，且 Codex 选择写入原始线�
 
   const picker = slot.inject(displayId)
   await picker.load()
+  const modelControls = available => {
+    const view = slot.component({ ...picker, available, sessionId: displayId, useSession: select => select(state) })
+    return view.type(view.props)
+  }
+  assert.equal(modelControls(false), null, '模型选择不可用时不保留空的按钮组占位')
   const speedControl = () => {
-    const view = slot.component({ ...picker, sessionId: displayId, useSession: select => select(state) })
-    const [speed, native] = view.type(view.props).children
+    const [speed, native] = modelControls(true).children
     assert.strictEqual(native.type, NativePicker)
     return speed && speed.type(speed.props).props.children[0]
   }

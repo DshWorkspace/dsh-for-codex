@@ -1,5 +1,6 @@
-import { createElement, Fragment, useSyncExternalStore } from 'react'
+import { createElement, useSyncExternalStore } from 'react'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import conversation from '@deepseek-ai/dsh-client-ui-conversation/src/client/skeleton/ConversationRoot.module.css'
 import { ModelCatalogDirectory } from '@deepseek-ai/dsh-client-ui-model-selection/src/client/catalog.ts'
 import { ModelDirectory } from '@deepseek-ai/dsh-client-ui-model-selection/src/client/directory.ts'
 import { reasoningEffortForModelSwitch, selectedModelOption, serviceTierForModel, withModelDefault } from '../../shared/model-selection.js'
@@ -204,9 +205,10 @@ export function installModelPicker(ctx, signal, aggregate = false) {
       const { current, pending } = directory
       const tiers = selectedModelOption(directory, current)?.serviceTiers
       const locked = props.locked || !editable
-      // 两个独立的按钮共用当前会话的目录和锁定状态，窄屏折叠模型名称时保留速度入口。
-      return createElement(Fragment, null,
-        props.available && tiers?.length ? createElement(ModelSpeed, {
+      if (!props.available) return null
+      // 模型按钮自带文字留白。复用会话操作组的紧凑间距，避免再叠加工具栏的组间距。
+      return createElement('div', { className: conversation.headerActions },
+        tiers?.length ? createElement(ModelSpeed, {
           key: `${props.sessionId}:${current.provider}:${current.model}`,
           tiers, serviceTier: current.serviceTier, selectSpeed, locked: locked || !!pending,
         }) : null,
