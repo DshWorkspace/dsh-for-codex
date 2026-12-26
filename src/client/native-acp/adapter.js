@@ -63,8 +63,10 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       const info = infos.get(id)
       if (capabilities.getSnapshot()?.agentHost) return !isArchived(id) && !info.running && info.unread
       if (info.parentId || isArchived(id) || info.running || !Object.hasOwn(values, id)) return false
-      return values[id] === null || (!info.blank && !checkingPrompts.has(info)
-        && info.hasPrompts !== false && values[id] < Date.parse(info.updatedAt))
+      if (values[id] === null) return true
+      // 独立 Hub 和嵌入页共用 agy 的查看记录。它只补充自动回执，手动未读仍归本浏览器。
+      const read = agent.connection === 'web-ui' ? Math.max(values[id], info.readThrough ?? 0) : values[id]
+      return !info.blank && !checkingPrompts.has(info) && info.hasPrompts !== false && read < Date.parse(info.updatedAt)
     })
   }
   async function action(sessionId, action, fields) {

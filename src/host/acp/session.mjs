@@ -19,9 +19,9 @@ function contentDigest(content) {
   return createHash('sha256').update(JSON.stringify(content)).digest('hex')
 }
 
-export function acpSessionInfo({ sessionId, cwd, title, updatedAt, archived, running, worktree, model, additionalDirectories, blank, firstPromptId, pinned, unread }) {
+export function acpSessionInfo({ sessionId, cwd, title, updatedAt, archived, running, worktree, model, additionalDirectories, blank, firstPromptId, pinned, unread, readThrough }) {
   const info = { sessionId, cwd }
-  for (const [key, value] of Object.entries({ title, updatedAt, archived, running, worktree, model, additionalDirectories, blank, firstPromptId, pinned, unread })) {
+  for (const [key, value] of Object.entries({ title, updatedAt, archived, running, worktree, model, additionalDirectories, blank, firstPromptId, pinned, unread, readThrough })) {
     if (value != null) info[key] = value
   }
   return info
@@ -190,14 +190,14 @@ export class AcpSession {
     for (const listener of this.#listeners) listener(anchor)
   }
 
-  #setInfo({ title = this.info.title, updatedAt, archived, running, model, worktree, unread, pinned, blank }) {
+  #setInfo({ title = this.info.title, updatedAt, archived, running, model, worktree, unread, readThrough, pinned, blank }) {
     const incomingTime = Date.parse(updatedAt)
     // 原生目录可能晚于会话流写入，仅采纳至少同样新的时间。
     if (Number.isNaN(incomingTime) || incomingTime < Date.parse(this.info.updatedAt)) updatedAt = this.info.updatedAt
     const info = acpSessionInfo({ ...this.info, title, updatedAt, archived: archived ?? this.info.archived,
       // 首发回显或接收回执可能早于目录更新，迟到的空快照不能把会话改回草稿。
       blank: this.info.blank === false ? false : blank ?? this.info.blank,
-      unread: unread ?? this.info.unread, pinned: pinned ?? this.info.pinned,
+      unread: unread ?? this.info.unread, readThrough: readThrough ?? this.info.readThrough, pinned: pinned ?? this.info.pinned,
       running: running ?? this.info.running, model: model ?? this.info.model, worktree: worktree ?? this.info.worktree })
     if (this.info.parentId) info.parentId = this.info.parentId
     if (Object.keys({ ...info, ...this.info }).every(key => info[key] === this.info[key])) return false

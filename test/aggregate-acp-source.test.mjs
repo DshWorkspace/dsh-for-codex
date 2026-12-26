@@ -253,6 +253,30 @@ test('自定义 ACP 来源在握手宣告额度后才请求，普通刷新不重
   assert.equal(reads, 1)
 })
 
+test('独立 agy 的查看回执只清除对应活动的自动未读，手动未读和后续回复不受影响', async t => {
+  const caps = { antigravity: true, sessionCapabilities: { list: {} } }
+  const { source: { sessions } } = await fixture(t, false, caps,
+    { id: 'my-agy', name: 'Antigravity', brand: 'antigravity', connection: 'web-ui' })
+  const row = { ...info }
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ sessions: [row], capabilities: caps }))
+  sessions.mark(rawId, false)
+  const time = Date.parse(info.updatedAt) + 1000
+  row.updatedAt = new Date(time).toISOString()
+  await sessions.refresh()
+  assert.deepEqual(sessions.unreadIds(), [rawId])
+  row.readThrough = time
+  await sessions.refresh()
+  assert.deepEqual(sessions.unreadIds(), [])
+  row.updatedAt = new Date(time + 1).toISOString()
+  await sessions.refresh()
+  assert.deepEqual(sessions.unreadIds(), [rawId])
+  sessions.mark(rawId, true)
+  row.readThrough = time + 1
+  await sessions.refresh()
+  assert.deepEqual(sessions.unreadIds(), [rawId])
+  assert.equal(sessions.receipts.getSnapshot()[rawId], null)
+})
+
 test('Grok 初始化晚于已读回执时核对输入索引，手动未读和后续真实输入仍生效', async t => {
   const { source: { sessions } } = await fixture(t)
   const row = { sessionId: rawId, cwd, updatedAt: '2026-11-25T00:00:00.032Z' }

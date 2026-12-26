@@ -226,6 +226,32 @@ test('Web 目录与历史不启动 ACP，首发按实际工作区登记，目录
   second.close()
 })
 
+test('Web 目录按 agy 查看记录确认对应的活动，已载入的会话也能收到回执', async t => {
+  const f = await fixture(t)
+  f.add(sessionId)
+  const list = async () => (await f.json('sessions', { agentId: 'fixture', web: '1' })).sessions[0]
+  assert.equal((await list()).readThrough, undefined)
+  const read = await f.watch(sessionId, 'fixture', t.signal, false, f.cwd)
+  await read(row => row.status !== 'opening')
+  f.db.exec('ALTER TABLE conversation_summaries ADD COLUMN raw_summary BLOB')
+  const time = 1798000000123
+  function view(nanos, unread = false) {
+    const raw = protobuf.Writer.create().uint32(122).fork().uint32(58).fork()
+      .uint32(8).uint64(1798000000).uint32(16).uint32(nanos).ldelim().uint32(64).bool(unread).ldelim().finish()
+    f.db.prepare('UPDATE conversation_summaries SET raw_summary=?, last_modified_time=?')
+      .run(raw, new Date(time).toISOString())
+  }
+  view(122000000)
+  assert.equal((await list()).readThrough, undefined)
+  view(500000000, true)
+  assert.equal((await list()).readThrough, undefined)
+  view(500000000)
+  const seen = await list()
+  assert.equal(seen.readThrough, time)
+  assert.equal(seen.raw_summary, undefined)
+  assert.equal(f.launches.length, 0)
+})
+
 test('只有定时器占用时 Web 目录显示空闲，原生摘要未变化的唤醒也会通知其他页面', { timeout: 4000 }, async t => {
   const f = await fixture(t)
   f.add(sessionId)

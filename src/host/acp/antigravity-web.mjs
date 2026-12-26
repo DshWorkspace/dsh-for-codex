@@ -10,7 +10,7 @@ export function webConversations(home, cwd) {
   if (!existsSync(path)) return []
   try {
     const rows = mainSummaries(home)
-    return rows.map(webConversation).filter(row => row && (!cwd || row.cwd === cwd))
+    return rows.map(row => webConversation(row)).filter(row => row && (!cwd || row.cwd === cwd))
   } catch {
     throw new AcpHostError('无法读取 Antigravity 本机会话目录，请核对 agy 版本及数据目录。', 503)
   }

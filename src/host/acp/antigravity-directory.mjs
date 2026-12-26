@@ -33,6 +33,11 @@ export function decodeAntigravitySummary(row) {
   try { return summary.decode(row.raw_summary) } catch { return }
 }
 
+// 与目录 last_modified_time 的毫秒精度对齐，不向上取整跨过下一次活动。
+export function summaryMillis(time) {
+  if (time) return Number(time.seconds) * 1000 + Math.floor(time.nanos / 1e6)
+}
+
 /** Hub 和 ACP 共用同一个原生会话库。cli_dir_name 只影响日志及 CLI 设置。 */
 export function antigravityDirectories(args, env, acp = false) {
   const home = (process.platform === 'win32' ? env.USERPROFILE : env.HOME) || homedir()
@@ -57,7 +62,7 @@ export function runningSummary(row) {
 }
 
 // Hub 的本机目录只需要摘要。子会话仍由 antigravitySessions 从已校验的父会话展开。
-export function webConversation(row) {
+export function webConversation(row, raw = decodeAntigravitySummary(row)) {
   if (!row || row.parent_conversation_id || !/^[\w-]+$/.test(row.conversation_id)) return
   let directories
   try {
@@ -68,8 +73,12 @@ export function webConversation(row) {
   const [cwd, ...additionalDirectories] = directories
   if (!cwd) return
   const time = Date.parse(row.last_modified_time)
+  const running = runningSummary(row)
+  // 原生查看只确认当时的活动。不能把较晚的查看时间当成下一轮的已读上限。
+  const read = !running && !raw?.annotations?.unread && summaryMillis(raw?.annotations?.viewed) >= time
   return {
-    sessionId: row.conversation_id, cwd, title: row.title || row.preview || undefined, running: runningSummary(row),
+    sessionId: row.conversation_id, cwd, title: row.title || row.preview || undefined, running,
+    ...(read && { readThrough: time }),
     ...(additionalDirectories.length && { additionalDirectories }),
     ...(Number.isFinite(time) && { updatedAt: new Date(time).toISOString() }),
   }
@@ -78,7 +87,8 @@ export function webConversation(row) {
 // 嵌入模式仍兼容没有原始摘要的旧库。独立侧栏需要额外核实归档和隐藏标记。
 export function mainSummaries(home, withMetadata = false) {
   using db = new DatabaseSync(join(home, 'conversation_summaries.db'), { readOnly: true })
-  const extra = withMetadata ? ', project_id, step_count, raw_summary, nesting_depth, app_data_dir, title AS native_title' : ''
+  const extra = withMetadata ? ', project_id, step_count, raw_summary, nesting_depth, app_data_dir, title AS native_title'
+    : db.prepare('PRAGMA table_info(conversation_summaries)').all().some(column => column.name === 'raw_summary') ? ', raw_summary' : ''
   return db.prepare(`SELECT conversation_id, coalesce(nullif(title, ''), preview) AS title,
     workspace_uris, status, not_fully_idle, killed, last_modified_time${extra}
     FROM conversation_summaries WHERE coalesce(parent_conversation_id, '') = ''`).all()
