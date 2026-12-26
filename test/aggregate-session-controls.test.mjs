@@ -19,7 +19,7 @@ const hook = registerHooks({
   resolve(specifier, context, next) {
     if (specifier === '@deepseek-ai/dsh-client-store') return { shortCircuit: true, url: storeModule }
     const source = {
-      react: `export const createElement = (type, props, ...children) => ({ type, props, children });
+      react: `export const Fragment = Symbol(), createElement = (type, props, ...children) => ({ type, props, children });
         export const useCallback = value => value, useSyncExternalStore = (_subscribe, snapshot) => snapshot(),
           useLayoutEffect = () => {}, useRef = current => ({ current }), cloneElement = null, isValidElement = null
         let state
@@ -33,9 +33,8 @@ const hook = registerHooks({
       '@deepseek-ai/dsh-client-ui-approval/src/client/ApprovalPanel.module.css': 'export default {}',
       '@deepseek-ai/dsh-client-ui-chat/src/client/chat/ContextBody.module.css': 'export default {}',
       '@deepseek-ai/dsh-client-ui-chat/src/client/chat/MessageItem.module.css': 'export default {}',
-      '@deepseek-ai/dsh-client-ui-model-selection/src/client/ModelSelect.module.css': 'export default {}',
       '@deepseek-ai/dsh-client-ui-primitives': `export const Toast = null, Button = null, IconChevronDownOutlineRegular = null,
-        IconChevronRightOutlineRegular = null, IconCheckOutlineRegular = null,
+        Tooltip = null,
         Menu = null, Modal = null, StateDot = null, IconPinFillRegular = null, IconTrashOutlineRegular = null, MenuItemButton = null`,
       './source-brand.jsx': 'export const SourceMark = null, sourceArtwork = () => undefined',
       './stats-view.jsx': 'export const statsLabels = {}; export function CodexStats() {}',
@@ -453,11 +452,13 @@ test('混排模型菜单各用自己的目录，且 Codex 选择写入原始线�
     publishModel: selection => projection.set({ next: selection }),
   }
   const dshCatalog = { default: { provider: 'dsh', model: 'native-model' }, groups: [{ id: 'dsh', models: [{ id: 'native-model' }] }], failures: [] }
-  const modelOption = ({ model }, efforts) => ({ id: model,
-    serviceTiers: model === fallback.model ? [] : [{ id: 'priority', name: 'Fast' }],
+  const priority = { id: 'priority', name: 'Fast' }
+  const ultra = { id: 'ultrafast', name: 'Ultrafast' }
+  const modelOption = ({ model }, efforts, serviceTiers) => ({ id: model, serviceTiers,
     reasoning: { defaultEffort: 'low', efforts: efforts.map(id => ({ id })) } })
   const codexCatalog = { default: before, groups: [{ id: 'openai', models: [
-    modelOption(before, ['low', 'medium', 'high']), modelOption(after, ['low', 'medium', 'high']), modelOption(fallback, ['low']),
+    modelOption(before, ['low', 'medium', 'high'], [priority, ultra]),
+    modelOption(after, ['low', 'medium', 'high'], [priority]), modelOption(fallback, ['low'], []),
   ] }], failures: [] }
   const nativeRequests = []
   const modelCatalog = async () => ({ ok: true, value: dshCatalog })
@@ -489,22 +490,31 @@ test('混排模型菜单各用自己的目录，且 Codex 选择写入原始线�
 
   const picker = slot.inject(displayId)
   await picker.load()
+  const speedControl = () => {
+    const view = slot.component({ ...picker, sessionId: displayId, useSession: select => select(state) })
+    const [speed, native] = view.type(view.props).children
+    assert.strictEqual(native.type, NativePicker)
+    return speed && speed.type(speed.props).props.children[0]
+  }
   assert.deepEqual(picker.directory.getSnapshot().groups, codexCatalog.groups)
   await picker.select({ provider: after.provider, model: after.model })
   assert.deepEqual(nativeRequests, [{ ...dshCatalog.default, sessionId: rawId }])
   assert.deepEqual(codexRequests, [['/api/codex/thread-action', { action: 'model', threadId: rawId, ...after }]])
   assert.deepEqual(projection.getSnapshot().next, after)
 
-  await picker.selectSpeed('priority')
+  const fastButton = () => speedControl().props.children.props
+  assert.equal(fastButton().role, 'switch')
+  assert.equal(fastButton()['aria-checked'], false)
+  await fastButton().onClick()
   assert.deepEqual(codexRequests.at(-1)[1], { action: 'model', threadId: rawId, serviceTier: 'priority' })
   const fast = picker.directory.getSnapshot()
   assert.deepEqual(fast.current, { ...after, serviceTier: 'priority' })
-  assert.equal(fast.groups[0].models[1].badge.text, '⚡')
-  assert.equal(codexCatalog.groups[0].models[1].badge, undefined)
+  assert.equal(fastButton()['aria-checked'], true)
+  assert.deepEqual(fast.groups, codexCatalog.groups)
   assert.equal(slot.inject(rawId).selectSpeed, undefined)
   await picker.select(fallback)
   assert.deepEqual(codexRequests.at(-1)[1], { action: 'model', threadId: rawId, ...fallback, serviceTier: 'default' })
-  assert.equal(picker.directory.getSnapshot().groups[0].models.some(item => item.badge), false)
+  assert.equal(speedControl(), null)
   projection.set({ next: after })
 
   // 原生线程仍是未提供加速的模型，Profile 已预览新的模型。不要对旧模型写入速度。
@@ -515,11 +525,23 @@ test('混排模型菜单各用自己的目录，且 Codex 选择写入原始线�
   modelDraft.set(undefined)
   session.nativeModelSelection = () => after
   state.live.status.type = 'notLoaded'
-  await picker.selectSpeed('priority')
+  await fastButton().onClick()
   assert.deepEqual(modelDraft.getSnapshot(), { serviceTier: 'priority' })
   assert.deepEqual(picker.directory.getSnapshot().current, { ...after, serviceTier: 'priority' })
+  await fastButton().onClick()
+  assert.deepEqual(modelDraft.getSnapshot(), { serviceTier: 'default' })
+  await fastButton().onClick()
   await picker.select(before)
   assert.deepEqual(modelDraft.getSnapshot(), { ...before, serviceTier: 'priority' })
+  const previousCss = globalThis.CSS
+  globalThis.CSS = { supports: () => true }
+  t.after(() => { if (previousCss) globalThis.CSS = previousCss; else delete globalThis.CSS })
+  const menu = speedControl().props
+  assert.deepEqual(menu.items.map(item => item.id), ['default', 'priority', 'ultrafast'])
+  assert.equal(menu.selectedId, 'priority')
+  assert.equal(menu.anchor.props.children.props['aria-haspopup'], 'menu')
+  await menu.onSelect('ultrafast')
+  assert.deepEqual(modelDraft.getSnapshot(), { ...before, serviceTier: 'ultrafast' })
   await picker.select(fallback)
   assert.deepEqual(modelDraft.getSnapshot(), { ...fallback, serviceTier: 'default' })
   modelDraft.set({ ...after, reasoningEffort: 'medium' })

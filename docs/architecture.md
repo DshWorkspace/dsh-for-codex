@@ -486,7 +486,7 @@ Host 侧仅在本机 Codex 处于 ChatGPT 订阅登录态时只读拉取并缓�
 
 会话管理复用 DSH 同源连接，转发原生回执更新、改名、置顶和模型设置。模型选择器复用 DSH 原生组件，调用 Codex `model/list` 获取当前 provider 的模型、推理等级和速度，对已加载的线程提交 `thread/settings/update`。输入栏和默认模型设置切换模型时，根据目录保留目标模型支持的当前推理强度，否则采用目标模型的默认档位。未加载会话的选择保存在网页会话草稿中，发送或编辑后重发时确认 Codex 已应用设置再提交消息。
 
-速度菜单通过 DSH 的 `conversation.input.model.options` 和 `conversation.input.model.pane` 显示当前模型的 `serviceTiers`，以档位 ID 写入 `serviceTier`。标准速度使用 `default`，跟随原生设置时省略字段。`thread/read` 不提供速度，网页从创建、恢复回执和设置通知取得当前值，重新打开时从本线程的 `thread_settings_applied` 补齐。只浏览历史不恢复会话。
+速度按钮在 `conversation.input.model` 中与原生模型选择器并列，共用当前会话的目录和锁定状态。按模型的 `serviceTiers` 决定隐藏按钮、直接切换或打开 DSH 菜单。选择后以档位 ID 写入 `serviceTier`。标准速度使用 `default`，跟随原生设置时省略字段。`thread/read` 不提供速度，网页从创建、恢复回执和设置通知取得当前值，重新打开时从本线程的 `thread_settings_applied` 补齐。只浏览历史不恢复会话。
 
 从旧回复分叉或删除本轮及后续对话后，Host 按当前 Profile 的标题设置核对 Codex 实际保留的轮次，用 `thread/name/set` 恢复历史标题，并恢复自动管理状态。首次拟标题、后续自动更新和 DSH 手动改名共用 Profile 标题记录。分支只继承适用的标题变更。原会话回退在已有提交队列中保留对应轮次的拟标题注记，按请求 ID 匹配晚到的结果。编辑旧消息后重发沿用当前标题。
 

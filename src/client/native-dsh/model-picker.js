@@ -1,4 +1,4 @@
-import { createElement, useSyncExternalStore } from 'react'
+import { createElement, Fragment, useSyncExternalStore } from 'react'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { ModelCatalogDirectory } from '@deepseek-ai/dsh-client-ui-model-selection/src/client/catalog.ts'
 import { ModelDirectory } from '@deepseek-ai/dsh-client-ui-model-selection/src/client/directory.ts'
@@ -54,9 +54,6 @@ function filterDirectory(directory, session) {
         if (option && current?.serviceTier) {
           const speed = serviceTierForModel(option, current.serviceTier)
           if (speed !== current.serviceTier) current = { ...current, serviceTier: speed }
-          // 仅修改当前会话的目录副本，复用原生模型角标，不影响共享目录和其他会话。
-          if (speed !== 'default') groups = [{ ...groups[0], models: groups[0].models.map(model =>
-            model === option ? { ...model, badge: { text: '⚡', tone: 'neutral' } } : model) }]
         }
         visible = { ...catalog, current, groups, retainedEffort: editable ? catalog.retainedEffort : saved?.reasoningEffort,
           failures: catalog.failures.filter(failure => failure.id === provider) }
@@ -83,7 +80,7 @@ export function installModelPicker(ctx, signal, aggregate = false) {
     return pendingCatalog
   }
   installModelDefaultSettings(ctx, signal, modelCatalog, loadModelCatalog)
-  installModelSpeed(ctx)
+  const ModelSpeed = installModelSpeed(ctx)
   async function selectModel(sessions, { sessionId, provider, model, reasoningEffort, serviceTier }) {
     const session = sessions.binding(sessionId)?.session
     const state = session?.getSnapshot()
@@ -201,17 +198,19 @@ export function installModelPicker(ctx, signal, aggregate = false) {
         },
       }
     }
-    function CodexPicker({ selectSpeed, renderSlot, ...props }) {
+    function CodexPicker({ selectSpeed, ...props }) {
       const editable = props.useSession(canChangeModel)
-      const { current, groups } = useSyncExternalStore(props.directory.subscribe, props.directory.getSnapshot)
-      const model = selectedModelOption({ groups }, current)
-      return createElement(NativePicker, { ...props, locked: props.locked || !editable,
-        renderSlot(name, owner, ...args) {
-          if (name === 'conversation.input.model.options' || name === 'conversation.input.model.pane') {
-            owner = { ...owner, speedModel: model, serviceTier: current?.serviceTier, selectSpeed }
-          }
-          return renderSlot(name, owner, ...args)
-        } })
+      const directory = useSyncExternalStore(props.directory.subscribe, props.directory.getSnapshot)
+      const { current, pending } = directory
+      const tiers = selectedModelOption(directory, current)?.serviceTiers
+      const locked = props.locked || !editable
+      // 两个独立的按钮共用当前会话的目录和锁定状态，窄屏折叠模型名称时保留速度入口。
+      return createElement(Fragment, null,
+        props.available && tiers?.length ? createElement(ModelSpeed, {
+          key: `${props.sessionId}:${current.provider}:${current.model}`,
+          tiers, serviceTier: current.serviceTier, selectSpeed, locked: locked || !!pending,
+        }) : null,
+        createElement(NativePicker, { ...props, locked }))
     }
     const Picker = aggregate ? function HarnessPicker({ codexModelPicker, ...props }) {
       return createElement(codexModelPicker ? CodexPicker : NativePicker, props)
