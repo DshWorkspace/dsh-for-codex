@@ -1,4 +1,4 @@
-import { bindSidebar, sidebarStore } from './sidebar.js'
+import { bindSidebar, sidebarStore, watchSidebarTimes } from './sidebar.js'
 
 const start = '/_dsh/agy/start'
 const storageKey = 'agy-hub.directory'
@@ -47,6 +47,7 @@ async function sync(key) {
   if (!store) return report(key)
   const lifetime = new AbortController()
   const { signal } = lifetime
+  watchSidebarTimes(store, signal)
   const sidebar = bindSidebar(store, () => /^\/c\/([\w-]+)/.exec(location.pathname)?.[1], () => {
     lifetime.abort()
     report(key)

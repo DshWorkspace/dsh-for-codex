@@ -1,6 +1,38 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { bindSidebar } from '../src/agy-hub/sidebar.js'
+import { bindSidebar, watchSidebarTimes } from '../src/agy-hub/sidebar.js'
+
+test('常驻侧栏按官方组件刷新相对时间，后台暂停，返回前台时使用最新活动', t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: 10000 })
+  const controller = new AbortController()
+  const doc = new EventTarget()
+  const previous = globalThis.document
+  globalThis.document = doc
+  t.after(() => { controller.abort(); globalThis.document = previous })
+  const clock = { textContent: 'now', __reactFiber$test: { return: {
+    memoizedProps: { timeMs: 10000 }, return: { memoizedProps: { cascadeId: 'a' } },
+    type: ({ timeMs }) => ({ type: 'span', props: { children: String(Date.now() - timeMs) } }),
+  } } }
+  const other = { textContent: '不变' }
+  doc.querySelectorAll = () => [clock, other]
+  const item = { lastModifiedTime: { seconds: 10n } }
+  const store = { getState: () => ({ trajectorySummaries: { summaries: { a: item } } }) }
+  watchSidebarTimes(store, controller.signal)
+  t.mock.timers.tick(60000)
+  assert.equal(clock.textContent, '60000')
+  doc.hidden = true
+  t.mock.timers.tick(60000)
+  assert.equal(clock.textContent, '60000')
+  item.lastModifiedTime = { seconds: 120n }
+  doc.hidden = false
+  doc.dispatchEvent(new Event('visibilitychange'))
+  assert.equal(clock.textContent, '10000')
+  assert.equal(other.textContent, '不变')
+  controller.abort()
+  t.mock.timers.tick(60000)
+  doc.dispatchEvent(new Event('visibilitychange'))
+  assert.equal(clock.textContent, '10000')
+})
 
 function row(id, change) {
   return { id, title: id, modified: 2000, running: false, steps: 2, project: 'p', type: 4, source: 0,

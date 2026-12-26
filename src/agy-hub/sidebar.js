@@ -53,12 +53,42 @@ function mergeNative(item, row, previous, projectedRunning) {
   if (Object.keys(patch).length) return { ...item, ...patch }
 }
 
+function reactFiber(node) {
+  const key = Object.keys(node).find(name => name.startsWith('__reactFiber$'))
+  return node[key]
+}
+
+/** agy 1.6.1 的相对时间组件只订阅活动秒数，空闲时不会再渲染。
+ * 用官方无状态组件重新算出文字。只读当前摘要，避免用旧 Fiber 的时间覆盖新回复。 */
+export function watchSidebarTimes(store, signal) {
+  function refresh() {
+    if (document.hidden) return
+    const summaries = store.getState().trajectorySummaries?.summaries
+    for (const node of document.querySelectorAll('span[data-screenshot-volatile]')) {
+      const clock = reactFiber(node)?.return
+      if (typeof clock?.type !== 'function' || clock.memoizedState || !clock.memoizedProps?.timeMs) continue
+      const id = clock.return?.memoizedProps?.cascadeId
+      const seconds = summaries?.[id]?.lastModifiedTime?.seconds
+      if (seconds == null) continue
+      try {
+        const label = clock.type({ timeMs: Number(seconds) * 1000 })
+        const text = label?.props?.children
+        if (label?.type === 'span' && typeof text === 'string' && text !== node.textContent) node.textContent = text
+      } catch {
+        // 官方更换组件时保留原文字，目录订阅仍可正常工作。
+      }
+    }
+  }
+  const timer = setInterval(refresh, 30000)
+  document.addEventListener('visibilitychange', refresh, { signal })
+  signal.addEventListener('abort', () => clearInterval(timer), { once: true })
+}
+
 /** 通过 React Provider 取得官方 Redux，路由切换可能保留上一轮提交的 Fiber。 */
 export function sidebarStore() {
   const node = document.querySelector('[data-lexical-editor="true"], a[href^="/c/"], [data-testid="agent-input-box"]')
   if (!node) return
-  const key = Object.keys(node).find(name => name.startsWith('__reactFiber$'))
-  for (let fiber = node[key]; fiber; fiber = fiber.return) {
+  for (let fiber = reactFiber(node); fiber; fiber = fiber.return) {
     for (const provider of [fiber, fiber.alternate]) {
       const store = provider?.memoizedProps?.value?.store
       if (store?.getState?.()?.trajectorySummaries && store.subscribe && store.dispatch) return store
