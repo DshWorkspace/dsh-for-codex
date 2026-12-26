@@ -1,7 +1,7 @@
 import { isJsonRequest, json, readJsonBody, requestSignal } from './json-route.mjs'
 import { pinnedSectionId } from '../shared/thread-sections.js'
 import { CodexRpcError, withCodexReader } from './app-server.mjs'
-import { updateModelSelection } from './models.mjs'
+import { submissionModel, updateModelSelection, validateModelDraft } from './models.mjs'
 import { threadModelOptions } from './model-preferences.mjs'
 import { submissionRuntime, validateSubmissionSettings } from './conversation-actions.mjs'
 import { resolveWorkspacePaths } from './workspace-paths.mjs'
@@ -32,7 +32,7 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
     async fetch(request) {
       if (!isJsonRequest(request)) return json({ error: '只接受 JSON 请求。' }, 415)
       const input = await readJsonBody(request)
-      const { threadId, action, expectedRevision, name, pinned, provider, model, reasoningEffort,
+      const { threadId, action, expectedRevision, name, pinned, provider, model, reasoningEffort, serviceTier,
         stopActivity, lastTurnId, beforeTurnId, itemId, text, headTurnId, clientUserMessageId,
         modelDraft, permissionDraft, processId } = input ?? {}
       if (typeof threadId !== 'string' || !threadId.trim()) return json({ error: '缺少 Codex 线程 ID。' }, 400)
@@ -66,8 +66,7 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
           && (typeof clientUserMessageId !== 'string' || !clientUserMessageId.trim())) return json({ error: '无效的消息 ID。' }, 400)
         method = 'thread/revert'
         params = { threadId, beforeTurnId }
-      } else if (action !== 'model' || typeof provider !== 'string' || !provider || typeof model !== 'string' || !model
-        || (reasoningEffort !== undefined && typeof reasoningEffort !== 'string')) {
+      } else if (action !== 'model') {
         return json({ error: '无效的会话管理操作。' }, 400)
       }
 
@@ -83,9 +82,16 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
         }
         if (action === 'model') {
           return json(await submit(threadId, () => withCodexReader(socketPath, signal, async request => {
-            const result = await updateModelSelection(request, { threadId, provider, model, reasoningEffort })
-            await models?.remember(threadId, result.selection)
-            return result
+            const chosen = { provider, model, reasoningEffort, serviceTier }
+            validateModelDraft(undefined, chosen)
+            const thread = serviceTier !== undefined ? (await request('thread/read', { threadId })).thread : undefined
+            if (thread) await submissionModel(request, undefined, chosen, thread)
+            const result = await updateModelSelection(request, { threadId, ...chosen },
+              serviceTier !== undefined ? signal : undefined, thread, permissions?.readDraftSettings)
+            // 菜单一次只手选一项。随模型切换清除不兼容的档位时，继续跟随默认速度。
+            await models?.remember(threadId, result.selection, model ? { model } : chosen)
+            const modelDefault = result.selection && await models?.get({ id: threadId, modelProvider: result.selection.provider })
+            return modelDefault ? { ...result, modelDefault } : result
           })))
         }
         if (modifiesHistory || (action === 'archive' && stopActivity !== true)) {
@@ -173,7 +179,10 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
           // 分叉和改名只需要原生记录，源线程可以保持未加载。
           if (action === 'fork') {
             const config = codexTaskToolsConfig(request.socketPath, models?.directory)
-            const result = await request(method, { ...params, ...threadModelOptions(await models?.get(), config) })
+            const preference = await models?.get()
+            const source = preference?.serviceTier && !preference.model ? (await request('thread/read', { threadId })).thread : undefined
+            const selection = await submissionModel(request, preference, undefined, source)
+            const result = await request(method, { ...params, ...threadModelOptions(selection, config) })
             if (forkAtTurn && titles) result.thread = await titles.restoreTitle(request, result.thread, threadId)
             return result
           }

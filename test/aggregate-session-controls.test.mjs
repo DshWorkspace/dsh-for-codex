@@ -33,7 +33,9 @@ const hook = registerHooks({
       '@deepseek-ai/dsh-client-ui-approval/src/client/ApprovalPanel.module.css': 'export default {}',
       '@deepseek-ai/dsh-client-ui-chat/src/client/chat/ContextBody.module.css': 'export default {}',
       '@deepseek-ai/dsh-client-ui-chat/src/client/chat/MessageItem.module.css': 'export default {}',
+      '@deepseek-ai/dsh-client-ui-model-selection/src/client/ModelSelect.module.css': 'export default {}',
       '@deepseek-ai/dsh-client-ui-primitives': `export const Toast = null, Button = null, IconChevronDownOutlineRegular = null,
+        IconChevronRightOutlineRegular = null, IconCheckOutlineRegular = null,
         Menu = null, Modal = null, StateDot = null, IconPinFillRegular = null, IconTrashOutlineRegular = null, MenuItemButton = null`,
       './source-brand.jsx': 'export const SourceMark = null, sourceArtwork = () => undefined',
       './stats-view.jsx': 'export const statsLabels = {}; export function CodexStats() {}',
@@ -452,6 +454,7 @@ test('混排模型菜单各用自己的目录，且 Codex 选择写入原始线�
   }
   const dshCatalog = { default: { provider: 'dsh', model: 'native-model' }, groups: [{ id: 'dsh', models: [{ id: 'native-model' }] }], failures: [] }
   const modelOption = ({ model }, efforts) => ({ id: model,
+    serviceTiers: model === fallback.model ? [] : [{ id: 'priority', name: 'Fast' }],
     reasoning: { defaultEffort: 'low', efforts: efforts.map(id => ({ id })) } })
   const codexCatalog = { default: before, groups: [{ id: 'openai', models: [
     modelOption(before, ['low', 'medium', 'high']), modelOption(after, ['low', 'medium', 'high']), modelOption(fallback, ['low']),
@@ -467,8 +470,9 @@ test('混排模型菜单各用自己的目录，且 Codex 选择写入原始线�
   const codexRequests = []
   const { ctx, commands, signal } = controls(t, { session, remote, entries: { 'conversation.input.model': slot }, async fetch(url, request) {
     if (url.pathname === '/api/codex/models') return Response.json(codexCatalog)
-    codexRequests.push([url.pathname, JSON.parse(request.body)])
-    return Response.json({ selection: after })
+    const params = JSON.parse(request.body)
+    codexRequests.push([url.pathname, params])
+    return Response.json({ selection: { ...after, model: params.model ?? after.model, serviceTier: params.serviceTier } })
   } })
   installModelPicker(ctx, signal, true)
   const removeCommand = ctx.commandUi.register({ name: 'model', available: () => true })
@@ -491,7 +495,33 @@ test('混排模型菜单各用自己的目录，且 Codex 选择写入原始线�
   assert.deepEqual(codexRequests, [['/api/codex/thread-action', { action: 'model', threadId: rawId, ...after }]])
   assert.deepEqual(projection.getSnapshot().next, after)
 
+  await picker.selectSpeed('priority')
+  assert.deepEqual(codexRequests.at(-1)[1], { action: 'model', threadId: rawId, serviceTier: 'priority' })
+  const fast = picker.directory.getSnapshot()
+  assert.deepEqual(fast.current, { ...after, serviceTier: 'priority' })
+  assert.equal(fast.groups[0].models[1].badge.text, '⚡')
+  assert.equal(codexCatalog.groups[0].models[1].badge, undefined)
+  assert.equal(slot.inject(rawId).selectSpeed, undefined)
+  await picker.select(fallback)
+  assert.deepEqual(codexRequests.at(-1)[1], { action: 'model', threadId: rawId, ...fallback, serviceTier: 'default' })
+  assert.equal(picker.directory.getSnapshot().groups[0].models.some(item => item.badge), false)
+  projection.set({ next: after })
+
+  // 原生线程仍是未提供加速的模型，Profile 已预览新的模型。不要对旧模型写入速度。
+  session.nativeModelSelection = () => fallback
+  await picker.selectSpeed('priority')
+  assert.deepEqual(modelDraft.getSnapshot(), { serviceTier: 'priority' })
+  assert.equal(codexRequests.length, 3)
+  modelDraft.set(undefined)
+  session.nativeModelSelection = () => after
   state.live.status.type = 'notLoaded'
+  await picker.selectSpeed('priority')
+  assert.deepEqual(modelDraft.getSnapshot(), { serviceTier: 'priority' })
+  assert.deepEqual(picker.directory.getSnapshot().current, { ...after, serviceTier: 'priority' })
+  await picker.select(before)
+  assert.deepEqual(modelDraft.getSnapshot(), { ...before, serviceTier: 'priority' })
+  await picker.select(fallback)
+  assert.deepEqual(modelDraft.getSnapshot(), { ...fallback, serviceTier: 'default' })
   modelDraft.set({ ...after, reasoningEffort: 'medium' })
   await picker.select({ provider: before.provider, model: before.model })
   assert.deepEqual(modelDraft.getSnapshot(), { ...before, reasoningEffort: 'medium' })
@@ -499,7 +529,7 @@ test('混排模型菜单各用自己的目录，且 Codex 选择写入原始线�
   assert.deepEqual(modelDraft.getSnapshot(), before)
   await picker.select({ provider: fallback.provider, model: fallback.model })
   assert.deepEqual(modelDraft.getSnapshot(), fallback)
-  assert.equal(codexRequests.length, 1)
+  assert.equal(codexRequests.length, 3)
 })
 
 test('混排权限读取和修改指向 Codex 原始线程，DSH 菜单及 General 设置继续使用原服务', async t => {

@@ -7,9 +7,9 @@ import { resolveWorktreeCwd, validateWorktreeSelection, worktreeConflict } from 
 import { addressableThread, canonicalThreadId, readConversationQueue, waitForSubmissionReceipt } from './thread-runtime.mjs'
 import { readLatestTurn } from './live-history.mjs'
 import { isLocalSessionId } from '../shared/local-session.js'
-import { validateModelDraft } from './models.mjs'
+import { submissionModel, validateModelDraft } from './models.mjs'
 import { threadModelOptions } from './model-preferences.mjs'
-import { modelSelectionOf } from '../shared/model-selection.js'
+import { modelSelectionOf, withModelDefault } from '../shared/model-selection.js'
 import { resolveWorkspacePaths } from './workspace-paths.mjs'
 
 function invalid(message) {
@@ -67,10 +67,14 @@ export function createFirstSubmission(socketPath, submit, permissions, openProje
     const { cwd, projectId } = source
     if (!(await stat(cwd).catch(() => null))?.isDirectory()) throw invalid('工作目录不可用，请重新选择。')
     // 从原生空草稿切换到工作树时，手选随草稿迁移。普通分叉不经过这个入口。
-    const inherited = !modelDraft && attempt.nativeDraft && await models?.isManual(source.id)
-    const selectedModel = modelDraft ?? (inherited ? modelSelectionOf(source) : await models?.get())
+    const inherited = attempt.nativeDraft && await models?.manualChoices(source.id)
+    const inheritedTier = inherited?.serviceTier && permissions?.readDraftSettings(source.id)?.serviceTier
+    const inheritedModel = inherited?.model || inheritedTier
+      ? { ...(inherited?.model && modelSelectionOf(source)), ...(inheritedTier && { serviceTier: inheritedTier }) } : undefined
     const destination = worktree ? await resolveWorktreeCwd(cwd, worktree, signal) : cwd
     const create = async (rpc, retain) => {
+      const defaults = await models?.get()
+      const selectedModel = await submissionModel(rpc, withModelDefault(defaults ?? {}, inheritedModel), modelDraft, undefined, destination)
       const project = projectId ?? (worktree && (await openProject(rpc, cwd)).project.id)
       if (permissionDraft !== undefined) {
         if (!permissions) throw invalid('Codex 权限选择不可用。')
@@ -89,7 +93,7 @@ export function createFirstSubmission(socketPath, submit, permissions, openProje
         throw error
       })
       attempt.thread = started.thread
-      attempt.inheritedModel = inherited
+      attempt.inheritedModel = inheritedModel
       attempt.permission = retain?.(started)
       attempt.state = 'ready'
     }
@@ -112,7 +116,7 @@ export function createFirstSubmission(socketPath, submit, permissions, openProje
     const worktree = fields.worktree === undefined ? undefined : validateWorktreeSelection(fields.worktree)
     if (nativeDraft && worktree?.id !== clientUserMessageId) throw invalid('工作树会话需要通过新会话的首条消息启动。')
     const target = digest([cwd, projectId, worktree, modelDraft?.provider, permissionDraft])
-    const fingerprint = digest([action, input, planMode, modelDraft?.model, modelDraft?.reasoningEffort, target])
+    const fingerprint = digest([action, input, planMode, modelDraft?.model, modelDraft?.reasoningEffort, modelDraft?.serviceTier, target])
     const key = JSON.stringify([canonicalThreadId(threadId), clientUserMessageId])
     return submit(threadId, async () => {
       signal.throwIfAborted()
@@ -159,7 +163,7 @@ export function createFirstSubmission(socketPath, submit, permissions, openProje
             : fields.newSession
           await createThread(attempt, source, worktree, modelDraft, permissionDraft, signal)
         }
-        if (attempt.inheritedModel) await models.remember(attempt.thread.id)
+        if (attempt.inheritedModel) await models.remember(attempt.thread.id, undefined, attempt.inheritedModel)
         end = permissions?.holdCreation(attempt.thread.id)
         const write = async (rpc, method, params) => {
           attempt.permission = permissions?.readDraftPermission(attempt.thread.id) ?? attempt.permission

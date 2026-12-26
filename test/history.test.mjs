@@ -3415,6 +3415,37 @@ test('模型目录逐页读取各 Codex provider 的原生模型和等级', asyn
   assert.equal(messages.some(({ method }) => ['thread/start', 'thread/resume'].includes(method)), false)
 })
 
+const fastTier = { id: 'priority', name: 'Fast', description: '2x speed, increased usage' }
+const ultraTier = { id: 'ultrafast', name: 'Ultrafast', description: 'More speed' }
+
+test('速度来自提供方目录，配置别名、模型默认、显式标准和不可用档位互不混淆', async t => {
+  const config = { model: 'native', service_tier: 'fast' }
+  const { get, messages } = await fakeCodex(t, {
+    'config/read': () => ({ result: { config } }),
+    'modelProvider/list': () => ({ result: { data: [{ id: 'test' }], defaultProviderId: 'test' } }),
+    'model/list': () => ({ result: { data: [
+      { model: 'native', serviceTiers: [fastTier, ultraTier], defaultServiceTier: 'ultrafast' },
+      { model: 'other', serviceTiers: [], additionalSpeedTiers: ['fast'] },
+    ] } }),
+  })
+  const read = async () => (await get('/api/codex/models')).json()
+  const catalog = await read()
+  assert.equal(catalog.default.serviceTier, 'priority')
+  assert.deepEqual(catalog.groups[0].models[0].serviceTiers, [fastTier, ultraTier])
+  assert.equal(catalog.groups[0].models[1].serviceTiers, undefined)
+  config.service_tier = null
+  assert.equal((await read()).default.serviceTier, 'ultrafast')
+  config.features = { ultrafast_mode: false }
+  assert.deepEqual((await read()).groups[0].models[0].serviceTiers, [fastTier])
+  const save = selection => postCodex(get, 'model-default', { selection })
+  assert.equal((await save({ serviceTier: 'ultrafast' })).status, 400)
+  assert.equal((await save({ serviceTier: 'fast' })).status, 400)
+  assert.equal((await save({ provider: 'test', model: 'other', serviceTier: 'priority' })).status, 400)
+  assert.deepEqual(await (await save({ serviceTier: 'default' })).json(), { selection: { serviceTier: 'default' } })
+  assert.equal((await save(null)).status, 200)
+  assert.ok(!messages.some(({ method }) => ['thread/start', 'thread/resume', 'config/batchWrite'].includes(method)))
+})
+
 test('Profile 默认模型随设置保存，并应用于各新会话的首次原生操作', async t => {
   const threads = new Map()
   const { openRoutes, directory, messages } = await fakeCodex(t, {
@@ -3422,13 +3453,14 @@ test('Profile 默认模型随设置保存，并应用于各新会话的首次原
     'modelProvider/list': () => ({ result: { data: [{ id: 'test', name: 'Provider' }], defaultProviderId: 'test' } }),
     'model/list': () => ({ result: { data: ['native', 'saved', 'explicit'].map(model => ({
       model, displayName: model, defaultReasoningEffort: 'low',
+      serviceTiers: model === 'saved' ? [fastTier] : [],
       supportedReasoningEfforts: ['low', 'high'].map(reasoningEffort => ({ reasoningEffort })),
     })) } }),
-    'thread/start': ({ cwd, model, modelProvider, config }) => {
+    'thread/start': ({ cwd, model, modelProvider, config, serviceTier }) => {
       const thread = { id: `native-${threads.size}`, cwd, model, modelProvider,
         reasoningEffort: config?.model_reasoning_effort, status: { type: 'idle' } }
       threads.set(thread.id, thread)
-      return { result: { thread } }
+      return { result: { thread, serviceTier } }
     },
     'thread/read': ({ threadId }) => ({ result: { thread: threads.get(threadId) } }),
     'thread/queue/add': () => ({ result: {} }),
@@ -3473,6 +3505,21 @@ test('Profile 默认模型随设置保存，并应用于各新会话的首次原
     [params.modelProvider, params.model, params.config?.model_reasoning_effort])
   assert.deepEqual(starts, [['test', 'saved', 'high'], ['test', 'saved', 'high'], ['test', 'explicit', 'low']])
 
+  const send = (clientUserMessageId, modelDraft) => submit('conversation-action', { action: 'prompt',
+    mode: 'queue', clientUserMessageId, modelDraft, input: [{ type: 'text', text: '选择速度' }] })
+  const fast = { serviceTier: 'priority' }
+  assert.equal((await send('speed-only', fast)).status, 200)
+  assert.equal((await postCodex(get, 'model-default', { selection: { ...selection, ...fast } })).status, 200)
+  assert.equal((await send('from-default')).status, 200)
+  assert.equal((await send('slower', { serviceTier: 'default' })).status, 200)
+  assert.equal((await send('different-model', { ...selection, model: 'explicit' })).status, 200)
+  assert.equal((await send('invalid', { provider: 'test', model: 'explicit', ...fast })).status, 409)
+  assert.deepEqual(messages.filter(({ method }) => method === 'thread/start').slice(3).map(({ params }) =>
+    [params.model, params.config.model_reasoning_effort, params.serviceTier]), [
+    ['saved', 'high', 'priority'], ['saved', 'high', 'priority'], ['saved', 'high', 'default'], ['explicit', 'high', 'default'],
+  ])
+  assert.ok(!messages.some(({ method }) => method === 'thread/resume' || method === 'thread/settings/update'))
+
   assert.equal((await postCodex(get, 'model-default', { selection: null })).status, 200)
   assert.deepEqual((await (await get(workspaceModels)).json()).default, native)
 
@@ -3489,6 +3536,7 @@ test('Profile 默认模型随设置保存，并应用于各新会话的首次原
 
 async function modelSessions(t, handlers = {}) {
   const threads = new Map()
+  const speeds = new Map()
   function add(id, fields) {
     const thread = { id, modelProvider: 'test', model: 'native', reasoningEffort: 'low', cwd: process.cwd(),
       source: 'cli', status: { type: 'idle' }, ...fields }
@@ -3501,23 +3549,26 @@ async function modelSessions(t, handlers = {}) {
     'modelProvider/list': () => ({ result: { data: [{ id: 'test', name: 'Provider' }], defaultProviderId: 'test' } }),
     'model/list': () => ({ result: { data: ['native', 'profile', 'manual'].map(model => ({
       model, displayName: model, defaultReasoningEffort: 'low',
+      serviceTiers: model === 'profile' ? [fastTier, ultraTier] : [fastTier],
       supportedReasoningEfforts: ['low', 'high'].map(reasoningEffort => ({ reasoningEffort })),
     })) } }),
     'thread/read': ({ threadId }) => ({ result: { thread: threads.get(threadId) } }),
     'thread/turns/list': () => ({ result: { data: [] } }),
-    'thread/settings/update': ({ threadId, model, effort }) => {
+    'thread/settings/update': ({ threadId, model, effort, serviceTier }) => {
       if (model === 'rejected') return { error: { code: -32600, message: 'rejected' } }
       const thread = threads.get(threadId)
+      if (serviceTier) speeds.set(threadId, serviceTier)
       Object.assign(thread, { model: model ?? thread.model, reasoningEffort: effort ?? thread.reasoningEffort })
       return { result: {} }
     },
-    'thread/resume': ({ threadId, model, config }) => {
+    'thread/resume': ({ threadId, model, config, serviceTier }) => {
       const thread = threads.get(threadId)
+      if (serviceTier) speeds.set(threadId, serviceTier)
       // Codex 恢复时把单独的强度覆盖也视为模型覆盖，省略模型会回到配置文件的值。
       Object.assign(thread, { model: model ?? (config?.model_reasoning_effort ? 'native' : thread.model),
         reasoningEffort: config?.model_reasoning_effort ?? thread.reasoningEffort,
         status: { type: 'idle' } })
-      return { result: { thread } }
+      return { result: { thread, serviceTier: speeds.get(threadId) ?? 'default' } }
     },
     'thread/fork': ({ threadId, model, modelProvider, config }) => ({ result: {
       thread: add('fork-' + threads.size, { forkedFromId: threadId, model, modelProvider, reasoningEffort: config.model_reasoning_effort }),
@@ -3546,8 +3597,61 @@ async function modelSessions(t, handlers = {}) {
     action: 'model', threadId: source.id, provider: 'test', model, reasoningEffort,
   })
   await set(profile)
-  return { get, open, messages, source, add, prompt, profile, choose, set }
+  return { get, open, messages, source, add, prompt, profile, choose, set, speeds }
 }
+
+test('手选速度与手选模型独立持久化，速度切换只写该字段，插话不切速', async t => {
+  const { source, profile, add, set, get, open, prompt, messages, speeds } = await modelSessions(t, {
+    'turn/steer': () => ({ result: { turnId: 'running' } }),
+  })
+  const chooseSpeed = serviceTier => postCodex(get, 'thread-action', { action: 'model', threadId: source.id, serviceTier })
+  const writes = () => messages.filter(message => message.method === 'thread/settings/update')
+  assert.equal((await chooseSpeed('ultrafast')).status, 409)
+  assert.equal(writes().length, 0)
+  const result = await chooseSpeed('priority')
+  assert.equal(result.status, 200)
+  assert.deepEqual(await result.json(), { selection: { provider: 'test', model: 'native', reasoningEffort: 'low',
+    serviceTier: 'priority' }, modelDefault: profile })
+  assert.deepEqual(writes()[0].params, { threadId: source.id, serviceTier: 'priority' })
+  await set({ ...profile, serviceTier: 'default' })
+  assert.deepEqual(await prompt(source, undefined, open()), ['profile', 'high'])
+  assert.equal(speeds.get(source.id), 'priority')
+  assert.equal(writes().at(-1).params.serviceTier, undefined)
+  assert.equal((await chooseSpeed('default')).status, 200)
+  assert.equal(speeds.get(source.id), 'default')
+
+  const manual = await modelSessions(t)
+  await manual.set({ ...profile, serviceTier: 'priority' })
+  const selection = await manual.choose('manual', 'low')
+  assert.deepEqual((await selection.json()).modelDefault, { serviceTier: 'priority' })
+  assert.deepEqual(await manual.prompt(manual.source, undefined, manual.open()), ['manual', 'low'])
+  assert.equal(manual.speeds.get(manual.source.id), 'priority')
+  assert.deepEqual(manual.messages.findLast(row => row.method === 'thread/settings/update').params,
+    { threadId: manual.source.id, serviceTier: 'priority' })
+  await set({ serviceTier: 'priority' })
+  const active = add('active', { status: { type: 'active' } })
+  const before = writes().length
+  const steered = await postCodex(get, 'conversation-action', { action: 'prompt', mode: 'steer', threadId: active.id,
+    expectedTurnId: 'running', clientUserMessageId: 'now', input: [{ type: 'text', text: '插话' }] })
+  assert.equal(steered.status, 200)
+  assert.equal(writes().length, before)
+})
+
+test('冷恢复与分叉在首次原生操作传速，不支持默认速度的会话使用标准速度', async t => {
+  const { source, profile, add, set, prompt, messages, get, speeds } = await modelSessions(t)
+  await set({ ...profile, serviceTier: 'ultrafast' })
+  const cold = add('cold', { status: { type: 'notLoaded' } })
+  assert.deepEqual(await prompt(cold), ['profile', 'high'])
+  const resume = messages.filter(row => row.method === 'thread/resume')
+  assert.equal(resume.length, 1)
+  assert.equal(resume[0].params.serviceTier, 'ultrafast')
+  assert.equal(messages.some(row => row.method === 'thread/settings/update'), false)
+  assert.equal((await postCodex(get, 'thread-action', { action: 'fork', threadId: source.id })).status, 200)
+  assert.equal(messages.findLast(row => row.method === 'thread/fork').params.serviceTier, 'ultrafast')
+  assert.deepEqual(await prompt(source, { provider: 'test', model: 'manual', reasoningEffort: 'low' }), ['manual', 'low'])
+  assert.equal(speeds.get(source.id) ?? 'default', 'default')
+  assert.ok(!messages.some(row => row.method === 'thread/settings/update' && row.params.serviceTier === 'ultrafast'))
+})
 
 test('默认模型覆盖两种网页分叉，源会话的手选只保护自身', async t => {
   const { get, source, messages, choose, prompt, set } = await modelSessions(t)

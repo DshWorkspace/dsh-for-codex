@@ -15,22 +15,35 @@ export function createModelPreferences(directory) {
   const manual = new Set()
   const observers = new Set()
 
-  function marker(id) {
+  // 继续使用原来的模型标记。速度独立写入，Host 和任务工具并发手选时不会覆盖另一项。
+  function marker(id, kind) {
+    if (!directory) {
+      const key = kind + ':' + id
+      return { get: () => manual.has(key), set: () => manual.add(key) }
+    }
     const key = createHash('sha256').update(id).digest('hex')
-    return createDefaultPreference(join(directory, 'manual-models', key + '.json'), 'manual')
+    return createDefaultPreference(join(directory, kind, key + '.json'), 'manual')
   }
 
-  async function isManual(threadId) {
+  async function manualChoices(threadId, selection) {
     const id = canonicalThreadId(threadId)
-    return directory ? Boolean(await marker(id).get()) : manual.has(id)
+    const [model, serviceTier] = await Promise.all([
+      (!selection || selection.model || selection.reasoningEffort) && marker(id, 'manual-models').get(),
+      (!selection || selection.serviceTier) && marker(id, 'manual-speeds').get(),
+    ])
+    return { model, serviceTier }
   }
 
   async function get(thread) {
     const selection = await defaults.get()
     if (!thread || !selection) return selection
     // 已有线程不能切换提供商。手选标记只决定是否跟随，当前组合始终由 Codex 保存。
-    if (thread.canAcceptDirectInput === false || (selection.provider && selection.provider !== thread.modelProvider)) return null
-    return await isManual(thread.id) ? null : selection
+    if (thread.canAcceptDirectInput === false) return null
+    const choices = await manualChoices(thread.id, selection)
+    const { serviceTier, ...model } = selection
+    const useModel = !choices.model && (!model.provider || model.provider === thread.modelProvider)
+    const result = { ...(useModel && model), ...(!choices.serviceTier && serviceTier !== undefined && { serviceTier }) }
+    return Object.keys(result).length ? result : null
   }
 
   function notify(id, confirmed) {
@@ -40,16 +53,18 @@ export function createModelPreferences(directory) {
   }
 
   return {
-    directory, get, isManual,
+    directory, get, manualChoices,
     async update(change) {
       const selection = await defaults.update(change)
       notify()
       return selection
     },
-    async remember(threadId, confirmed) {
+    async remember(threadId, confirmed, chosen = { model: true }) {
       const id = canonicalThreadId(threadId)
-      if (directory) await marker(id).set(true)
-      else manual.add(id)
+      await Promise.all([
+        (chosen.model || chosen.reasoningEffort) && marker(id, 'manual-models').set(true),
+        chosen.serviceTier && marker(id, 'manual-speeds').set(true),
+      ])
       notify(id, confirmed)
     },
     watch(thread, send, signal) {
@@ -58,9 +73,10 @@ export function createModelPreferences(directory) {
       const observer = { id: canonicalThreadId(thread.id), refresh(confirmed) {
         const current = ++revision
         // 网页旁路连接收不到所有运行时设置通知，手选回执需同时更新其他标签页。
-        if (confirmed) return send({ type: 'model-selection', modelDefault: null, selection: confirmed })
         void get(thread).then(selection => {
-          if (!signal.aborted && revision === current) send({ type: 'model-default', selection })
+          if (signal.aborted || revision !== current) return
+          send(confirmed ? { type: 'model-selection', modelDefault: selection, selection: confirmed }
+            : { type: 'model-default', selection })
         }).catch(() => {})
       } }
       observers.add(observer)
@@ -77,6 +93,7 @@ export function threadModelOptions(selection, taskConfig, resuming) {
   const model = selection?.model ?? (selection?.reasoningEffort && resuming?.model)
   return {
     ...(model && { model }),
+    ...(selection?.serviceTier !== undefined && { serviceTier: selection.serviceTier }),
     ...(!resuming && selection?.provider && { modelProvider: selection.provider }),
     ...(Object.keys(config).length && { config }),
   }

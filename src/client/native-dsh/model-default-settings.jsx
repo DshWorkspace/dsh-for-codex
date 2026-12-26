@@ -1,6 +1,6 @@
 import { PreferenceRow } from '@deepseek-ai/dsh-client-ui-chat/src/client/settings/PreferenceRow.tsx'
 import { useState } from 'react'
-import { configuredModelGroup } from '../../shared/model-selection.js'
+import { configuredModelGroup, selectedModelOption, serviceTierForModel } from '../../shared/model-selection.js'
 import { modelDefaultChanged, writeModelDefault } from '../api.js'
 import { codexSettingsItem, createCodexPreference } from './codex-settings.jsx'
 
@@ -11,12 +11,16 @@ const labels = {
   zh: {
     model: '默认模型', modelDescription: '适用于此 Profile 中未手动选择模型或思考强度的 Codex 会话，包括已有会话和新分支。',
     effort: '默认思考强度', effortDescription: '可用档位由默认模型决定。手动调整任一项后，该会话保留整组设置。',
+    speed: '默认速度', standard: '标准', speedDescription: '适用于未手动选择速度的会话。加速会增加用量。',
+    noSpeed: '当前模型未提供加速选项。',
     follow: '跟随 Codex', following: '跟随 Codex · {value}', loading: '正在读取…',
     retry: '重试', unavailable: '当前模型未提供思考强度选项。',
   },
   en: {
     model: 'Default model', modelDescription: 'Applies to Codex sessions without a manual choice in this profile, including existing sessions and new forks.',
     effort: 'Default reasoning effort', effortDescription: 'Available levels depend on the default model. Choosing either setting in a session keeps both for that session.',
+    speed: 'Default speed', standard: 'Standard', speedDescription: 'Applies to sessions without a manual speed selection. Faster speeds use more of your allowance.',
+    noSpeed: 'This model does not offer faster speeds.',
     follow: 'Follow Codex', following: 'Follow Codex · {value}', loading: 'Loading…',
     retry: 'Retry', unavailable: 'The current model does not advertise reasoning effort levels.',
   },
@@ -31,9 +35,8 @@ function ModelDefaultSettings({ t, useModelDefault, useModelCatalog, load, loadM
   const native = catalog?.default
   const provider = configuredModelGroup(catalog)
   const models = provider?.models ?? []
-  const nativeModel = models.find(model => model.id === native?.model)
-  const selectedModel = saved?.model ? catalog?.groups.find(group => group.id === saved.provider)
-    ?.models.find(model => model.id === saved.model) : nativeModel
+  const nativeModel = selectedModelOption(catalog, native)
+  const selectedModel = saved?.model ? selectedModelOption(catalog, saved) : nativeModel
   const modelValue = !saved?.model ? followCodex
     : saved.provider === provider?.id ? `model:${saved.model}` : `saved:${saved.model}`
   const modelFollowLabel = native?.model ? t('following', { value: nativeModel?.name ?? native.model }) : t('follow')
@@ -45,14 +48,19 @@ function ModelDefaultSettings({ t, useModelDefault, useModelCatalog, load, loadM
   const follow = { id: followCodex, label: t('follow') }
   const modelOptions = [{ id: followCodex, label: modelFollowLabel }, ...models.map(model => ({ id: `model:${model.id}`, label: model.name }))]
   const effortOptions = [...(!saved?.model ? [follow] : []), ...efforts.map(effort => ({ id: effort.id, label: effort.name }))]
+  const tiers = selectedModel?.serviceTiers ?? []
+  const speedValue = saved?.serviceTier ?? followCodex
+  const speedOptions = [follow, { id: 'default', label: t('standard') }, ...tiers.map(tier => ({ id: tier.id, label: tier.name }))]
+  const speedLabel = speedOptions.find(item => item.id === speedValue)?.label ?? speedValue
   const canSelect = settings && catalog && !saving
   const retryOptions = loadError || catalogError ? [{ id: retry, label: t('retry') }] : []
   const loadingOptions = settings && !catalog && !catalogError ? [{ id: 'loading', label: t('loading'), disabled: true }] : []
 
-  async function apply(selection) {
+  async function apply(selection, serviceTier = saved?.serviceTier) {
     setWriteError('')
     try {
-      await save(selection)
+      const target = selection?.model ? selectedModelOption(catalog, selection) : nativeModel
+      await save(serviceTier ? { ...selection, serviceTier: serviceTierForModel(target, serviceTier) } : selection)
     } catch (error) {
       setWriteError(error.message)
     }
@@ -81,6 +89,12 @@ function ModelDefaultSettings({ t, useModelDefault, useModelCatalog, load, loadM
     else void apply({ ...(saved?.model && { provider: saved.provider, model: saved.model }), reasoningEffort: id })
   }
 
+  function selectSpeed(id) {
+    if (!canSelect || id === speedValue) return
+    const { serviceTier, ...model } = saved ?? {}
+    void apply(Object.keys(model).length ? model : null, id === followCodex ? null : id)
+  }
+
   return <>
     <PreferenceRow title={t('model')} description={writeError || loadError || catalogError || t('modelDescription')}
       value={modelValue} selectedLabel={settings ? modelLabel : t(loadError ? 'retry' : 'loading')}
@@ -88,6 +102,9 @@ function ModelDefaultSettings({ t, useModelDefault, useModelCatalog, load, loadM
     <PreferenceRow title={t('effort')} description={settings && catalog && !efforts.length ? t('unavailable') : t('effortDescription')}
       value={effortValue} selectedLabel={settings ? effortLabel : t('loading')}
       options={canSelect ? effortOptions : loadingOptions} onSelect={selectEffort} />
+    <PreferenceRow title={t('speed')} description={settings && catalog && !tiers.length ? t('noSpeed') : t('speedDescription')}
+      value={speedValue} selectedLabel={settings ? speedLabel : t('loading')}
+      options={canSelect ? speedOptions : loadingOptions} onSelect={selectSpeed} />
   </>
 }
 

@@ -320,22 +320,22 @@ test('历史中的整行 /goal 随该轮确认的原生目标创建结果标记'
   assert.deepEqual((await facts.read()).goalInputs, { old: { messageId: 'input', objective: '原始说明' } })
 })
 
-test('计划模式优先使用当前线程的设置检查点，旧轮次和父会话不能覆盖它', async t => {
+test('计划模式和速度采用当前线程的设置检查点，旧轮次和父会话不能覆盖它', async t => {
   await mkdir('.runtime', { recursive: true })
   const dir = await mkdtemp(join(process.cwd(), '.runtime', 'plan-mode-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   const path = join(dir, 'native.jsonl')
   const line = (type, payload) => JSON.stringify({ type, payload }) + '\n'
-  const settings = (thread_id, mode) => line('event_msg', { type: 'thread_settings_applied', thread_id,
-    thread_settings: { collaboration_mode: { mode } } })
+  const settings = (thread_id, mode, service_tier) => line('event_msg', { type: 'thread_settings_applied', thread_id,
+    thread_settings: { collaboration_mode: { mode }, service_tier } })
   await writeFile(path, line('turn_context', { collaboration_mode: { mode: 'default' } }))
   const facts = createRolloutFacts(path, new AbortController().signal, 'child')
   assert.equal((await facts.read()).planMode, 'default')
-  await appendFile(path, settings('child', 'plan') + settings('parent', 'default')
+  await appendFile(path, settings('child', 'plan', 'priority') + settings('parent', 'default', 'ultrafast')
     + line('turn_context', { collaboration_mode: { mode: 'default' } }))
-  assert.equal((await facts.read()).planMode, 'plan')
-  await appendFile(path, settings('child', 'default'))
-  assert.equal((await facts.read()).planMode, 'default')
+  assert.partialDeepStrictEqual(await facts.read(), { planMode: 'plan', serviceTier: 'priority' })
+  await appendFile(path, settings('child', 'default', null))
+  assert.partialDeepStrictEqual(await facts.read({ changesOnly: true }), { planMode: 'default', serviceTier: 'default' })
 })
 
 test('本轮权限按原生轮次记录提供，和后续轮次设置独立更新', async t => {

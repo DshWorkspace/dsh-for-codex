@@ -263,13 +263,17 @@ test('分支按调用轮次或其他会话的进行中轮次排除未完成历�
 
 test('默认模型在任务工具进程中随 Profile 改变，分叉和新建共用设置，显式指定模型优先', { timeout: 8_000 }, async t => {
   const mcp = await standalone(t, (method, params) => {
+    if (method === 'config/read') return { result: { config: {} } }
+    if (method === 'model/list') return { result: { data: ['first', 'second', 'original', 'manual'].map(model =>
+      ({ model, serviceTiers: model === 'manual' ? [] : [{ id: 'priority', name: 'Fast' }] })) } }
     if (method === 'thread/read') return { result: { thread: thread(params.threadId, { model: 'original' }) } }
-    if (method === 'thread/resume') return { result: { thread: thread(callerId), model: 'original', sandbox: { type: 'readOnly' } } }
+    if (method === 'thread/resume') return { result: { thread: thread(callerId), model: 'original',
+      serviceTier: 'ultrafast', sandbox: { type: 'readOnly' } } }
     if (method === 'thread/start' || method === 'thread/fork') return { result: { thread: thread(targetId) } }
     if (method === 'turn/start') return { result: { turn: completed('next') } }
   })
   const set = model => writeFile(join(mcp.directory, 'web-model-default.json'),
-    JSON.stringify({ selection: { model, provider: 'openai', reasoningEffort: 'high' } }))
+    JSON.stringify({ selection: { model, provider: 'openai', reasoningEffort: 'high', serviceTier: 'priority' } }))
   await set('first')
   await mcp.call('fork_thread', {})
   await set('second')
@@ -277,11 +281,15 @@ test('默认模型在任务工具进程中随 Profile 改变，分叉和新建�
   const starts = mcp.calls.filter(([method]) => ['thread/fork', 'thread/start'].includes(method))
   assert.deepEqual(starts.map(([, p]) => [p.modelProvider, p.model, p.config.model_reasoning_effort]),
     [['openai', 'first', 'high'], ['openai', 'second', 'high']])
+  // 分叉跟随 Profile。新建委派继承父线程的速度，但目标模型不支持 Ultrafast。
+  assert.deepEqual(starts.map(([, p]) => p.serviceTier), ['priority', 'default'])
   await mcp.call('send_message_to_thread', { threadId: targetId, prompt: 'Next' })
   await mcp.call('send_message_to_thread', { threadId: targetId, prompt: 'Explicit', model: 'manual' })
   await mcp.call('send_message_to_thread', { threadId: targetId, prompt: 'Again' })
   assert.deepEqual(mcp.calls.filter(([method]) => method === 'turn/start').slice(1).map(([, p]) => [p.model, p.effort]),
     [['second', 'high'], ['manual', undefined], [undefined, undefined]])
+  assert.deepEqual(mcp.calls.filter(([method]) => method === 'turn/start').slice(1).map(([, p]) => p.serviceTier),
+    ['priority', 'default', 'priority'])
 })
 
 test('新建任务继承有效设置，跨会话输入使用工具输出权限及原生转义', { timeout: 8_000 }, async t => {

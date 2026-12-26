@@ -73,6 +73,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
   let ownedPermission
   let legacyPermission
   let savedPlanMode
+  let savedServiceTier
   let followsOwner = false
   let permissionSequence = 0
   let recordedGoal
@@ -309,7 +310,14 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
         settingsChanges++
         pending.add('settingsStamp').add('planMode').add('permission')
         if (value.thread_id) followsOwner = value.thread_id === threadId
-        if (followsOwner || !value.thread_id) savedPlanMode = planModeOf(value.thread_settings) ?? savedPlanMode
+        if (followsOwner || !value.thread_id) {
+          savedPlanMode = planModeOf(value.thread_settings) ?? savedPlanMode
+          // 普通 thread/read 不包含速度。只接受当前线程的设置，忽略分叉前的父线程检查点。
+          if (value.thread_settings?.service_tier !== undefined) {
+            savedServiceTier = value.thread_settings.service_tier ?? 'default'
+            pending.add('serviceTier')
+          }
+        }
         const permission = recordPermission(value.thread_settings)
         if (!permission) return
         // 已开始的旧轮次可以晚写上下文。同一线程的完整设置检查点才是随后权限的依据。
@@ -435,6 +443,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
       if (latest?.turnId) return { turnId: latest.turnId, permission: latest.permission }
     },
     planMode: () => savedPlanMode ?? turns.findLast(turn => turn.planMode)?.planMode,
+    serviceTier: () => savedServiceTier,
     cancelledToolCalls: () => collection('cancelledToolCalls', turns.flatMap(turn =>
       turn.cancelledToolCalls?.map(call => ({ ...call, turnId: turn.id })) ?? [])),
     goalInputs: () => collection('goalInputs', Object.fromEntries(
@@ -501,6 +510,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
     settingsChanges = 0
     ownedPermission = legacyPermission = undefined
     savedPlanMode = undefined
+    savedServiceTier = undefined
     recordedGoal = pendingGoalInput = undefined
     followsOwner = false
     permissionSequence = 0

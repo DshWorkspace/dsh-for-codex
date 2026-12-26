@@ -1,11 +1,12 @@
-import { createElement } from 'react'
+import { createElement, useSyncExternalStore } from 'react'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { ModelCatalogDirectory } from '@deepseek-ai/dsh-client-ui-model-selection/src/client/catalog.ts'
 import { ModelDirectory } from '@deepseek-ai/dsh-client-ui-model-selection/src/client/directory.ts'
-import { reasoningEffortForModelSwitch } from '../../shared/model-selection.js'
+import { reasoningEffortForModelSwitch, selectedModelOption, serviceTierForModel, withModelDefault } from '../../shared/model-selection.js'
 import { readPage, writeThreadAction } from '../api.js'
 import { remoteFailure } from './catalog.js'
 import { installModelDefaultSettings } from './model-default-settings.jsx'
+import { installModelSpeed } from './model-speed.jsx'
 import { replaceMethod } from './replace-method.js'
 import { adaptSlot } from './slot-adapter.js'
 import { codexNativeSessionId } from './codex-session-id.js'
@@ -20,7 +21,7 @@ function canChangeModel({ live, subagent, canAcceptDirectInput }) {
 
 function filterDirectory(directory, session) {
   let source
-  let scope
+  let lastEditable, lastDraft, lastSelection
   let visible
   return {
     subscribe(listener) {
@@ -34,18 +35,28 @@ function filterDirectory(directory, session) {
       const catalog = directory.getSnapshot()
       const editable = canChangeModel(session.getSnapshot())
       const saved = session.projections.faceOf('modelSelection').getSnapshot()?.next
-      const current = (editable ? session.modelDraft.getSnapshot() : undefined) ?? saved ?? (editable ? catalog.current : null)
-      const provider = current?.provider
-      const nextScope = `${provider}:${editable}`
-      if (catalog !== source || nextScope !== scope || current !== visible?.current) {
+      const draft = editable ? session.modelDraft.getSnapshot() : undefined
+      if (catalog !== source || editable !== lastEditable || saved !== lastSelection || draft !== lastDraft) {
         source = catalog
-        scope = nextScope
+        lastEditable = editable
+        lastSelection = saved
+        lastDraft = draft
+        let current = withModelDefault(saved ?? (editable ? catalog.current : null), draft)
+        const provider = current?.provider
         let groups = catalog.groups.filter(group => group.id === provider)
         if (current && (!editable || !groups.some(group => group.models.some(model => model.id === current.model)))) {
           const group = groups[0]
           const existing = group?.models.find(model => model.id === current.model)
           const selected = { id: current.model, name: existing?.name ?? current.model }
           groups = [{ id: provider, name: group?.name ?? provider, models: editable ? [selected, ...group?.models ?? []] : [selected] }]
+        }
+        const option = groups[0]?.models.find(model => model.id === current?.model)
+        if (option && current?.serviceTier) {
+          const speed = serviceTierForModel(option, current.serviceTier)
+          if (speed !== current.serviceTier) current = { ...current, serviceTier: speed }
+          // 仅修改当前会话的目录副本，复用原生模型角标，不影响共享目录和其他会话。
+          if (speed !== 'default') groups = [{ ...groups[0], models: groups[0].models.map(model =>
+            model === option ? { ...model, badge: { text: '⚡', tone: 'neutral' } } : model) }]
         }
         visible = { ...catalog, current, groups, retainedEffort: editable ? catalog.retainedEffort : saved?.reasoningEffort,
           failures: catalog.failures.filter(failure => failure.id === provider) }
@@ -72,25 +83,40 @@ export function installModelPicker(ctx, signal, aggregate = false) {
     return pendingCatalog
   }
   installModelDefaultSettings(ctx, signal, modelCatalog, loadModelCatalog)
-  async function selectModel(sessions, { sessionId, provider, model, reasoningEffort }) {
+  installModelSpeed(ctx)
+  async function selectModel(sessions, { sessionId, provider, model, reasoningEffort, serviceTier }) {
     const session = sessions.binding(sessionId)?.session
     const state = session?.getSnapshot()
     if (!state || !canChangeModel(state)) {
       return { ok: false, error: remoteFailure('此会话当前无法选择模型。') }
     }
-    if (state.localDraft || state.archived || state.live.status.type === 'notLoaded') {
-      const selected = { provider, model, reasoningEffort }
+    const draft = session.modelDraft.getSnapshot()
+    const choice = serviceTier !== undefined ? { serviceTier } : { provider, model, reasoningEffort }
+    const catalog = modelCatalog.getSnapshot().value
+    const option = model && selectedModelOption(catalog, choice)
+    const native = session.nativeModelSelection?.()
+    const projection = session.projections.faceOf('modelSelection')
+    const before = projection.getSnapshot()
+    // 输入栏可能已预览 Profile 的下轮模型。只有新模型支持的速度随下次提交一起生效。
+    const pendingModel = serviceTier && native && native.model !== before?.next?.model
+      && serviceTierForModel(selectedModelOption(catalog, native), serviceTier) !== serviceTier
+    const editingSpeedDraft = draft && (draft.serviceTier || serviceTier)
+    if (state.localDraft || state.archived || state.live.status.type === 'notLoaded' || editingSpeedDraft || pendingModel) {
+      const selected = withModelDefault(draft ?? {}, choice)
+      if (option && selected.serviceTier) selected.serviceTier = serviceTierForModel(option, selected.serviceTier)
       session.modelDraft.set(selected)
       return { ok: true, value: { selected } }
     }
-    const draft = session.modelDraft.getSnapshot()
     try {
-      const projection = session.projections.faceOf('modelSelection')
-      const before = projection.getSnapshot()
-      const { selection } = await writeThreadAction({ action: 'model', threadId: threadIdOf(sessionId), provider, model, reasoningEffort }, signal)
+      // Codex 切换模型时会保留旧速度，即使新模型没有这个档位。
+      const previousSpeed = native?.serviceTier ?? before?.next?.serviceTier
+      if (option && (native?.model ?? before?.next?.model) !== model && serviceTierForModel(option, previousSpeed) !== previousSpeed) {
+        choice.serviceTier = 'default'
+      }
+      const { selection, modelDefault } = await writeThreadAction({ action: 'model', threadId: threadIdOf(sessionId), ...choice }, signal)
       session.modelDraft.clear(draft)
       if (selection && sessions.binding(sessionId)?.session === session && projection.getSnapshot() === before) {
-        session.publishModel(selection, null)
+        session.publishModel(selection, modelDefault ?? null)
       }
       return { ok: true, value: { selected: selection } }
     } catch (error) {
@@ -160,6 +186,7 @@ export function installModelPicker(ctx, signal, aggregate = false) {
       const select = selection => codex ? codex.select(selection) : original.select(selection)
       return { ...original, directory,
         ...(aggregate && { codexModelPicker: true }),
+        selectSpeed: serviceTier => selectModel(scope.sessions, { sessionId, serviceTier }),
         ...(codex && { load: () => codex.load().catch(() => { /* 由原生选择菜单展示错误。 */ }) }),
         select: selection => {
           const { current, groups } = directory.getSnapshot()
@@ -174,9 +201,17 @@ export function installModelPicker(ctx, signal, aggregate = false) {
         },
       }
     }
-    function CodexPicker(props) {
+    function CodexPicker({ selectSpeed, renderSlot, ...props }) {
       const editable = props.useSession(canChangeModel)
-      return createElement(NativePicker, { ...props, locked: props.locked || !editable })
+      const { current, groups } = useSyncExternalStore(props.directory.subscribe, props.directory.getSnapshot)
+      const model = selectedModelOption({ groups }, current)
+      return createElement(NativePicker, { ...props, locked: props.locked || !editable,
+        renderSlot(name, owner, ...args) {
+          if (name === 'conversation.input.model.options' || name === 'conversation.input.model.pane') {
+            owner = { ...owner, speedModel: model, serviceTier: current?.serviceTier, selectSpeed }
+          }
+          return renderSlot(name, owner, ...args)
+        } })
     }
     const Picker = aggregate ? function HarnessPicker({ codexModelPicker, ...props }) {
       return createElement(codexModelPicker ? CodexPicker : NativePicker, props)

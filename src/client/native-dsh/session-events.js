@@ -99,6 +99,8 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   const userQuestions = createSnapshotStore(projectNativeQuestions([]))
   let nativeSelection = modelSelectionOf(thread)
   let modelDefault
+  let receivedSpeed = false
+  let speedConfirmed = false
   const modelSelection = createSnapshotStore({ lastUsed: null, next: nativeSelection })
   const projections = new Map([['todos', todos], ['contextPressure', contextPressure], ['goal', goalProjection], ['plan', planProjection],
     ['contextBreakdown', contextBreakdown], ['tokenUsage', tokenUsage], ['codexStats', codexStats],
@@ -237,12 +239,16 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
 
   // 原生设置通知和 Profile 更新各自到达，始终保留最新的原生值供手选或恢复跟随 Codex 使用。
   function publishModel(native, preference = modelDefault) {
+    // thread/read 返回的模型未带速度，保留最近的设置回执或原生记录。
+    if (native?.serviceTier !== undefined) {
+      if (native !== nativeSelection) speedConfirmed = true
+    } else if (native && nativeSelection?.serviceTier !== undefined) native = { ...native, serviceTier: nativeSelection.serviceTier }
     nativeSelection = native
     modelDefault = preference
     const selection = withModelDefault(native, preference)
     const previous = modelSelection.getSnapshot().next
     if ((previous && selection && previous.provider === selection.provider && previous.model === selection.model
-      && previous.reasoningEffort === selection.reasoningEffort) || previous === selection) return
+      && previous.reasoningEffort === selection.reasoningEffort && previous.serviceTier === selection.serviceTier) || previous === selection) return
     modelSelection.set({ lastUsed: null, next: selection })
   }
 
@@ -674,6 +680,12 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
           lastSavedPermission = saved
           receivedSavedPermission = true
         }
+        if (frame.serviceTier !== undefined) {
+          if (nativeSelection && (receivedSpeed || !speedConfirmed)) {
+            publishModel({ ...nativeSelection, serviceTier: frame.serviceTier })
+          }
+          receivedSpeed = true
+        }
         if (frame.planMode) {
           // 重连后的首次检查点可以补齐断线期间的变化，仍须让位给这次连接后已经收到的确认。
           const initial = lastSavedPlanMode === undefined
@@ -732,6 +744,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
         timeline.reset()
         recordedTurnPermission = undefined
         lastSavedPlanMode = undefined
+        receivedSpeed = speedConfirmed = false
         planRevisionAtConnect = state.getSnapshot().planRevision
         goalRevisionAtConnect = state.getSnapshot().goalRevision
       }
@@ -1098,6 +1111,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
       loadThrough,
       ...createHistoryNavigation(rows, transcript, historyItems, loadTurn, loadHistoryDetails),
       publishModel,
+      nativeModelSelection: () => nativeSelection,
       publishPermission,
       publishPlanMode,
       setPlanChanging: value => state.update(current => { current.planChanging = value }),

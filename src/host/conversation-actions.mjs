@@ -6,7 +6,7 @@ import { isComposerImageUrl } from '../shared/composer-images.js'
 import { fileAttachmentOf, splitFileAttachmentInput } from '../shared/file-attachments.js'
 import { createProjectOpener } from './project-actions.mjs'
 import { readLatestTurn, readThreadTurns } from './live-history.mjs'
-import { updateModelSelection, validateModelDraft } from './models.mjs'
+import { submissionModel, updateModelSelection, validateModelDraft } from './models.mjs'
 import { threadModelOptions } from './model-preferences.mjs'
 import { addressableThread, createThreadSubmissionQueue, findThreadSubmission, isArchived, readConversationQueue, resumeThread,
   unarchiveForSubmission, waitForSubmissionReceipt, waitForThreadActivity } from './thread-runtime.mjs'
@@ -135,13 +135,16 @@ async function submissionThread(request, threadId, fields, permissions) {
 export async function submissionRuntime(request, thread, fields, signal, permissions, models, creationPermission) {
   const { modelDraft, permissionDraft } = fields
   // 首发已经用创建时的默认值选定目标，重试不能因 Profile 改动而换模型。
-  const selection = modelDraft ?? (fields.newSession || fields.worktree ? undefined : await models?.get(thread))
+  const first = fields.newSession || fields.worktree
+  const selection = first ? modelDraft : await submissionModel(request, await models?.get(thread), modelDraft, thread)
   const settings = {
     ...threadModelOptions(selection, undefined, thread),
     ...(permissionDraft && { permissions: permissionDraft }),
   }
   let permission = creationPermission
+  let resumedTier
   const runtime = await resumeThread(request, thread, models?.directory, (id, result) => {
+    resumedTier = result.serviceTier
     const confirmed = permissions?.remember(id, result)
     if (permissionDraft) permission = confirmed
   }, settings)
@@ -150,8 +153,9 @@ export async function submissionRuntime(request, thread, fields, signal, permiss
     if (permission?.source !== 'runtime') throw conflict('permission-not-confirmed', 'Codex 尚未确认草稿权限。')
   }
   if (selection) {
-    const result = await updateModelSelection(request, { ...selection, threadId: thread.id }, signal, runtime)
-    if (modelDraft) await models?.remember(thread.id, result.selection)
+    const result = await updateModelSelection(request, { ...selection, threadId: thread.id }, signal,
+      resumedTier === undefined ? runtime : { ...runtime, serviceTier: resumedTier }, permissions?.readDraftSettings)
+    if (modelDraft) await models?.remember(thread.id, result.selection, modelDraft)
   }
   return { runtime, ...(permission && { permission }) }
 }

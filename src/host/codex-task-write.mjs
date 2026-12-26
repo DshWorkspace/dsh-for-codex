@@ -4,6 +4,7 @@ import { historyPaginationUnsupported, readTaskTurnPage, taskErrorMessage } from
 import { delegatedPrompt } from '../shared/codex-delegation.js'
 import { canonicalThreadId, waitForThreadActivity } from './thread-runtime.mjs'
 import { threadModelOptions } from './model-preferences.mjs'
+import { submissionModel } from './models.mjs'
 
 const sandboxModes = new Map([
   ['dangerFullAccess', 'danger-full-access'], ['readOnly', 'read-only'], ['workspaceWrite', 'workspace-write'],
@@ -44,7 +45,7 @@ async function startDelegatedTurn(request, threadId, name, output, selection, sa
   // App Server 将原生委派标记识别为后台任务输入，并将其用于任务摘要。工具输入保留工具权限。
   const { turn } = await request('turn/start', {
     threadId, input: [], toolOutput: { name, namespace: 'codex_tui', output },
-    model: selection?.model, effort: selection?.reasoningEffort, sandboxPolicy,
+    model: selection?.model, effort: selection?.reasoningEffort, serviceTier: selection?.serviceTier, sandboxPolicy,
   })
   if (turn?.status === 'inProgress') await waitForThreadActivity(request, threadId, signal)
   return turn
@@ -69,13 +70,15 @@ export async function createTask(request, { prompt, title, model }, caller, conf
   if (moved && !permissions && sandboxPolicy?.writableRoots?.length) {
     throw new Error('源沙箱包含路径专属写入授权，无法在其他目录等价继承。')
   }
-  const selection = delegation ? await delegation.select(effective) : model ? { model } : await models?.get()
+  const chosen = delegation ? await delegation.select(effective) : model ? { model } : await models?.get()
+  // 新委派保留调用者速度，换目录或模型时按目标目录核对，不能带入不受支持的档位。
+  const selection = await submissionModel(request, { ...chosen, serviceTier }, undefined, { ...source, model: effective.model }, cwd)
   delegation?.starting()
   const started = await withHistoryFallback(request, 'thread/start', {
     model: effective.model, modelProvider: source.modelProvider, ...threadModelOptions(selection, config),
     cwd, projectId: moved && !delegation.worktree ? undefined : source.projectId ?? undefined,
     ephemeral: false, historyMode: source.historyMode === 'paginated' ? 'paginated' : undefined,
-    serviceTier, runtimeWorkspaceRoots: moved ? undefined : runtimeWorkspaceRoots, approvalPolicy, approvalsReviewer, permissions, sandbox,
+    runtimeWorkspaceRoots: moved ? undefined : runtimeWorkspaceRoots, approvalPolicy, approvalsReviewer, permissions, sandbox,
   }, 'historyMode', undefined)
   const { thread } = started
   if (delegation) {
@@ -120,9 +123,10 @@ export async function forkTask(request, args, caller, config, _signal, models) {
     const { data } = await readTaskTurnPage(request, { threadId, limit: 1, itemsView: 'notLoaded' })
     if (data[0]?.status === 'inProgress') beforeTurnId = data[0].id
   }
+  const selection = await submissionModel(request, await models?.get(), undefined, thread)
   const { thread: fork } = await withHistoryFallback(request, 'thread/fork', {
     threadId, beforeTurnId, ephemeral: Boolean(thread.ephemeral), excludeTurns: thread.historyMode === 'paginated',
-    ...threadModelOptions(await models?.get(), config),
+    ...threadModelOptions(selection, config),
   }, 'excludeTurns', false)
   return { environment: { type: 'same-directory' }, sourceThreadId: threadId, threadId: fork.id,
     continuation: 'The fork contains completed history only. If the source thread was running, the active turn and unfinished response are not in the child. Send a follow-up message to threadId only if the task requires work to continue there.' }
@@ -132,7 +136,9 @@ export async function forkTask(request, args, caller, config, _signal, models) {
 export async function sendToTask(request, { threadId, prompt, model }, caller, config, signal, models, delegation) {
   const output = delegationInput(caller.threadId, prompt, delegation)
   const { thread } = await request('thread/read', { threadId })
-  const selection = delegation ? await delegation.select(thread) : model ? { model } : await models?.get(thread)
+  const selected = delegation ? await delegation.select(thread) : model ? { model } : undefined
+  const defaults = await models?.get(thread)
+  const selection = await submissionModel(request, defaults, selected, thread)
   // 已加载的空会话尚无 rollout，直接使用当前运行时。检查期间由其他客户端恢复的会话同样如此。
   if (thread.status?.type === 'notLoaded') {
     const { thread: current } = await request('thread/read', { threadId })
@@ -140,7 +146,7 @@ export async function sendToTask(request, { threadId, prompt, model }, caller, c
   }
   if (delegation) await delegation.beforeSend()
   const turn = await startDelegatedTurn(request, threadId, 'send_message_to_thread', output, selection, undefined, signal)
-  if (model || (selection && delegation)) await models?.remember(thread.id)
+  if (selected) await models?.remember(thread.id)
   if (delegation && (!turn?.id || ['failed', 'interrupted'].includes(turn.status))) throw new Error('Codex 未确认接收新消息。')
   return { threadId, ...(delegation && { turnId: turn.id }) }
 }

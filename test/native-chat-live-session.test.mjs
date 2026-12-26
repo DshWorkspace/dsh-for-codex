@@ -556,6 +556,26 @@ test('默认模型显示在已有会话，原生设置通知不会冲掉默认�
   assert.deepEqual(next(), { ...selection, model: 'other' })
 })
 
+test('速度可从历史补齐，模型快照缺少速度时保留原生回执，Profile 只覆盖对应项', async t => {
+  const source = mockTransport(t)
+  const { session } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const send = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const next = () => session.projections.faceOf('modelSelection').getSnapshot().next
+  const selection = { provider: 'openai', model: 'native', reasoningEffort: 'low' }
+  await send({ type: 'snapshot', mode: 'live', page: { data: [] }, selection })
+  await send({ type: 'rollout-facts', serviceTier: 'priority' })
+  assert.deepEqual(next(), { ...selection, serviceTier: 'priority' })
+  await send({ type: 'model-selection', selection, modelDefault: { serviceTier: 'default' } })
+  assert.deepEqual(next(), { ...selection, serviceTier: 'default' })
+  await send({ type: 'notification', notification: { method: 'thread/settings/updated',
+    params: { threadId: 'thread', threadSettings: { modelProvider: 'openai', model: 'native', effort: 'high', serviceTier: 'ultrafast' } } } })
+  assert.deepEqual(next(), { ...selection, reasoningEffort: 'high', serviceTier: 'default' })
+  await send({ type: 'model-default', selection: { reasoningEffort: 'low' } })
+  assert.deepEqual(next(), { ...selection, serviceTier: 'ultrafast' })
+  await send({ type: 'model-selection', selection, modelDefault: null })
+  assert.deepEqual(next(), { ...selection, serviceTier: 'ultrafast' })
+})
+
 test('最近会话和草稿只保留缓存，视图重开时续读原生历史', async t => {
   const sources = []
   mockTransport(t, sources)
