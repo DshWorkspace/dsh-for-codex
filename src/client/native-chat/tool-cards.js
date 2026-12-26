@@ -102,6 +102,8 @@ export function toolSummary(tool, input, server) {
     const extensions = input.extensions.map(firstLine).filter(Boolean)
     if (extensions.length) return tool + ' · ' + extensions.join(', ')
   }
+  const title = firstLine(input?.title)
+  if (title) return tool + ' · ' + title
   return server ? tool + ' · ' + server : tool
 }
 

@@ -402,36 +402,34 @@ function toolNode(entries) {
   return { location: { turn: { start: entries[0].event } }, data: { root: state.root } }
 }
 
-test('Codex CUA 在运行和回放时都用 DSH 程序行展示操作标题，保留代码与完整回执', () => {
-  const args = { code: 'await cua.getState()', title: '查找当前可用的 DSH 页面', timeout_ms: 30000 }
-  const result = { content: [{ type: 'text', text: '说明' }, { type: 'text', text: '{"browsers":[]}' }] }
-  const item = { id: 'browser', type: 'mcpToolCall', server: 'cua_repl', tool: 'js', arguments: args,
-    pluginId: 'unified-computer-use@openai-bundled' }
-  for (const status of ['inProgress', 'completed']) {
-    const entries = projectCodexTurns([{ id: 'turn', status, items: [{ ...item, status, result }] }])
-    const node = toolNode(entries)
-    const t = key => conversation[key]
-    const render = expanded => renderToStaticMarkup(createElement(ToolCallTree, {
-      node, t, useDisclosure: () => ({ expanded }),
-      useContextMenu: () => ({}), useHostInfo: () => undefined, usePresentation: () => false,
-      renderSlot: (_, owner, { entryKey, fallback }) =>
-        entryKey === 'cua_run_code' ? createElement(SourceCodeRow, { ...owner, t }) : fallback,
-    }))
-    const html = render(false)
-    assert.match(html, /data-program-call="cua_run_code"/)
-    assert.match(html, /查找当前可用的 DSH 页面/)
-    assert.doesNotMatch(html, /getState|js · cua_repl/)
-    const root = node.data.root
-    assert.deepEqual(JSON.parse((root.call ?? root).argsRaw), { ...args, description: args.title })
-    if (status === 'completed') {
-      const expanded = render(true)
-      assert.match(expanded, /<pre>await cua\.getState\(\)<\/pre>/)
-      assert.match(expanded, /说明.*browsers/s)
-      assert.deepEqual(JSON.parse(root.content[0].text), result)
-    } else assert.equal(root.phase, 'start')
-  }
-  assert.equal(args.description, undefined)
-})
+for (const [server, program, title, code] of [
+  ['cua_repl', 'cua_run_code', '查找当前可用的 DSH 页面', 'await cua.getState()'],
+  ['node_repl', 'run_code', '保存拳击拟音原件', 'nodeRepl.write(123)'],
+]) {
+  test(`Codex ${server} 在运行和回放时都用 DSH 程序行展示操作标题，保留代码与完整回执`, () => {
+    const render = toolRenderer()
+    const args = { code, title, timeout_ms: 120000 }
+    const result = { content: [{ type: 'text', text: '说明' }, { type: 'text', text: '{"payload":[]}' }] }
+    const item = { id: 'script', type: 'mcpToolCall', server, tool: 'js', arguments: args }
+    for (const status of ['inProgress', 'completed']) {
+      const entries = projectCodexTurns([{ id: 'turn', status, items: [{ ...item, status, result }] }])
+      const node = toolNode(entries)
+      const html = render(node, false)
+      assert.ok(html.includes(`data-program-call="${program}"`))
+      assert.ok(html.includes(title))
+      assert.doesNotMatch(html, /getState|nodeRepl|js · (cua|node)_repl/)
+      const root = node.data.root
+      assert.deepEqual(JSON.parse((root.call ?? root).argsRaw), { ...args, description: args.title })
+      if (status === 'completed') {
+        const expanded = render(node, true)
+        assert.ok(expanded.includes('<pre>' + code + '</pre>'))
+        assert.match(expanded, /说明.*payload/s)
+        assert.deepEqual(JSON.parse(root.content[0].text), result)
+      } else assert.equal(root.phase, 'start')
+    }
+    assert.equal(args.description, undefined)
+  })
+}
 
 test('跨会话气泡和发送回执跟随目录标题，原生来信和不匹配的工具保持原样', () => {
   const tool = { options: { key: 'tool-call' }, inject: () => ({}), component: ToolCallTree }
@@ -537,41 +535,92 @@ test('截断的 Grok Glob 在原生路径卡只显示一次，导出和原生会
   assert.equal(node.data.root.content[0].text, 'a.js\nb.js')
 })
 
-test('Codex 和 ACP 共用失败与操作对象摘要，展开仍保留完整参数和结构化结果', () => {
+function toolRenderer() {
   const tool = { options: { key: 'tool-call' }, inject: () => ({}), component: ToolCallTree }
+  const t = key => conversation[key]
+  const dictionaries = new Map([['chat', zh]])
   const ctx = {
-    effect: install => install(), on: () => () => {}, locale: { register() {}, bind: () => key => key },
+    effect: install => install(), on: () => () => {},
+    locale: { register: (id, labels) => dictionaries.set(id, labels.zh), bind: id => key => dictionaries.get(id)?.[key] },
     slots: { entries: slot => slot === 'conversation.chat.node' ? [tool] : [] },
   }
-  installToolRows(ctx, id => id === 'codex' || id === 'acp')
+  installToolRows(ctx, id => id === 'codex' || id === 'acp', undefined, id => id === 'codex')
   installModelCalls(ctx, id => id === 'codex')
+  return (node, expanded, sessionId = 'codex') => renderToStaticMarkup(createElement(tool.component, {
+    node, sessionId, t, useDisclosure: () => ({ expanded }), useProjection: () => undefined,
+    useContextMenu: () => ({}), useHostInfo: () => undefined, usePresentation: () => false,
+    renderSlot: (_, owner, { entryKey, fallback }) => entryKey === 'run_code' || entryKey === 'cua_run_code'
+      ? createElement(SourceCodeRow, { ...owner, t }) : fallback,
+  }))
+}
+
+test('带标题的通用调用在运行中与回放时都优先显示对象，不取首个任意参数', () => {
+  const render = toolRenderer()
+  for (const status of ['inProgress', 'completed']) {
+    for (const [extra, expected] of [[{}, '整理笔记'], [{ path: '/work/file' }, '/work/file']]) {
+      const item = { type: 'mcpToolCall', id: 'note', server: 'sample', tool: 'save', status,
+        arguments: { token: 'secret', title: '整理笔记\n说明正文', ...extra } }
+      const node = toolNode(projectCodexTurns([{ id: 'turn', status, items: [item] }]))
+      const html = render(node, false)
+      assert.ok(html.includes('save · ' + expected), html)
+      assert.doesNotMatch(html, /secret|说明正文/)
+    }
+  }
+})
+
+test('Codex 媒体工具运行和回放只摘要请求范围，展开保留原文，其他来源同名工具沿用通用行', () => {
+  const render = toolRenderer()
+  const audio = { tool: 'sound.generate_audio', arguments: { caption: { description: '提示正文' }, seconds: 5.8 } }
+  const video = { tool: 'video_understanding.video_view', arguments: { source_ref: 'video-id', start: 0, end: 96.4, fps: 4 } }
+  function node(fields, status = 'completed') {
+    const item = { id: 'media', type: 'mcpToolCall', server: 'codex_apps', status, result: { message: '完整回执' }, ...fields }
+    return toolNode(projectCodexTurns([{ id: 'turn', status, items: [item] }]))
+  }
+  for (const status of ['inProgress', 'completed']) {
+    const generated = render(node(audio, status), false)
+    assert.match(generated, /data-tool="codex_apps.sound.generate_audio"/)
+    assert.match(generated, /生成音频.*5\.8 秒/s)
+    assert.doesNotMatch(generated.replace(/<[^>]+>/g, ''), /提示正文|caption|codex_apps/)
+    const viewed = render(node(video, status), false)
+    assert.match(viewed, /查看视频.*00:00–01:36\.4 · 4 fps/s)
+    assert.doesNotMatch(viewed.replace(/<[^>]+>/g, ''), /video-id|codex_apps/)
+  }
+  assert.match(render(node(audio), true), /输入.*提示正文.*输出.*完整回执/s)
+  assert.match(render(node(video), true), /输入.*video-id.*输出.*完整回执/s)
+  const partial = args => render(node({ tool: video.tool, arguments: args }), false)
+  assert.match(partial({ start: 3601.05, fps: 0.0049382716049382715 }), /01:00:01\.05–… · 0\.004938 fps/)
+  assert.match(partial({ end: 42 }), /…–00:42/)
+  assert.match(partial({ fps: 0.25 }), /查看视频.*0\.25 fps/s)
+  assert.doesNotMatch(partial({ start: null, fps: 'invalid' }), /查看视频|NaN/)
+  assert.doesNotMatch(render(node({ ...audio, server: 'other' }), false), /生成音频/)
+  assert.doesNotMatch(render(node(video), false, 'acp'), /查看视频/)
+  const failure = render(node({ ...audio, error: { message: '生成失败' } }, 'failed'), false)
+  assert.match(failure, /sound\.generate_audio · 生成失败/)
+  assert.doesNotMatch(failure, /5\.8 秒/)
+})
+
+test('Codex 和 ACP 共用失败与操作对象摘要，展开仍保留完整参数和结构化结果', () => {
+  const render = toolRenderer()
   const result = { content: [{ type: 'text', text: "An error occurred invoking 'search_files': 本机查询正忙，请稍后重试。" }],
     structuredContent: null, _meta: null }
   const item = { id: 'mcp', type: 'mcpToolCall', tool: 'search_files', status: 'failed', arguments: { text: '燕云十六声' }, result }
   const entries = projectCodexTurns([{ id: 'turn', status: 'completed', items: [item] }])
   const native = toolNode(entries)
-  function render(expanded, sessionId = 'codex', node = native) {
-    return renderToStaticMarkup(createElement(tool.component, {
-      node, sessionId, t: key => conversation[key], useDisclosure: () => ({ expanded }), useProjection: () => undefined,
-      useContextMenu: () => ({}), useHostInfo: () => undefined, usePresentation: () => false,
-      renderSlot: (_, owner, { fallback }) => fallback,
-    }))
-  }
-  const collapsed = render(false)
+  const collapsed = render(native, false)
   assert.match(collapsed, /search_files · 本机查询正忙，请稍后重试。/)
   assert.doesNotMatch(collapsed, /An error occurred|structuredContent|燕云十六声/)
-  const expanded = render(true)
+  const expanded = render(native, true)
   assert.match(expanded, /燕云十六声/)
   assert.match(expanded, /An error occurred invoking/)
   assert.match(expanded, /structuredContent/)
   assert.deepEqual(JSON.parse(native.data.root.content[0].text), result)
-  assert.doesNotMatch(render(false, 'other'), /本机查询正忙/)
+  assert.doesNotMatch(render(native, false, 'other'), /本机查询正忙/)
   const acp = status => toolNode(projectAcpEvents([{ kind: 'update', time: 1, update: {
     sessionUpdate: 'tool_call', toolCallId: 'id', title: 'search_files', rawInput: item.arguments, rawOutput: result, status,
   } }], 'idle', 'custom'))
-  assert.match(render(false, 'acp', acp('failed')), /search_files · 本机查询正忙，请稍后重试。/)
-  assert.match(render(true, 'acp', acp('failed')), /structuredContent/)
-  assert.match(render(false, 'acp', acp('completed')), /search_files · 燕云十六声/)
+  assert.match(render(acp('failed'), false, 'acp'), /search_files · 本机查询正忙，请稍后重试。/)
+  assert.match(render(acp('failed'), true, 'acp'), /structuredContent/)
+  assert.match(render(acp('completed'), false, 'acp'), /search_files · 燕云十六声/)
 })
 
 test('Grok 步数上限沿用原生停止标题与无障碍提示，普通中断和原生会话保持原样', t => {

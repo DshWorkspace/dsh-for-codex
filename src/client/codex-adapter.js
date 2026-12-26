@@ -112,7 +112,7 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
       installLiveStatus(ctx, catalog.store, aggregate)
       installMessageSearch(ctx, nativeThreadId)
       installArchiveView(ctx, deleteSession, nativeThreadId)
-      installToolRows(ctx, ownsWorkspace, renderDelegation)
+      installToolRows(ctx, ownsWorkspace, renderDelegation, ownsSession)
       installTurnChanges(ctx)
       installImageViews(ctx)
       installSubmissionPreview(ctx, ownsWorkspace)

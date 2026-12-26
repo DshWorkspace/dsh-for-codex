@@ -120,12 +120,14 @@ export function projectTool(item, cwd, imageId, turnId, forExport) {
   const card = toolFields(item, cwd, imageId, turnId)
   card.isError ??= item.status === 'failed' || item.status === 'declined' || item.success === false
   // DSH 程序行从调用参数读取标题，缺少 description 时会把脚本首行当作标题。
-  if (!forExport && item.type === 'mcpToolCall' && item.server === 'cua_repl' && item.tool === 'js'
+  if (!forExport && item.type === 'mcpToolCall' && item.tool === 'js'
+    && (item.server === 'cua_repl' || item.server === 'node_repl')
     && typeof card.args.code === 'string' && card.args.code.trim()) {
-    const title = firstLine(card.args.title) || 'cua_repl.js'
+    const title = firstLine(card.args.title) || item.server + '.js'
     const reason = card.isError && firstLine(toolErrorMessage(card.name, item.error, card.output))
     const description = reason ? title + ' · ' + reason : title
-    return { ...card, name: 'cua_run_code', args: { ...card.args, description } }
+    const name = item.server === 'cua_repl' ? 'cua_run_code' : 'run_code'
+    return { ...card, name, args: { ...card.args, description } }
   }
   if (item.type === 'mcpToolCall' || item.type === 'dynamicToolCall') {
     const delegation = outgoingDelegation(item)

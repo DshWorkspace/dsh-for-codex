@@ -439,27 +439,30 @@ test('MCP 和动态工具保留自带参数，空结果不会变成完整事件'
   assert.equal(dynamic.content[0].text, '')
 })
 
-test('CUA 只识别原生服务的脚本调用，缺少标题不泄露脚本，失败保留原因', () => {
-  const base = { type: 'mcpToolCall', server: 'cua_repl', tool: 'js', status: 'completed',
-    arguments: { code: 'await cua.getState()' } }
-  const entries = projectCodexTurns([turn('tools', [
-    { ...base, id: 'unnamed' },
-    { ...base, id: 'failed', status: 'failed', error: { message: '连接中断\n详细原因' } },
-    { ...base, id: 'other', server: 'other' },
-    { ...base, id: 'reset', tool: 'js_reset' },
-    { ...base, id: 'malformed', arguments: { title: '原生调用' } },
-    { ...base, id: 'dynamic', type: 'dynamicToolCall' },
-  ])])
-  const calls = types(entries, 'tool/call').map(({ data }) => data)
-  assert.deepEqual(calls.map(call => call.name), [
-    'cua_run_code', 'cua_run_code', 'other.js', 'cua_repl.js_reset', 'cua_repl.js', 'cua_repl.js',
-  ])
-  assert.equal(JSON.parse(calls[0].arguments).description, 'cua_repl.js')
-  assert.match(JSON.parse(calls[1].arguments).description, /连接中断$/)
-  const failed = types(entries, 'tool/result')[1].data.message
-  assert.equal(failed.isError, true)
-  assert.deepEqual(JSON.parse(failed.content[0].text), { message: '连接中断\n详细原因' })
-})
+for (const [server, program] of [['cua_repl', 'cua_run_code'], ['node_repl', 'run_code']]) {
+  test(`${server} 只识别原生服务的脚本调用，缺少标题不泄露脚本，失败保留原因`, () => {
+    const base = { type: 'mcpToolCall', server, tool: 'js', status: 'completed',
+      arguments: { code: 'const data = await read()', title: '  ' } }
+    const entries = projectCodexTurns([turn('tools', [
+      { ...base, id: 'unnamed' },
+      { ...base, id: 'failed', status: 'failed', arguments: { ...base.arguments, title: '读取数据\n详情' },
+        error: { message: '连接中断\n详细原因' } },
+      { ...base, id: 'other', server: 'other' },
+      { ...base, id: 'reset', tool: 'js_reset' },
+      { ...base, id: 'malformed', arguments: { title: '原生调用' } },
+      { ...base, id: 'dynamic', type: 'dynamicToolCall' },
+    ])])
+    const calls = types(entries, 'tool/call').map(({ data }) => data)
+    assert.deepEqual(calls.map(call => call.name), [
+      program, program, 'other.js', server + '.js_reset', server + '.js', server + '.js',
+    ])
+    assert.equal(JSON.parse(calls[0].arguments).description, server + '.js')
+    assert.equal(JSON.parse(calls[1].arguments).description, '读取数据 · 连接中断')
+    const failed = types(entries, 'tool/result')[1].data.message
+    assert.equal(failed.isError, true)
+    assert.deepEqual(JSON.parse(failed.content[0].text), { message: '连接中断\n详细原因' })
+  })
+}
 
 test('Codex 工具失败摘要只取显式错误或文本块，保留原回执及成功状态', () => {
   const base = { type: 'mcpToolCall', tool: 'lookup', status: 'failed' }
@@ -575,16 +578,22 @@ test('uses known dates for older records and preserves failed, interrupted and s
   assert.equal(entries.at(-1).event.type, 'tool/call')
 })
 
-test('Markdown 导出保留 CUA 原始 MCP 名称、参数与完成标记', async () => {
+test('Markdown 导出保留内置工具的原始 MCP 名称、参数与浏览器完成标记', async () => {
   const { formatCodexMarkdown } = await import('../src/host/session-markdown.mjs')
   const { formatSessionMarkdown } = await import('@deepseek-ai/dsh-session-log-export')
-  const tool = { type: 'mcpToolCall', id: 'cua', server: 'cua_repl', tool: 'js', status: 'completed',
-    arguments: { title: '查看浏览器', code: 'await cua.getState()' }, result: { content: [] } }
+  const tools = [
+    { server: 'cua_repl', tool: 'js', arguments: { title: '查看浏览器', code: 'await cua.getState()' } },
+    { server: 'node_repl', tool: 'js', arguments: { title: '核对数据', code: 'nodeRepl.write(1)', timeout_ms: 1000 } },
+    { server: 'codex_apps', tool: 'sound.generate_audio', arguments: { seconds: 5.8, caption: { description: '音效' } } },
+    { server: 'codex_apps', tool: 'video_understanding.video_view', arguments: { source_ref: 'video', start: 0, end: 12, fps: 4 } },
+  ].map((tool, i) => ({ type: 'mcpToolCall', id: String(i), status: 'completed', result: { content: [] }, ...tool }))
   const marker = '::browser-complete{title="检查完成"}'
-  const history = turn('browser', [tool, { id: 'end', type: 'agentMessage', phase: 'commentary', text: marker }])
+  const history = turn('browser', [...tools, { id: 'end', type: 'agentMessage', phase: 'commentary', text: marker }])
   const markdown = formatCodexMarkdown({ id: 'thread' }, [history], formatSessionMarkdown)
-  assert.ok(markdown.includes('cua_repl.js'))
-  assert.ok(markdown.includes(JSON.stringify(tool.arguments, null, 2)))
+  for (const tool of tools) {
+    assert.ok(markdown.includes(tool.server + '.' + tool.tool))
+    assert.ok(markdown.includes(JSON.stringify(tool.arguments, null, 2)))
+  }
   assert.ok(markdown.includes(marker))
 })
 

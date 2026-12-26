@@ -178,6 +178,24 @@ test('原生文件操作与 ACP 差异使用同一份路径和变更，失败时
   assert.equal(read.args.offset, 3)
 })
 
+test('外部工具缺少操作对象时共用 title 首行，已有对象和失败原因优先', () => {
+  const args = { token: 'secret', title: '  整理笔记\n全文说明' }
+  const item = { type: 'mcpToolCall', tool: 'save', server: 'sample', arguments: args }
+  const native = card(codex(item))
+  const custom = card(acp([update({ title: 'save', rawInput: args })]))
+  for (const result of [native, custom]) {
+    assert.equal(result.meta.toolSummary, 'save · 整理笔记')
+    assert.deepEqual(result.args, args)
+  }
+  const summary = extra => card(codex({ ...item, arguments: { ...args, ...extra } })).meta.toolSummary
+  assert.equal(summary({ path: '/work/file' }), 'save · /work/file')
+  assert.equal(summary({ extensions: ['png', 'jpg'] }), 'save · png, jpg')
+  assert.equal(summary({ title: '  ' }), 'save · sample')
+  assert.equal(summary({ title: 42 }), 'save · sample')
+  const failed = card(codex({ ...item, status: 'failed', error: { message: '未连接' } }))
+  assert.deepEqual(failed.meta, { codexToolError: 'save · 未连接' })
+})
+
 test('同名 MCP 和未知工具不能选中本地卡片，结构化失败保留原结果', () => {
   const args = { command: 'pwd', uri: 'system://boot' }
   const error = { content: [{ type: 'text', text: '服务暂时不可用\n更多信息' }] }
