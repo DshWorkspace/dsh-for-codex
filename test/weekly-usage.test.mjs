@@ -24,6 +24,7 @@ const snapshot = (used, usage, plan = 'pro', slot = 'primary') => event('token_c
 })
 const lines = (...items) => items.map(item => JSON.stringify(item) + '\n').join('')
 const start = turn_id => event('task_started', { turn_id })
+const speed = (service_tier, thread_id) => event('thread_settings_applied', { thread_id, thread_settings: { service_tier } })
 const astra = 'gpt-6.2-astra'
 const sol = 'gpt-6.2-sol'
 const point = (time, used, weight, family = 0, plan = 'pro', account = 'a') =>
@@ -52,6 +53,53 @@ test('同账号切换三个 Pro 档位不跨段，其他账号各自校准，缺
   assert.equal(plans.get('plus'), undefined)
 })
 
+test('速度按响应和所属线程取值，切档不追溯，未知或模型不支持的档位不估算', () => {
+  const points = []
+  const read = createWeeklyReader(row => points.push(row))
+  const usage = tokens(125000)
+  function call(model, tier, thread_id = 'child') {
+    const row = response(String(points.length), model, usage)
+    Object.assign(row.payload, { thread_id, service_tier: tier })
+    read(row)
+    read(snapshot(10, usage))
+  }
+  read(meta({ id: 'child', forked_from_id: 'parent' }))
+  read(speed('priority', 'parent'))
+  call(astra)
+  read(speed('ultrafast', 'child'))
+  call(sol)
+  call(astra, 'standard')
+  read(speed(undefined, 'child'))
+  read(speed('default', 'parent'))
+  call(astra)
+  call('gpt-6.3-astra')
+  call('gpt-6.3-astra', 'fast')
+  read(speed('future', 'child'))
+  call(sol)
+  read(speed(null, 'child'))
+  call(sol)
+  read(speed('priority', 'child'))
+  call(sol)
+  read(speed('default', 'child'))
+  call(astra)
+  assert.deepEqual(points.map(p => p.weight), [1, 1.5, 1, 6, undefined, 2 / 3, undefined, 0.25, 0.5, 1])
+})
+
+test('Business 的 Fast 优惠按响应时间和当时套餐判定', () => {
+  const points = []
+  const read = createWeeklyReader(row => points.push(row))
+  const usage = tokens(125000)
+  read(meta())
+  read(speed('priority'))
+  for (const plan of ['team', 'self_serve_business_prolite', 'pro']) {
+    for (const date of ['2026-12-31T23:59:59-08:00', '2027-01-01T00:00:00-08:00']) {
+      read(response(String(points.length), astra, usage, 't', Date.parse(date) - now))
+      read(snapshot(10, usage, plan))
+    }
+  }
+  assert.deepEqual(points.map(p => p.weight), [1, 2, 1, 2, 2, 2])
+})
+
 test('6.2 续聊校正只用于有证据的 WSL Pro 主会话首响应，压缩、分支和换套餐切断优惠', () => {
   const one = tokens(1000, 800, 30)
   const two = { ...tokens(1100, 100, 100), reasoning_output_tokens: 80 }
@@ -66,6 +114,7 @@ test('6.2 续聊校正只用于有证据的 WSL Pro 主会话首响应，压缩�
     return points[1].weight
   }
   assert.equal(next(), (100 + 1000 / 20 + 100 * 5) * 2 / 1e6)
+  assert.equal(next({ between: speed('priority') }), next() * 2)
   for (const args of [{ options: { forked_from_id: 'x' } }, { options: { source: { subagent: {} } } },
     { wsl: false }, { plan: 'promax' }, { previous: 'prolite' }, { effort: 'low' }, { between: record('compacted', {}) },
     { between: event('turn_aborted') }]) assert.equal(next(args), 1505 * 2 / 1e6)
@@ -150,14 +199,15 @@ test('工具等待期间本轮和会话合计持续包含最新调用，迟到�
   const usage = tokens(125000)
   const pending = response('two', astra, usage, 't', 1000)
   pending.payload.turn_token_usage = pending.payload.thread_token_usage = tokens(250000)
-  const rows = [meta(), start('t'), response('one', astra, usage), snapshot(10, usage),
+  const rows = [meta(), start('t'), response('one', astra, usage), snapshot(10, usage), speed('priority'),
     record('response_item', { type: 'function_call', name: 'wait', call_id: 'tool' }), pending]
   await writeFile(file, lines(...rows))
   const initial = await reader.read()
   const calls = new Map(Object.entries(initial.turnModelCalls))
   const waiting = applyUsageFrame(undefined, initial, calls)
-  assert.equal(waiting.byTurn.get('t').weekly, 2)
-  assert.equal(weeklyTotal(waiting, initial.tokenUsage), 2)
+  assert.equal(waiting.byTurn.get('t').weekly, 3)
+  assert.equal(weeklyTotal(waiting, initial.tokenUsage), 3)
+  assert.equal(initial.tokenUsage.totalTokens, 250000)
   assert.equal(await reader.read({ changesOnly: true }), null)
 
   const points = []
@@ -166,13 +216,13 @@ test('工具等待期间本轮和会话合计持续包含最新调用，迟到�
   assert.equal(points.length, 1)
   const actual = snapshot(1, usage, 'prolite')
   actual.timestamp = new Date(now + 152000).toISOString()
-  await appendFile(file, lines(record('response_item', { type: 'function_call_output', call_id: 'tool' }, 152000), actual))
+  await appendFile(file, lines(speed('default'), record('response_item', { type: 'function_call_output', call_id: 'tool' }, 152000), actual))
   const patch = await reader.read({ changesOnly: true })
   assert.deepEqual(patch.turnModelCalls.t.map(call => call.index), [1])
   calls.set('t', [calls.get('t')[0], ...patch.turnModelCalls.t])
   const confirmed = applyUsageFrame(waiting, patch, calls)
-  assert.equal(confirmed.byTurn.get('t').weekly, 3)
-  assert.equal(weeklyTotal(confirmed, initial.tokenUsage), 3)
+  assert.equal(confirmed.byTurn.get('t').weekly, 5)
+  assert.equal(weeklyTotal(confirmed, initial.tokenUsage), 5)
   consume(actual)
   assert.deepEqual(points.map(p => p.plan), ['pro', 'prolite'])
 })
@@ -285,9 +335,11 @@ test('后台从活跃与归档日志共同校准，补发只含系数，后续�
   const archived = join(home, 'archived_sessions')
   await Promise.all([mkdir(sessions), mkdir(archived)])
   const usage = tokens(1250000)
-  const segment = i => lines(response('id' + i, astra, usage, 't', i), snapshot(i * 10, usage))
+  const segment = (i, counts = usage) => lines(response('id' + i, astra, counts, 't', i), snapshot(i * 10, counts))
   const large = record('response_item', { output: 'A'.repeat(2 * 1024 * 1024) })
-  await writeFile(join(archived, 'old.jsonl'), lines(meta(), start('t')) + segment(0) + lines(large) + segment(1))
+  // Fast 半份输入和标准档整份输入都消耗 10 个百分点，校准不能把加速混入基础系数。
+  await writeFile(join(archived, 'old.jsonl'), lines(meta(), start('t')) + segment(0)
+    + lines(large, speed('priority')) + segment(1, tokens(625000)))
   const file = join(sessions, 'new.jsonl')
   await writeFile(file, lines(meta(), start('t')) + segment(2) + '{"type":"token_')
   const { promise, resolve } = Promise.withResolvers()

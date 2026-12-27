@@ -12,12 +12,14 @@
 ## 换算和校准
 
 - 参考 CodexLimitationOverlay 的周额度估算。复用等价消耗（缓存读取 × 0.05，其余输入 × 1，输出 × 5，推理包含在输出），每百万等价 Token 的权重为 6.2 Astra × 8、6.3 Astra × 8/3、6.2 Sol × 2。仅在与参考项目相同且证据完整的 WSL Pro、codex-tui 非分支主会话上应用 6.2 的续聊首响应历史输入修正。原始计数不变。
+- 续聊修正后，按[官方速度倍率表](https://learn.chatgpt.com/docs/pricing#speed-multipliers)的 Included usage 栏折算每笔响应。三款模型的 Fast（`priority` 或 `fast`）均为 2×，6.2 Astra 和 Sol 的 Ultrafast 为 6×。Business 标准和 Premium 席位（`team`、`self_serve_business_prolite`）的 Fast 优惠截至 2026 年 12 月 31 日，按太平洋时间估算截止点，优惠期内按 1×。
+- 暂估、确认和后台校准共用倍率。优先用 `token_usage_record.service_tier`，否则用该线程截至响应时最近一次明确的 `thread_settings_applied.thread_settings.service_tier`。后续切档不追溯，未带档位的设置不改变速度。未记录速度沿用标准档，不用当前配置反推历史。明确但未知或无对应费率的档位保留 Token，排除该笔估值和包含它的校准区间。
 - 插件独立运行，不依赖 Windows、Overlay 进程或其数据库。首次需要估算时，Host 后台线程只读本机 Codex 近 14 天活跃和已归档日志，提取调用计数、归属和 10080 分钟窗口快照。按 Codex 目录、账号和套餐隔离，在最近最多 30 个消耗至少 10 个百分点的区间按 Astra、Sol 两组做无截距最小二乘拟合。剔除重置交错、缺失、重复和不可归属的样本。单组至少两段，双组至少三段且可区分，系数须为有限正值。无依据时不使用个人固定系数。
 - 只在内存中复用校准结果，同来源的并发请求共享任务。随新额度样本在后台更新，避免每次打开会话重扫。首屏、输入、滚动与原有统计不等待校准，完成后补显。账号标识和用于校准的其他会话记录不发往浏览器，不请求模型。由于采样来自本地日志，与 Overlay 的独立轮询历史可能有偏差，尤其是多设备共用账号时。
 
 ## 依据和换订阅行为
 
-[标准费率表](https://help.openai.com/en/articles/12642688-chatgpt-rate-card-for-plus-pro-and-business)给出了输入、缓存与输出的相对权重。[模型说明](https://help.openai.com/en/articles/20001275-agentic-tools-in-chatgpt)给出了同档标准速度下 6.3 Astra 相对 6.2 的可用量。订阅换算系数取自本机观测。对每段拟合 `实际消耗百分点 ≈ Astra 权重之和 × kA + Sol 权重之和 × kS`，不把购买的 credits 当作套餐内额度。当前不区分 Fast 与 Ultrafast。
+[标准费率表](https://help.openai.com/en/articles/12642688-chatgpt-rate-card-for-plus-pro-and-business)给出了输入、缓存与输出的相对权重。[模型说明](https://help.openai.com/en/articles/20001275-agentic-tools-in-chatgpt)给出了同档标准速度下 6.3 Astra 相对 6.2 的可用量。订阅换算系数取自本机观测。对每段拟合 `实际消耗百分点 ≈ Astra 权重之和 × kA + Sol 权重之和 × kS`，不把购买的 credits 当作套餐内额度。
 
 Codex 的 `prolite`、`pro`、`promax` 对应 Pro 100、200、500。调用绑定自身快照中的套餐。切档终止当前采样段，旧调用不会套用新档位的系数。跨档合计是各次调用占当时套餐周额度的比例之和，不能用于推算当前套餐余额。新档位样本不足时不按月费比例外推。旧档位的样本移出近 14 天范围后，若无法再校准，旧估值也不再显示。
 

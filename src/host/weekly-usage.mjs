@@ -5,6 +5,7 @@ import { tokenUsage } from './rollout-usage.mjs'
 
 const wsl = process.platform === 'linux' && /microsoft/i.test(release())
 const resumeSince = Date.parse('2026-10-21T01:10:02.505Z')
+const businessFastOfferEnd = Date.parse('2027-01-01T00:00:00-08:00')
 const astra = 'gpt-6.2-astra'
 const sol = 'gpt-6.2-sol'
 // 和 CodexLimitationOverlay 共用口径。6.3 Astra 的订阅可用量约为同价 6.2 的三倍。
@@ -15,17 +16,31 @@ function matches(usage, last) {
     && usage.totalTokens - usage.outputTokens === last.input_tokens && usage.cacheReadTokens === last.cached_input_tokens
 }
 
-function modelWeight(model, tokens) {
+// 套餐内额度按 https://learn.chatgpt.com/docs/pricing#speed-multipliers 折算。
+// 未记录速度的旧日志沿用标准档。明确出现但费率未知的档位不能参与估值和校准。
+function speedMultiplier(model, tier, plan, time) {
+  if (tier == null || tier === 'default' || tier === 'standard') return 1
+  if (tier === 'priority' || tier === 'fast') {
+    // Codex 的 Business 标准和 Premium 席位分别上报这两个套餐 ID。
+    if ((plan === 'team' || plan === 'self_serve_business_prolite') && time < businessFastOfferEnd) return 1
+    return 2
+  }
+  if (tier === 'ultrafast' && (model === astra || model === sol)) return 6
+}
+
+function modelWeight(model, tokens, { tier, time }, plan) {
   const price = prices.get(model)
-  return { family: model === sol ? 1 : 0, weight: price && tokens * price / 1e6 }
+  const speed = speedMultiplier(model, tier, plan, time)
+  return { family: model === sol ? 1 : 0, weight: price && speed && tokens * price * speed / 1e6 }
 }
 
 /** 日志里的套餐随 token_count 上报。只有前台传入 owner，能借用上次套餐并通过 emit 返回的函数撤回。
  * 后台校准只消费已配对的快照，缺失快照仍会中断采样。 */
 export function createWeeklyReader(emit, isWsl = wsl) {
-  let account, resume, turn, completed, pending, lastTotal, lastQuota
+  let account, threadId, resume, turn, completed, pending, lastTotal, lastQuota
   const revocations = []
   const contexts = new Map()
+  const tiers = new Map()
 
   function previousQuota({ owner, time }) {
     if (owner && lastQuota?.time <= time && (lastQuota.reset == null || lastQuota.reset * 1000 > time)) return lastQuota
@@ -84,7 +99,7 @@ export function createWeeklyReader(emit, isWsl = wsl) {
       turn.last = { id: turnId, model, effort, input }
     } else if (turn) turn.last = undefined
     completed = undefined
-    const pricing = modelWeight(model, tokens)
+    const pricing = modelWeight(model, tokens, response, plan ?? fallback?.plan)
     if (!(pricing.weight > 0)) response.revoke?.()
     const revoke = emit({ account, time, id, plan, used: window?.used_percent, reset: window?.resets_at,
       ...pricing }, owner, fallback)
@@ -98,6 +113,8 @@ export function createWeeklyReader(emit, isWsl = wsl) {
       completed = turn = pending = lastTotal = lastQuota = undefined
       revocations.length = 0
       contexts.clear()
+      tiers.clear()
+      threadId = value.id
       account = value.creator_account_id
       resume = isWsl && value.originator === 'codex-tui' && !value.forked_from_id
         && !value.parent_thread_id && !value.source?.subagent
@@ -106,13 +123,20 @@ export function createWeeklyReader(emit, isWsl = wsl) {
     } else if (type === 'token_usage_record') {
       if (pending) snapshot({})
       const usage = tokenUsage(value.usage)
+      // 分支或子代理日志可能混有父线程的设置。按响应所属线程锁定档位，不能等到快照到达时再取。
       pending = { owner, time: Date.parse(timestamp), id: value.response_id, turnId: value.turn_id,
+        tier: value.service_tier ?? tiers.get(value.thread_id ?? threadId),
         model: value.model, usage: usage?.totalTokens === value.usage?.total_tokens ? usage : undefined }
     } else if (type === 'compacted' || type === 'event_msg' && value.type === 'context_compacted') {
       if (pending) pending.compacted = !value.compaction_response_id || value.compaction_response_id === pending.id
       completed = undefined
       if (turn) turn.last = undefined
     } else if (type === 'event_msg') {
+      if (value.type === 'thread_settings_applied') {
+        const tier = value.thread_settings?.service_tier
+        if (tier !== undefined) tiers.set(value.thread_id ?? threadId, tier)
+        return
+      }
       if (value.type === 'token_count') return snapshot(value, timestamp)
       if (value.type === 'turn_aborted' || value.type === 'thread_rolled_back') {
         if (pending) snapshot({})
@@ -146,7 +170,7 @@ export function createWeeklyReader(emit, isWsl = wsl) {
     const fallback = previousQuota(pending)
     if (!fallback) return
     const { model, turnId, usage, owner } = pending
-    const pricing = modelWeight(model || contexts.get(turnId)?.model, equivalentTokens(usage))
+    const pricing = modelWeight(model || contexts.get(turnId)?.model, equivalentTokens(usage), pending, fallback.plan)
     if (pricing.weight > 0) pending.revoke = emit(pricing, owner, fallback)
   }
   return consume

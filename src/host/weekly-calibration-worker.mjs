@@ -7,7 +7,7 @@ import { createWeeklyReader } from './weekly-usage.mjs'
 const cutoff = Date.now() - lookbackMs
 const points = []
 const chunk = Buffer.allocUnsafe(512 * 1024)
-const relevant = /"(?:session_meta|turn_context|token_usage_record|token_count|compacted|context_compacted|task_started|task_complete|turn_aborted|thread_rolled_back|user_message|UserMessage)"/
+const relevant = /"(?:session_meta|thread_settings_applied|turn_context|token_usage_record|token_count|compacted|context_compacted|task_started|task_complete|turn_aborted|thread_rolled_back|user_message|UserMessage)"/
 
 // 跳过工具输出等大行。只解码可能影响估算的记录，末尾半行留到下次刷新。
 function readLog(path) {
