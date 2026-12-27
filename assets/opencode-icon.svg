@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 360 360" role="img" aria-labelledby="logo-title">
+  <title id="logo-title">OpenCode</title>
+  <style>
+    :root { color: #1f1f1f; }
+    .shade { fill-opacity: .2; }
+    @media (prefers-color-scheme: dark) {
+      :root { color: #eee; }
+      .shade { fill-opacity: .28; }
+    }
+  </style>
+  <!-- https://opencode.ai/brand 的透明版图标，在 24 px 侧栏和 12 px 会话行中对齐整像素。 -->
+  <g transform="translate(60 30)" fill="currentColor">
+    <path d="M180 240H60V120H180V240Z" class="shade" />
+    <path d="M180 60H60V240H180V60ZM240 300H0V0H240V300Z" />
+  </g>
+</svg>

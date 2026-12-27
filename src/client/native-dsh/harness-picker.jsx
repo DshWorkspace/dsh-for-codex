@@ -6,7 +6,7 @@ import rows from '@deepseek-ai/dsh-client-ui-workspace/src/client/rows/Rows.modu
 import { selectSessionScheduleFacts } from '../../../forks/dsh-schedule-for-codex/client/session-schedule-state.ts'
 import { createAggregateDraftPicker, installDraftWorkspaceNavigation } from './aggregate-draft-picker.js'
 import { adaptChildren } from './element-tree.js'
-import { SourceMark, sourceArtwork } from './source-brand.jsx'
+import { SourceMark } from './source-brand.jsx'
 
 const newSession = 'sidebar.session.action'
 const rowSource = 'sidebar.session.row.leading'
@@ -71,14 +71,13 @@ function DraftSourceSeat({ sessionId, useSessionRetainInfo, picker, choose, t })
     open={open} onClose={() => setOpen(false)} anchor={anchor} />
 }
 
-/** 原生行首居中放置图稿。只移动 SVG，标题和状态点仍使用原生坐标。 */
+/** Firefox 的 SVG image 不跟随页面配色。用 HTML 插槽复用来源图标，清除行内基线偏移。 */
 function RowSourceMark({ source }) {
-  const asset = sourceArtwork(source)?.icon
   return <svg width={12} height={12} transform="translate(6 -6)" role="img" aria-label={source.name}>
     <title>{source.name}</title>
-    <g data-harness-source={source.id} aria-hidden="true">
-      {asset ? <image href={asset} width={12} height={12} /> : <SourceMark source={source} size={12} />}
-    </g>
+    <foreignObject width={12} height={12} fontSize={0} data-harness-source={source.id} aria-hidden="true">
+      <SourceMark source={source} size={12} />
+    </foreignObject>
   </svg>
 }
 

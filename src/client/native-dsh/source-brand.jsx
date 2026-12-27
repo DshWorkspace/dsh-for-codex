@@ -8,6 +8,8 @@ import grokLogo from '../../../assets/grok-logo.svg'
 import hubBadge from '../../../assets/harness-hub-badge.svg'
 import hubIcon from '../../../assets/harness-hub-icon.svg'
 import hubLogo from '../../../assets/harness-hub-logo.svg'
+import openCodeIcon from '../../../assets/opencode-icon.svg'
+import openCodeLogo from '../../../assets/opencode-logo.svg'
 import { acpAgentPresets } from '../../shared/acp-presets.js'
 import { CodexBrandMark, CodexBrandName } from './branding.jsx'
 
@@ -20,6 +22,7 @@ const agentArtwork = new Map([
   ['grok', { icon: grokIcon, logo: grokLogo, logoWidth: 128, wordStart: 30, badgeStart: 85.5, badgeTop: 6.5, badgeWidth: 41 }],
   ['claude', { icon: claudeIcon, logo: claudeLogo, logoWidth: 149, wordStart: 30, badgeStart: 106.3, badgeTop: 6.5, badgeWidth: 41 }],
   ['antigravity', { icon: antigravityIcon, logo: antigravityLogo, logoWidth: 189, wordStart: 30, badgeStart: 146, badgeTop: 6.5, badgeWidth: 41 }],
+  ['opencode', { icon: openCodeIcon, logo: openCodeLogo, logoWidth: 182, wordStart: 30, badgeStart: 139, badgeTop: 6.5, badgeWidth: 41 }],
 ])
 const presetNames = new Map(acpAgentPresets.map(({ id, name }) => [id, name]))
 

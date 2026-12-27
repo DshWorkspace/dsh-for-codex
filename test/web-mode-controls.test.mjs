@@ -369,15 +369,22 @@ test('折叠侧栏等待目标图标进入后再导航', async t => {
 test('聚合与 ACP 的侧栏标记复用对应品牌图稿，大小由插槽指定', async t => {
   const { installWebMode } = await loadControls()
   const { ctx, registration } = fixture(t)
-  const agents = [...acpAgents, { id: 'claude', name: 'Claude Code', brand: 'claude' }]
-  for (const [mode, asset, pieces] of [
+  const agents = [...acpAgents,
+    { id: 'claude', name: 'Claude Code', brand: 'claude' },
+    { id: 'native', name: 'OpenCode', brand: 'opencode', connection: 'opencode' },
+    { id: 'work', name: 'Work', brand: 'opencode' },
+  ]
+  for (const [mode, asset, pieces, name] of [
     ['aggregate', 'harness-hub', ['logo', 'badge']],
-    ['acp:work-grok', 'grok', ['logo']],
+    ['acp:work-grok', 'grok', ['logo'], 'Agent'],
     ['acp:claude', 'claude', ['logo', 'logo']],
+    ['acp:native', 'opencode', ['logo', 'logo']],
+    ['acp:work', 'opencode', ['logo'], 'Work'],
   ]) {
     installWebMode(ctx, { ...coexist, mode, acpAgents: agents })
     const mark = registration.get('sidebar.brand.mark')
     const icon = elements(mark.render({ ...mark.options.inject(), size: 19 })).find(node => node?.type === 'img')
+    assert.ok(icon, mode)
     assert.match(icon.props.src, new RegExp(`${asset}-icon\\.svg$`))
     assert.equal(icon.props.width, 19)
     assert.equal(icon.props.height, 19)
@@ -386,9 +393,8 @@ test('聚合与 ACP 的侧栏标记复用对应品牌图稿，大小由插槽指
     const images = nodes.filter(node => node?.type === 'img')
     assert.deepEqual(images.map(image => new URL(image.props.src).pathname.split('/').at(-1)),
       pieces.map(piece => `${asset}-${piece}.svg`))
-    if (mode === 'acp:work-grok') {
-      assert.equal(nodes.find(node => node?.props && 'data-codex-mode-word-text' in node.props).props.children, 'Agent')
-    }
+    const text = nodes.find(node => node?.props && 'data-codex-mode-word-text' in node.props)
+    assert.equal(text?.props.children, name)
   }
 })
 
