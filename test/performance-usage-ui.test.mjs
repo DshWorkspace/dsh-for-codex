@@ -19,8 +19,12 @@ const primitives = `
   export const Button = 'button', DisclosureRow = ({ title, collapsedContent, children }) => createElement(Fragment, null, title, collapsedContent, children),
     IconInspectOutlineRegular = 'i', IconSparkleRegular = 'i', TextShimmer = props => props.children
   export const IconPaperPlaneOutlineRegular = 'i', IconChevronUpOutlineRegular = 'i', IconWarningOutlineRegular = 'i',
-    StateDot = 'span', UserMessageBubble = 'article',
-    ReferenceChip = ({ label, title }) => createElement('button', { title }, label)
+    StateDot = 'span', UserMessageBubble = 'article'
+  export let activateReference
+  export const ReferenceChip = ({ label, title, onActivate }) => {
+    activateReference = onActivate
+    return createElement('button', { title }, label)
+  }
   export const CodeBlock = ({ code }) => createElement('pre', null, code),
     DiffBlock = 'pre', ReadBlock = 'pre', SearchBlock = 'pre', TerminalBlock = 'pre',
     WebBlock = 'pre', InspectButton = 'button', Tag = 'span', diffTotals = () => ({})
@@ -66,6 +70,7 @@ const hook = registerHooks({
 const { installPerformanceUsage } = await import('../src/client/native-dsh/performance-usage.jsx')
 const { installReplyActions } = await import('../src/client/native-dsh/reply-actions.jsx')
 const { installForkSource } = await import('../src/client/native-dsh/fork-source.jsx')
+const reference = await import('@deepseek-ai/dsh-client-ui-primitives')
 const { installThreadReferences } = await import('../src/client/native-dsh/thread-references.jsx')
 const { installToolRows } = await import('../src/client/native-dsh/tool-rows.jsx')
 const { installModelCalls } = await import('../src/client/native-dsh/model-calls.jsx')
@@ -90,28 +95,36 @@ hook.deregister()
 
 test('分叉横条只显示同一来源的上一级标题，开关、改名和删除立即反映到标题栏', () => {
   let setting, labels
+  const opened = []
   const header = { component: () => createElement('header') }
   const ctx = {
     effect: run => run(), on: () => () => {}, inject: (_, run) => run(ctx),
+    uiWorkspace: { openSession: id => opened.push(id) },
     slots: { entries: () => [header], inject: (_, run) => run(), register: options => { setting = options.inject() } },
     locale: { register: (_, copy) => { labels = copy.zh }, bind: () => key => labels[key] },
   }
   installForkSource(ctx)
   const session = { forkedFromId: 'agy:source' }
   const byId = { source: { displayTitle: '另一个来源' }, 'agy:source': { displayTitle: '原会话' } }
-  const render = () => renderToStaticMarkup(createElement(header.component, {
-    sessionId: 'agy:branch', useSession: read => read(session), useSessions: read => read({ byId }),
+  const render = (sessionId = 'agy:branch') => renderToStaticMarkup(createElement(header.component, {
+    sessionId, useSession: read => read(session), useSessions: read => read({ byId }),
   }))
   assert.equal(render(), '<header></header>')
   setting.change(true)
   assert.match(render(), /分叉自.*原会话/)
   byId['agy:source'].displayTitle = '新标题'
   assert.match(render(), /分叉自.*新标题/)
+  reference.activateReference()
+  session.forkedFromId = 'work:source'
+  byId['work:source'] = { displayTitle: 'OpenCode 原会话' }
+  assert.match(render('work:branch'), /分叉自.*OpenCode 原会话/)
+  reference.activateReference()
+  assert.deepEqual(opened, ['agy:source', 'work:source'])
   session.subagent = {}
-  assert.equal(render(), '<header></header>')
+  assert.equal(render('work:branch'), '<header></header>')
   delete session.subagent
-  delete byId['agy:source']
-  assert.equal(render(), '<header></header>')
+  delete byId['work:source']
+  assert.equal(render('work:branch'), '<header></header>')
 })
 
 function statsTable() {

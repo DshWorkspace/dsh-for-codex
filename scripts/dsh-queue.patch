@@ -7,9 +7,18 @@
 +  if (!content.every(block => block.type === 'text' || block.type === 'image' || block.type === 'file')) return null
    return extractTextContent(content)
  }
+@@ -103,2 +104,2 @@
+ export type QueueDockProps = PropsRuntime<'conversation.input.dock'> & QueueDockInjected & PropsLocale<'conversation'>
+-  & PropsRenderFactories
++  & PropsRenderFactories & { allowEdit?: boolean }
+@@ -111,3 +112,3 @@
+ export function QueueDock({
+-  useSession, useProjection, updateQueue, notify, loadImage, appendToDraft, renderFactorySlot, t,
++  useSession, useProjection, updateQueue, notify, loadImage, appendToDraft, renderFactorySlot, t, allowEdit = true,
+ }: QueueDockProps) {
 @@ -173,9 +174,13 @@
 +  const editingRow = editing === null ? undefined : queue.find(row => row.id === editing.id)
-+  const canSave = editing !== null && editingRow !== undefined
++  const canSave = allowEdit && editing !== null && editingRow !== undefined
 +    && (editing.text.trim() !== '' || queueAttachments(editingRow.content).length > 0)
 +
    const saveEdit = useCallback(async (): Promise<void> => {
@@ -32,3 +41,23 @@
                              onClick={() => { void saveEdit() }}
                            >
                              <IconCheckOutlineRegular size={14} />
+@@ -292,3 +297,3 @@
+                       <>
+-                        <Tooltip portal label={t('queue.edit')} side="bottom" delayMs={500} disabled={text === null}>
++                        {allowEdit && <Tooltip portal label={t('queue.edit')} side="bottom" delayMs={500} disabled={text === null}>
+                           <button
+@@ -305,3 +310,3 @@
+                           </button>
+-                        </Tooltip>
++                        </Tooltip>}
+                         <Tooltip portal label={t('queue.remove')} side="bottom" delayMs={500}>
+@@ -378,3 +383,3 @@
+                 {queueMutable && <div className={css.actions}>
+-                  <button
++                  {allowEdit && <button
+                     type="button"
+@@ -386,3 +391,3 @@
+                     <IconEditOutlineRegular size={14} />
+-                  </button>
++                  </button>}
+                   <button

@@ -28,7 +28,7 @@ export function createAcpProjections() {
           if (update.usage) usage = update.usage
           break
         case 'tool_call_update':
-          if (capabilities?.agentHost && update.todos) {
+          if ((capabilities?.agentHost || capabilities?.opencode) && update.todos) {
             const previous = update.merge ? plans.get('plan') ?? [] : []
             const tasks = new Map(previous.map(row => [row.id, row]))
             for (const row of update.todos) tasks.set(row.id, row)

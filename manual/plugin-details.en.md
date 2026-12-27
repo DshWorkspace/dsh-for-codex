@@ -1,1 +1,1 @@
-Sign in to Codex and start its shared App Server with `codex app-server daemon start` if it is not already running.
+To use Codex, sign in and start its shared App Server with `codex app-server daemon start` if it is not already running. You can also add OpenCode 2.x under Settings → ACP Agents. Its shared service starts on demand unless disabled.

@@ -1,4 +1,4 @@
-import { acpAgentBrand } from '../../shared/acp-presets.js'
+import { acpAgentSource } from '../../shared/acp-presets.js'
 import { acpRequest } from './transport.js'
 
 function parseList(text) {
@@ -29,12 +29,10 @@ export function acpSourcesChanged(activeSources, agents) {
   if (!activeSources) return false
   const enabled = agents.filter(agent => agent.enabled)
   const sources = new Map(activeSources.map(source => [source.id, source]))
-  return enabled.length !== sources.size || enabled.some(({ id, name, command, connection }) => {
+  return enabled.length !== sources.size || enabled.some(agent => {
+    const { id, name, brand, connection } = acpAgentSource(agent)
     const source = sources.get(id)
-    const native = connection === 'agent-host'
-    return source?.name !== name || (source?.connection === 'agent-host') !== native
-      || (source?.connection === 'web-ui') !== (connection === 'web-ui')
-      || source?.brand !== (native ? 'grok' : acpAgentBrand(command))
+    return !source || source.name !== name || source.connection !== connection || source.brand !== brand
   })
 }
 

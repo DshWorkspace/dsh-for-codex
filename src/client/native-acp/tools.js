@@ -54,7 +54,10 @@ export function parseAcpTool(call, cwd, replay, capabilities) {
   if (status === 'completed') {
     if (Array.isArray(call.todos)) return { name: 'todo_write', args: { todos: call.todos } }
     const changes = acpChanges(call.content, cwd)
-    if (changes.length) return fileChangeCard(changes, claude === 'Write' ? 'write' : 'edit')
+    if (changes.length) {
+      const write = claude === 'Write' || (capabilities?.opencode && call.name === 'write')
+      return fileChangeCard(changes, write ? 'write' : 'edit')
+    }
   }
   if (kind === 'execute' && present(input?.command)) {
     const bash = capabilities?.grok && call.rawOutput?.type === 'Bash'
@@ -72,7 +75,7 @@ export function parseAcpTool(call, cwd, replay, capabilities) {
   }
   if (kind === 'fetch' && (present(input?.url) || present(input?.query))) return webCard(input)
   if (kind === 'search' && present(input?.pattern)) {
-    const search = capabilities?.agentHost ? call.name : present(claude) && claude.toLowerCase()
+    const search = capabilities?.agentHost || capabilities?.opencode ? call.name : present(claude) && claude.toLowerCase()
     if (capabilities?.agentHost && search === 'glob' && status === 'completed' && call.rawOutput?.files) {
       const { files, total, truncated } = call.rawOutput
       return { name: search, args: input, meta: { shape: 'paths', paths: files, total, truncated }, output: files.join('\n') }

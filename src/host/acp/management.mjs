@@ -147,7 +147,11 @@ async function worktrees(request, cwd, input, signal) {
 export async function manageAcpSession(record, input, signal) {
   const { info: { sessionId, cwd }, transport, capabilities } = record
   signal?.throwIfAborted()
-  if (record.nativeSession && input?.operation !== 'worktrees') return manageGrokHost(record, input, signal)
+  if (capabilities.agentHost && record.nativeSession && input?.operation !== 'worktrees') return manageGrokHost(record, input, signal)
+  if (capabilities.opencode && input?.operation === 'compact' && record.nativeSession) {
+    await record.nativeSession.compact()
+    return { accepted: true }
+  }
   if (['tasks', 'inspect', 'message', 'stop'].includes(input?.operation)) return manageTasks(record, input, signal)
   const request = (method, params) => grokRequest(transport, method, params, signal)
   if (input?.operation === 'worktrees') return worktrees(capabilities.grok ? request : undefined, cwd, input, signal)

@@ -7,7 +7,9 @@ const retryDelay = 60_000
 /** 额度读取独立于目录和消息订阅，只有挂载输入栏时才定期查询。 */
 export function createAcpAccountQuota(agent, signal, capabilities, web = false) {
   const store = createSnapshotStore(null)
-  const available = () => Boolean(agent.brand || capabilities.getSnapshot()?.quota)
+  // OpenCode 可切换不同提供方，模型用量不能作为单一订阅的剩余额度。
+  const provider = ['grok', 'claude', 'antigravity'].includes(agent.brand)
+  const available = () => provider || Boolean(capabilities.getSnapshot()?.quota)
   let pending
 
   async function read() {
@@ -50,7 +52,7 @@ export function createAcpAccountQuota(agent, signal, capabilities, web = false) 
         store.set(null)
       }
     }
-    const stop = agent.brand ? undefined : capabilities.subscribe(sync)
+    const stop = provider ? undefined : capabilities.subscribe(sync)
     sync()
     return () => {
       stop?.()

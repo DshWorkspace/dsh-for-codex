@@ -4,9 +4,10 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { openAcpSettings } from '../src/host/acp-settings.mjs'
 import { acpAgentMetadata } from '../src/host/acp-configuration.mjs'
+import { acpAgentPresets } from '../src/shared/acp-presets.js'
 import { acpCapabilities } from '../src/host/acp/extensions.mjs'
 import { sessionMcpServers } from '../src/host/acp/mcp-servers.mjs'
-import { parseAcpMcpServers } from '../src/client/native-acp/settings-state.js'
+import { acpSourcesChanged, parseAcpMcpServers } from '../src/client/native-acp/settings-state.js'
 
 const settingsUrl = 'http://localhost/api/acp/settings'
 const grok = {
@@ -252,4 +253,34 @@ test('切换 Grok 连接方式保留来源、原 ACP 参数和环境，缺省配
   assert.deepEqual(restarted.agents[0], { ...grok, enabled: true, connection: 'agent-host' })
   assert.equal((await post(restarted.route, { ...patch, revision: view.revision, connection: 'acp' })).status, 200)
   assert.deepEqual((await open()).agents[0], { ...grok, enabled: true, connection: 'acp' })
+})
+
+test('OpenCode 预设默认原生连接，已配置的同名命令保留 ACP，显式切换时保留来源和私有配置', async t => {
+  const preset = acpAgentPresets.find(item => item.id === 'opencode')
+  assert.equal(preset.command, 'opencode')
+  assert.deepEqual(preset.args, ['acp'])
+  const legacy = { id: 'work', name: 'Work', command: '/opt/agent tools/opencode', args: ['acp', '--print-logs'],
+    env: { OPENCODE_CONFIG: 'config-path' }, mcpServers: [{ name: 'legacy', command: 'tool', args: [], env: [] }] }
+  const { settings, open } = await fixture(t, [legacy])
+  const added = await (await post(settings.route, { revision: 0, action: 'add', ...preset })).json()
+  const id = added.agents[1].id
+  const sources = acpAgentMetadata(settings.agents)
+  assert.deepEqual(sources, [
+    { id: 'work', name: 'Work', brand: 'opencode' },
+    { id, name: 'OpenCode', brand: 'opencode', connection: 'opencode' },
+  ])
+  assert.equal(acpSourcesChanged(sources, added.agents), false)
+  const patch = { action: 'update', id: 'work' }
+  const changed = await (await post(settings.route, { ...patch, revision: added.revision, connection: 'opencode' })).json()
+  assert.equal(acpSourcesChanged(sources, changed.agents), true)
+  assert.deepEqual(changed.agents[0].envKeys, ['OPENCODE_CONFIG'])
+  assert.deepEqual(changed.agents[0].mcpServerNames, ['legacy'])
+  const native = acpAgentMetadata(settings.agents)
+  assert.equal(native[0].connection, 'opencode')
+  assert.equal(acpSourcesChanged(native, changed.agents), false)
+  const restored = await open()
+  const result = await (await post(restored.route, { ...patch, revision: changed.revision, connection: 'acp' })).json()
+  assert.equal(acpSourcesChanged(native, result.agents), true)
+  assert.equal(acpSourcesChanged(sources, result.agents), false)
+  assert.deepEqual((await open()).agents[0], { ...legacy, enabled: true, connection: 'acp' })
 })

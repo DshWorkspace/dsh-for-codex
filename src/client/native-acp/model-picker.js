@@ -56,12 +56,13 @@ function modelDirectory(session, id, t) {
 function AcpPicker({ Native, ...props }) {
   const state = useSyncExternalStore(props.directory.subscribe, props.directory.getSnapshot)
   const lazy = props.useSession(canLoadOptions)
-  const grok = props.useSession(({ acpCapabilities }) => acpCapabilities?.agentHost || acpCapabilities?.grok)
+  const caps = props.useSession(({ acpCapabilities }) => acpCapabilities)
+  const grok = caps?.agentHost || caps?.grok
   if (!state.groups.some(group => group.models.length) && !lazy && state.status === 'ready') return null
-  if (!grok || state.routable !== false || !state.current?.model) return createElement(Native, props)
+  if (!(grok || caps?.opencode) || state.routable !== false || !state.current?.model) return createElement(Native, props)
 
   // Grok 的 default 表示 Auto。DSH 只从可选目录取名称，隐藏的当前值只用于按钮文案。
-  const model = state.current.model === 'default' ? 'Auto' : state.current.model
+  const model = grok && state.current.model === 'default' ? 'Auto' : state.current.model
   function label(key, ...args) {
     if (key === 'trigger.fallback') return model
     if (key === 'trigger.selectAria') return props.t('trigger.aria', { model })

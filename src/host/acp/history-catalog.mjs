@@ -21,7 +21,7 @@ export function catalogInfo(row) {
 
 export async function listHistory(transport, cwd, signal) {
   if (transport.catalog) return transport.catalog(cwd)
-  const { sessionCapabilities, air, v2 } = await transport.ready
+  const { sessionCapabilities, air, v2, opencode } = await transport.ready
   if (!v2 && !sessionCapabilities?.list) return []
   const list = { limit: 200, archived: 'all', includeWorktrees: true }
   const options = air?.includes('sessionIndex') ? { _meta: { jetbrains: { air: { version: 1, list } } } } : {}
@@ -34,7 +34,11 @@ export async function listHistory(transport, cwd, signal) {
       ...options, ...(cwd !== undefined && { cwd }), ...(cursor && { cursor }),
     }, { cancellationSignal: signal })
     for (const row of page.sessions) {
-      if (!sessions.has(row.sessionId)) sessions.set(row.sessionId, catalogInfo(row))
+      if (!sessions.has(row.sessionId)) {
+        const info = catalogInfo(row)
+        if (opencode && row.parentId) info.parentId = row.parentId
+        sessions.set(row.sessionId, info)
+      }
     }
     cursor = page.nextCursor
     if (cursors.has(cursor)) throw new AcpHostError('ACP Agent 返回了重复的会话分页游标。')

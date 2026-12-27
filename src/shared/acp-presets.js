@@ -2,6 +2,7 @@ export const acpAgentPresets = [
   { id: 'grok', name: 'Grok', connection: 'agent-host', command: 'grok', args: ['--no-auto-update', 'agent', '--no-leader', 'stdio'], help: 'grokHelp' },
   { id: 'claude', name: 'Claude Code', command: 'claude-agent-acp', args: [], help: 'claudeHelp' },
   { id: 'antigravity', name: 'Antigravity', connection: 'web-ui', command: 'agy', args: ['acp'], help: 'antigravityHelp' },
+  { id: 'opencode', name: 'OpenCode', connection: 'opencode', command: 'opencode', args: ['acp'], help: 'opencodeHelp' },
 ]
 
 // 与 Hub 允许的父页面一致。远程浏览器的 loopback 并不指向 DSH Host。
@@ -19,4 +20,11 @@ export function optionChoices(option) {
 export function acpAgentBrand(command = '') {
   const executable = command.trim().split(/[\\/]/u).at(-1).toLowerCase().replace(/\.(exe|cmd|bat)$/u, '')
   return acpAgentPresets.find(preset => preset.command === executable)?.id
+}
+
+/** Host 和设置页共用展示身份。命令只用于识别品牌，已有来源必须显式选择原生连接。 */
+export function acpAgentSource({ id, name, command, connection }) {
+  const native = connection && acpAgentPresets.find(preset => preset.connection === connection)
+  const brand = native?.id ?? acpAgentBrand(command)
+  return { id, name, ...(native && { connection }), ...(brand && { brand }) }
 }

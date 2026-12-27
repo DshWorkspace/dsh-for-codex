@@ -260,7 +260,7 @@ export function createAcpEventProjector(provider, cwd, capabilities) {
           if (artifacts) message.source.agyArtifacts = artifacts
           row.user(item.time, message, item.steer ? 'next-step' : undefined)
         } else if (item.kind === 'compact') {
-          row.compact(item.time, 'acp:' + turn, item.start)
+          row.compact(item.time, 'acp:' + turn, item.start, item.error)
         } else if (item.kind === 'assistant' || waiting) {
           const content = waiting ? [{ type: 'text', text: questionMarkdown(item.questions.map(q =>
             ({ title: q.question, options: q.options.map(option => option.label) }))) }] : item.blocks.map(assistantBlock)

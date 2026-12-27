@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { openGrokFeedback } from './feedback.js'
+import { acpChanges } from './content.js'
 import { FileChangesRow, changeLabels } from '../native-dsh/turn-changes.jsx'
 import { commandLabels, openRenameMenu } from '../native-dsh/commands.jsx'
 import { Status } from '../native-dsh/command-details.jsx'
@@ -10,9 +11,18 @@ import { adaptSlot } from '../native-dsh/slot-adapter.js'
 import { replaceMethod } from '../native-dsh/replace-method.js'
 import { acpWorkspaceScope } from './workspace-id.js'
 import { acpHistorySupport } from '../../shared/acp-history.js'
+import { optionChoices } from '../../shared/acp-presets.js'
 
 const locale = 'acp.commands'
 const overlay = 'conversation.input.overlay'
+
+// OpenCode 的工作模式就是原生 Agent。关闭计划时只能切到目录里实际可选的 build。
+function planChange(session, caps) {
+  const option = session.acpConfigOptions.getSnapshot().find(item => item.category === 'mode')
+  if (!option) return
+  const value = option.currentValue === 'plan' ? (caps?.opencode ? 'build' : 'default') : 'plan'
+  if (optionChoices(option).some(item => item.value === value)) return { id: option.id, value }
+}
 
 function directoryFor(session, t) {
   const { commands, acpCapabilities: caps } = session.getSnapshot()
@@ -22,13 +32,13 @@ function directoryFor(session, t) {
   }]))
   const add = (name, hint) => rows.set(name, { name, description: t(name + '.description'), ...(hint && { input: { hint } }) })
   if (caps?.agentHost && rows.has('compact')) add('compact')
+  if (caps?.opencode && rows.has('compact')) rows.set('compact', { name: 'compact', description: t('compact') })
   if (caps?.grok) rows.set('feedback', { name: 'feedback', description: t('feedback'), input: { hint: '' } })
   add('status')
   add('export')
   if (acpHistorySupport(caps).rename) add('rename')
   if (caps?.goalActions?.includes('set')) add('goal', t('goal'))
-  if (session.acpConfigOptions.getSnapshot().some(option => option.category === 'mode'
-    && option.options?.some(item => item.value === 'plan')) && !rows.has('plan')) add('plan')
+  if (!rows.has('plan') && planChange(session, caps)) add('plan')
   return [...rows.values()]
 }
 
@@ -37,17 +47,18 @@ function SessionStatus({ session, t, ...props }) {
   const [showChanges, setShowChanges] = useState(false)
   const options = useSyncExternalStore(session.acpConfigOptions.subscribe, session.acpConfigOptions.getSnapshot)
   const { usage, tier, acpManagement } = useSyncExternalStore(session.subscribe, session.getSnapshot)
-  const grok = (acpManagement?.grok || acpManagement?.agentHost) && acpManagement.attached
+  const liveStatus = acpManagement?.attached && (acpManagement.grok || acpManagement.agentHost || acpManagement.opencode)
   useEffect(() => {
-    if (!grok) return
+    if (!liveStatus) return
     const owner = new AbortController()
     session.readStatus(owner.signal).then(value => { if (!owner.signal.aborted) setExtra(value) }).catch(() => {})
     return () => owner.abort()
-  }, [grok, session])
+  }, [liveStatus, session])
   const selected = category => options.find(option => option.category === category)?.currentValue
   const current = extra.usage ?? usage
   const total = current?.totalTokens ?? current?.total_tokens
-  const files = Array.from(Map.groupBy(extra.hunks ?? [], hunk => hunk.path), ([path, diffs]) => ({ path, edits: [{ diffs }] }))
+  const files = extra.changes ? acpChanges(extra.changes).map(change => ({ path: change.path, edits: [change] }))
+    : Array.from(Map.groupBy(extra.hunks ?? [], hunk => hunk.path), ([path, diffs]) => ({ path, edits: [{ diffs }] }))
   return <>
     <Status {...props} t={t} info={{ model: selected('model') ?? extra.model, reasoningEffort: selected('thought_level') }} />
     {files.length > 0 && <FileChangesRow files={files} t={t} open={showChanges} onToggle={() => setShowChanges(!showChanges)} />}
@@ -68,11 +79,14 @@ function CommandOverlay({ acpSession: session, ...props }) {
   </CommandModal>
 }
 
-async function execute(scope, session, line, attachments) {
+async function execute(scope, session, line, attachments, t) {
   const [token] = line.trim().split(/\s+/)
   const args = line.slice(token.length).trim()
   const caps = session.getSnapshot().acpCapabilities
-  if (token === '/compact' && caps?.agentHost && !args) {
+  if (token === '/compact' && caps?.opencode && (args || attachments.length)) {
+    return { ok: false, error: { message: t('compactOnly') } }
+  }
+  if (token === '/compact' && (caps?.agentHost || caps?.opencode) && !args) {
     await session.manage({ operation: 'compact' })
     return { ok: true }
   }
@@ -84,8 +98,9 @@ async function execute(scope, session, line, attachments) {
   } else if (token === '/goal' && caps?.goalActions?.includes('set') && args) {
     return session.changeGoal(args === 'clear' ? 'clear' : 'set', args)
   } else if (token === '/plan' && !args && !session.getSnapshot().commands.some(item => item.name === 'plan')) {
-    const option = session.acpConfigOptions.getSnapshot().find(item => item.category === 'mode')
-    return session.setConfigOption(option.id, option.currentValue === 'plan' ? 'default' : 'plan')
+    const option = planChange(session, caps)
+    if (option) return session.setConfigOption(option.id, option.value)
+    return { ok: false, error: { message: t('plan.changeFailed') } }
   } else return session.prompt([{ type: 'text', text: line.trimEnd() }, ...attachments], 'queue')
   return { ok: true }
 }
@@ -93,8 +108,10 @@ async function execute(scope, session, line, attachments) {
 /** 命令仍由 DSH 的目录负责提示与参数领取。只在 ACP 会话接管执行，避免转发到原生 DSH。 */
 export function installAcpCommands(ctx, ownsSession) {
   ctx.effect(() => ctx.locale.register(locale, {
-    zh: { ...changeLabels.zh, ...commandLabels.zh, feedback: '向 Grok 提交反馈', 'goal.description': '设置当前会话的目标' },
-    en: { ...changeLabels.en, ...commandLabels.en, feedback: 'Send feedback to Grok', 'goal.description': 'Set a goal for this session' },
+    zh: { ...changeLabels.zh, ...commandLabels.zh, feedback: '向 Grok 提交反馈', 'goal.description': '设置当前会话的目标',
+      compactOnly: '请单独发送 /compact，OpenCode 压缩时不支持附带消息或附件。' },
+    en: { ...changeLabels.en, ...commandLabels.en, feedback: 'Send feedback to Grok', 'goal.description': 'Set a goal for this session',
+      compactOnly: 'Send /compact on its own. OpenCode cannot include messages or attachments during compaction.' },
   }))
   const t = ctx.locale.bind(locale)
   ctx.inject(['sessions', 'commandUi', 'contextMenus', 'uiSession'], scope => {
@@ -111,7 +128,7 @@ export function installAcpCommands(ctx, ownsSession) {
       if (!ownsSession(target.sessionId)) return original.call(this, target, line, attachments)
       const session = sessions.binding(target.sessionId)?.session
       if (!session) throw new Error(t('unavailable'))
-      const result = await execute(scope, session, line, attachments)
+      const result = await execute(scope, session, line, attachments, t)
       return result.ok ? { kind: 'success' } : { kind: 'error', text: result.error.message }
     }))
     const installed = new WeakSet()

@@ -54,7 +54,8 @@ export function acpStandaloneItem({ time, update }, position, sent) {
     case 'compaction_update':
     case 'auto_compact_started':
     case 'auto_compact_completed':
-      return { kind: 'compact', time, start: update.sessionUpdate === 'auto_compact_started' || update.status === 'started' }
+      return { kind: 'compact', time, start: update.sessionUpdate === 'auto_compact_started' || update.status === 'started',
+        ...(typeof update.error === 'string' && { error: update.error }) }
   }
 }
 

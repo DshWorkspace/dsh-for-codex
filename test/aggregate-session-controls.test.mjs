@@ -660,6 +660,34 @@ test('Grok 新会话显示 Auto 并保留隐藏模型的当前值，不把它们
   }
 })
 
+test('OpenCode 在 DSH 模型菜单保留提供方与完整模型别名，按原生 ID 更新变体，不误选隐藏模型', async t => {
+  const id = 'work:ses_one'
+  const sent = []
+  const current = 'provider/alias/model'
+  const choices = values => values.map(value => ({ name: value, value }))
+  const model = { id: 'model', type: 'select', category: 'model', currentValue: current, options: choices([current, 'other/model']) }
+  const variant = { id: 'variant', type: 'select', category: 'thought_level', currentValue: 'low', options: choices(['low', 'high']) }
+  const acpConfigOptions = createSnapshotStore([model, variant])
+  const state = { acpCapabilities: { opencode: true }, blank: false }
+  const session = { acpConfigOptions, getSnapshot: () => state,
+    async setConfigOption(key, value) { sent.push([key, value]); return { ok: true } } }
+  const picker = { inject: () => ({ directory: directory.store, load() {} }), component() {} }
+  const { ctx, binding } = controls(t, { session, entries: { 'conversation.input.model': picker }, fetch: assert.fail })
+  ctx.sessions.binding = key => key === id ? binding : undefined
+  ctx.modelDirectories = { directoryFor: assert.fail }
+  installAcpModelPicker(ctx, key => key === id)
+  const directory = ctx.modelDirectories.directoryFor(id)
+  assert.deepEqual(directory.store.getSnapshot().current, { provider: id, model: current, reasoningEffort: 'low' })
+  assert.equal((await directory.select({ provider: id, model: current, reasoningEffort: 'high' })).ok, true)
+  assert.equal((await directory.select({ provider: id, model: 'other/model' })).ok, true)
+  const hidden = 'provider/hidden/model'
+  acpConfigOptions.set([{ ...model, currentValue: hidden }])
+  const branch = picker.component({ ...picker.inject(id), useSession: read => read(state), t: key => key })
+  assert.equal(branch.type(branch.props).props.t('trigger.fallback'), hidden)
+  assert.equal((await directory.select({ provider: id, model: hidden })).ok, false)
+  assert.deepEqual(sent, [['variant', 'high'], ['model', 'other/model']])
+})
+
 test('ACP 权限菜单使用当前会话的选项和原生确认标识，切换写回 Agent 值', async t => {
   const sent = []
   const acpConfigOptions = createSnapshotStore([])
@@ -752,4 +780,44 @@ test('混排轨迹只读取 Codex 来源的事件投影', t => {
   const view = adapted.type(adapted.props)
   assert.equal(codexReads, 1)
   assert.equal(view.props.labelTurn(1).compact, '#1')
+})
+
+test('OpenCode 永久删除确认写明子会话影响，取消不投递，确认只删除当前来源的原生 ID', async () => {
+  const actions = []
+  const registered = new Map()
+  const source = {
+    connection: 'opencode', capabilities: createSnapshotStore({ opencode: true, sessionCapabilities: { delete: {} } }),
+    sessions: { deleteSession(id) { actions.push(id) } },
+  }
+  const sessionId = 'work:ses123'
+  const sessions = { acpSession: id => id === sessionId ? { source, raw: 'ses123' } : undefined }
+  const remoteAccess = { source: () => createSnapshotStore(true) }
+  let labels
+  const t = (key, values) => labels[key].replace('{title}', values?.title)
+  installArchiveView({
+    get: key => ({ sessions, remoteAccess })[key], inject() {}, effect: run => run(),
+    locale: { register: (_, copy) => { labels = copy.zh } },
+    slots: {
+      inject: (_, add) => add(),
+      register: (options, component) => registered.set(options.id, { ...options, component }),
+    },
+  }, assert.fail, () => undefined)
+  const menu = registered.get('codex-delete-session')
+  const overlay = registered.get('codex-delete-session-confirm')
+  const { hooks, ...actionsForDialog } = overlay.inject()
+  const current = () => overlay.component({ ...actionsForDialog, t, useDeleteRequest: read => read(hooks.deleteRequest.getSnapshot()) })
+  const select = () => {
+    const item = menu.component({ ...menu.inject(), sessionId, displayTitle: '原生会话', t, useMenuOpenState: () => [true, () => {}] })
+    item.type(item.props).props.onSelect()
+    const confirmation = current()
+    return confirmation.type(confirmation.props).props
+  }
+  const opened = select()
+  assert.match(opened.description, /永久删除「原生会话」及其子代理会话的历史/)
+  opened.onClose()
+  assert.equal(current(), null)
+  assert.deepEqual(actions, [])
+  await select().footer.props.children[1].props.onClick()
+  assert.deepEqual(actions, ['ses123'])
+  assert.equal(current(), null)
 })

@@ -375,7 +375,10 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
       const value = attachments.get(attachmentId)
       return value ? { ok: true, value: { attachment: value.attachment, data: value.data } } : unsupported()
     },
-    updateQueue: (itemId, change) => control('queue', { itemId, change }),
+    async updateQueue(itemId, change) {
+      if (state.getSnapshot().acpCapabilities?.opencode && !['remove', 'steer'].includes(change.kind)) return unsupported()
+      return control('queue', { itemId, change })
+    },
     command: async () => ({ ok: true, value: { matched: false } }),
     loadOlder: ignore,
     loadThrough: ignore,

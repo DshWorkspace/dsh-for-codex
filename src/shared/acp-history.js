@@ -44,7 +44,7 @@ export function acpHistorySupport(capabilities = {}) {
     delete: Boolean(grok || methods?.delete),
     archive: Boolean(methods?.archive || air.includes('sessionArchive')),
     fork: Boolean(grok || methods?.fork),
-    rewind: Boolean(capabilities.agentHost || grok || (!capabilities.v2 && air.includes('sessionRewind'))),
+    rewind: Boolean(capabilities.agentHost || methods?.rewind || grok || (!capabilities.v2 && air.includes('sessionRewind'))),
   }
 }
 
@@ -115,6 +115,9 @@ export function createAcpTurnIndex() {
       if (entry.kind === 'shell') {
         if (current) current.ended = true
         current = undefined
+        // OpenCode 分支以紧随其后的消息为界，独立 Shell 也能提供该边界。
+        const previous = turns.at(-1)
+        if (entry.before && previous?.sent) previous.fork = { baseHistoryBlobId: entry.before }
         turns.push({ start: index, index: turns.length, content: [], ended: true })
         continue
       }

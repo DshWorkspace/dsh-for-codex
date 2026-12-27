@@ -132,7 +132,7 @@ function projectCalls(agyCalls, entries) {
 
 // 原生调用可能在首帧之后补齐。只有同一轮的记录能更正启动配置，不能借用当前选择器的值。
 function turnEnvironment(row, cwd, native, agy) {
-  const environment = { ...row.start.environment }
+  const environment = { ...row.start.environment, ...row.environment }
   if (cwd) environment.cwd = cwd
   const models = agy && [...new Set(agy.map(call => call.model).filter(Boolean))]
   const model = native?.model ?? (models?.length ? models.join(', ') : row.model)
@@ -164,7 +164,7 @@ export function createAcpUsage() {
       current.start = log[turns[current.index].start]
       changed = true
     }
-    const showDetails = capabilities?.agentHost || capabilities?.grok || capabilities?.antigravity
+    const showDetails = capabilities?.agentHost || capabilities?.opencode || capabilities?.grok || capabilities?.antigravity
     const model = configOptions?.find(option => option.category === 'model')?.currentValue
     if (model && lastModel && model !== lastModel) {
       pressure = undefined
@@ -226,6 +226,14 @@ export function createAcpUsage() {
         current.durationMs = count(update?.elapsed_ms) ?? current.durationMs
       }
       if (capabilities?.agentHost) current.durationMs = count(update?.durationMs) ?? current.durationMs
+      if (capabilities?.opencode) {
+        // 历史的 idle 与实时 execution 终态都按实际模型步骤结算。网页配置可能在别处已被切换。
+        const result = update ?? entry
+        current.calls = count(result.modelCalls) ?? current.calls
+        current.ttftMs = count(result.ttftMs) ?? current.ttftMs
+        current.durationMs = count(result.durationMs) ?? current.durationMs
+        current.environment = result.environment ?? current.environment
+      }
       // load 时的接收时间不是原轮次的起止时间。Agent Host 历史带原生 run.start/end。
       if (entry.kind === 'done' && (!entry.replay && !current.start.replay || capabilities?.agentHost)
         && entry.time >= current.start.time) current.durationMs ??= entry.time - current.start.time
@@ -258,7 +266,7 @@ export function createAcpUsage() {
       const end = agy?.at(-1)?.completedAt
       const measured = ended && last?.finalReply && end >= start
       const durationMs = row.durationMs ?? (measured ? end - start : undefined)
-      const ttftMs = native?.ttftMs ?? agy?.[0]?.ttftMs
+      const ttftMs = native?.ttftMs ?? agy?.[0]?.ttftMs ?? row.ttftMs
       updates[id] = { calls: details?.length ?? native?.calls ?? row.calls, durationMs, usage,
         ...(ended && last?.finalReply && last.step != null && { replyStep: last.step }),
         ...(ttftMs != null && { ttftMs }) }

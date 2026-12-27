@@ -122,7 +122,7 @@ function installAcpPage(ctx, signal, agent, open) {
   installAcpWorkspace(ctx)
   installTurnViews(ctx, true)
   installReplyActions(ctx, owns)
-  if (source.brand === 'antigravity' && !source.web) {
+  if (source.connection === 'opencode' || (source.brand === 'antigravity' && !source.web)) {
     installCodexSettings(ctx)
     installForkSource(ctx)
   }

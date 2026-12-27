@@ -1,4 +1,4 @@
-import { acpAgentBrand } from '../shared/acp-presets.js'
+import { acpAgentBrand, acpAgentPresets, acpAgentSource } from '../shared/acp-presets.js'
 import { readMcpServers } from './acp/mcp-servers.mjs'
 
 const sourceId = /^[a-z0-9_-]+$/i
@@ -13,7 +13,7 @@ export function readAcpAgents(configured, warn) {
   return configured.flatMap((agent, index) => {
     const { id, name, command, args = [], env = {}, enabled, connection } = agent ?? {}
     const mcpServers = readMcpServers(agent?.mcpServers)
-    if ((connection !== undefined && !['acp', 'agent-host', 'web-ui'].includes(connection)) || !mcpServers
+    if ((connection !== undefined && connection !== 'acp' && !acpAgentPresets.some(preset => preset.connection === connection)) || !mcpServers
       || typeof id !== 'string' || !sourceId.test(id) || ids.has(id)
       || typeof name !== 'string' || !name.trim()
       || typeof command !== 'string' || !command.trim()
@@ -31,13 +31,9 @@ export function readAcpAgents(configured, warn) {
   })
 }
 
-/** 浏览器只能获得展示来源，不接收进程的命令、参数或环境。 */
-export function acpAgentSource({ id, name, command, connection }) {
-  const native = connection === 'agent-host'
-  const brand = native ? 'grok' : acpAgentBrand(command)
-  return { id, name, ...((native || connection === 'web-ui') && { connection }), ...(brand && { brand }) }
-}
+export { acpAgentSource }
 
+/** 浏览器只能获得展示来源，不接收进程的命令、参数或环境。 */
 export function acpAgentMetadata(agents) {
   return agents.map(acpAgentSource)
 }

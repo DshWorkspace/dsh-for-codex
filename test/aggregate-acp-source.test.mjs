@@ -16,6 +16,7 @@ const displayId = 'grok:' + rawId
 const workspace = { workspaceId: 'workspace', path: cwd, title: '工作区', sessionIds: [rawId] }
 const info = { sessionId: rawId, cwd, title: '原生 CLI 会话', updatedAt: '2026-11-25T00:00:00Z' }
 const capabilities = { loadSession: true, sessionCapabilities: { list: {} } }
+const opencode = { id: 'work', name: 'OpenCode', brand: 'opencode', connection: 'opencode' }
 const update = (sessionUpdate, text, replay = false) => ({
   kind: 'update', time: 1000, replay, update: { sessionUpdate, content: { type: 'text', text } },
 })
@@ -74,6 +75,7 @@ async function fixture(t, singleSource = false, agentCapabilities = capabilities
   let ready = Promise.withResolvers()
   const calls = []
   const watches = []
+  let catalog
   let rejectNextPrompt
   t.mock.method(globalThis, 'fetch', async (input, options = {}) => {
     const url = new URL(input)
@@ -84,6 +86,8 @@ async function fixture(t, singleSource = false, agentCapabilities = capabilities
       return Response.json({ sessions: [info], capabilities: agentCapabilities })
     }
     if (url.pathname === '/web/api/acp/watch') {
+      if (query.catalog) return new Response(new ReadableStream({ start(controller) { catalog = controller } }),
+        { headers: { 'content-type': 'text/event-stream' } })
       watches.push(options.signal)
       const body = new ReadableStream({ start: ready.resolve })
       return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
@@ -146,7 +150,9 @@ async function fixture(t, singleSource = false, agentCapabilities = capabilities
     rejectNextPrompt = failed.resolve
     return failed.promise
   }
-  return { source, aggregate, nativeWorkspaces, conversation, calls, watches, emit, closeWatch, failPrompt, installAcpModelPicker }
+  const notifyDirectory = () => catalog.enqueue(new TextEncoder().encode('data: {}\n\n'))
+  return { source, aggregate, nativeWorkspaces, conversation, calls, watches, emit, closeWatch, failPrompt, installAcpModelPicker,
+    notifyDirectory }
 }
 
 for (const local of [true, false]) {
@@ -251,6 +257,112 @@ test('自定义 ACP 来源在握手宣告额度后才请求，普通刷新不重
   assert.equal(accountQuota.store.getSnapshot(), null)
   await accountQuota.refresh()
   assert.equal(reads, 1)
+})
+
+test('OpenCode 共享服务的目录通知刷新原生会话，浏览目录不会打开会话或轮询其他品牌额度', { timeout: 5000 }, async t => {
+  const previous = globalThis.window
+  globalThis.window = new EventTarget()
+  t.after(() => { globalThis.window = previous })
+  const caps = { ...capabilities, opencode: true }
+  const { source, aggregate, calls, notifyDirectory } = await fixture(t, false, caps, opencode)
+  const release = source.accountQuota.watch()
+  t.after(release)
+  await source.accountQuota.refresh()
+  assert.deepEqual(calls.filter(([url]) => url.endsWith('/watch')), [
+    ['/web/api/acp/watch', { agentId: 'work', catalog: '1' }],
+  ])
+  assert.equal(calls.some(([url]) => url.endsWith('/quota')), false)
+  const updated = Promise.withResolvers()
+  const row = { ...info, sessionId: 'ses_new', title: '终端新建', running: true }
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(url.pathname, '/web/api/acp/sessions')
+    return Response.json({ sessions: [row], capabilities: caps })
+  })
+  t.after(aggregate.sessions.list.subscribe(() => {
+    const next = aggregate.sessions.list.getSnapshot()
+    if (next.byId['work:ses_new']) updated.resolve(next)
+  }))
+  notifyDirectory()
+  const list = await updated.promise
+  assert.equal(list.byId['work:ses_new'].displayTitle, row.title)
+  assert.equal(list.byId['work:ses_new'].running, true)
+  assert.equal(list.byId['work:' + rawId], undefined)
+  assert.equal(list.byId[rawId].displayTitle, 'DSH 会话')
+})
+
+test('OpenCode 独立页为分叉来源添加当前来源的展示前缀，不把普通分支当作子会话', async t => {
+  const caps = { ...capabilities, opencode: true }
+  const { aggregate, emit } = await fixture(t, true, caps, opencode)
+  const ref = aggregate.sessions.retain('work:' + rawId, { source: 'mainView' })
+  t.after(() => ref.release())
+  await emit([], 'idle', { capabilities: caps, forkedFromId: 'ses_source' })
+  const { session } = await ref.ready
+  assert.equal(session.getSnapshot().forkedFromId, 'work:ses_source')
+  assert.equal(session.getSnapshot().subagent, null)
+  await emit([], 'idle', { capabilities: caps })
+  assert.equal(session.getSnapshot().forkedFromId, undefined)
+})
+
+test('OpenCode 查看仅确认当前已加载的 idle，另一端回执不影响手动未读和下一轮', async t => {
+  const caps = { ...capabilities, opencode: true }
+  const { source: { sessions }, aggregate, emit, calls } = await fixture(t, true, caps, opencode)
+  const ref = aggregate.sessions.retain('work:' + rawId, { source: 'mainView' })
+  t.after(() => ref.release())
+  const idle = Date.parse(info.updatedAt)
+  const row = { ...info, idle, readThrough: idle - 500 }
+  const prompt = update('user_message', '查看状态', true)
+  await emit([prompt, done('end_turn')], 'idle', { info: row, capabilities: caps })
+  await ref.ready
+  sessions.mark(rawId, false)
+  sessions.mark(rawId, false)
+  const reads = () => calls.filter(([, body]) => body.action === 'unread').map(([, body]) => body)
+  assert.deepEqual(reads(), [{ action: 'unread', agentId: 'work', sessionId: rawId, cwd, value: false, idle }])
+  await emit([prompt, done('end_turn')], 'idle', { info: { ...row, title: '改名', updatedAt: new Date(idle + 50).toISOString() }, capabilities: caps })
+  assert.deepEqual(sessions.unreadIds(), [])
+  const next = { ...row, idle: idle + 100, updatedAt: new Date(idle + 100).toISOString() }
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (options.body) calls.push([url.pathname, JSON.parse(options.body)])
+    return Response.json({ sessions: [next], capabilities: caps })
+  })
+  await sessions.refresh()
+  sessions.mark(rawId, false)
+  assert.deepEqual(sessions.unreadIds(), [rawId])
+  assert.equal(reads().length, 1)
+  next.readThrough = next.idle
+  await sessions.refresh()
+  assert.deepEqual(sessions.unreadIds(), [])
+  sessions.mark(rawId, true)
+  await sessions.refresh()
+  assert.deepEqual(sessions.unreadIds(), [rawId])
+  assert.equal(reads().length, 1)
+  const cached = aggregate.sessions.retain('work:' + rawId, { source: 'recentViews' })
+  t.after(() => cached.release())
+  ref.release()
+  next.idle++
+  await sessions.refresh()
+  sessions.mark(rawId, false)
+  assert.deepEqual(sessions.unreadIds(), [])
+  assert.equal(reads().at(-1).idle, next.idle)
+})
+
+test('OpenCode 会话以原生 inbox 标识撤回和转插话，保留模型、变体和 Agent 的实际选项', async t => {
+  const caps = { ...capabilities, opencode: true }
+  const { aggregate, calls, emit } = await fixture(t, false, caps, opencode)
+  const ref = aggregate.sessions.retain('work:' + rawId, { source: 'mainView' })
+  t.after(() => ref.release())
+  const configOptions = [['model', 'model', 'vendor/model'], ['variant', 'thought_level', 'high'], ['mode', 'mode', 'build']]
+    .map(([id, category, value]) => ({ id, type: 'select', category, currentValue: value, options: [{ value, name: value }] }))
+  const queued = { itemId: 'inq_one', requestId: 'client-id', content: [{ type: 'text', text: '补充' }] }
+  await emit([], 'running', { capabilities: caps, queue: [queued], configOptions })
+  const { session } = await ref.ready
+  assert.deepEqual(session.acpConfigOptions.getSnapshot(), configOptions)
+  const [row] = session.projections.faceOf('inbox').getSnapshot()['next-turn']
+  assert.equal(row.id, queued.itemId)
+  assert.equal(row.source.rpcId, queued.requestId)
+  for (const kind of ['edit', 'move']) assert.equal((await session.updateQueue(row.id, { kind })).ok, false)
+  for (const kind of ['steer', 'remove']) assert.equal((await session.updateQueue(row.id, { kind })).ok, true)
+  assert.deepEqual(calls.filter(([, input]) => input.action === 'queue').map(([, input]) => input),
+    ['steer', 'remove'].map(kind => ({ agentId: 'work', sessionId: rawId, cwd, action: 'queue', itemId: row.id, change: { kind } })))
 })
 
 test('独立 agy 的查看回执只清除对应活动的自动未读，手动未读和后续回复不受影响', async t => {

@@ -20,6 +20,8 @@ import { savedAntigravitySessions } from './antigravity-extension/drafts.js'
 /** ACP 来源使用 Agent 原生 ID，聚合控制器负责添加浏览器展示前缀。 */
 export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   const web = agent.connection === 'web-ui' && hubParent(globalThis.location)
+  const opencode = agent.connection === 'opencode'
+  const nativeDirectory = agent.connection === 'agent-host' || opencode
   const infos = new Map()
   if (web) for (const info of savedAntigravitySessions(agent.id)) infos.set(info.sessionId, info)
   const bindings = new Map()
@@ -50,12 +52,23 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     return acpHistorySupport(capabilities.getSnapshot()).archive
       ? infos.get(id)?.archived === true : archived.getSnapshot().includes(id)
   }
+  // OpenCode 的改名和归档也可能更新时间，阅读进度只对齐已完成的原生执行。
+  function activityTime(info) {
+    return opencode ? info.idle ?? 0 : Date.parse(info.updatedAt) || 0
+  }
   function mark(id, unread) {
-    if (infos.get(id)?.parentId) return
-    if (capabilities.getSnapshot()?.agentHost && infos.get(id)?.unread !== unread) {
+    const info = infos.get(id)
+    if (!info || info.parentId) return
+    const previous = receipts.getSnapshot()
+    if (capabilities.getSnapshot()?.agentHost && info.unread !== unread) {
       void action(id, 'unread', { value: unread }).catch(() => refresh().catch(() => {}))
+    } else if (opencode && !unread && !info.running && !info.blank && info.idle > (info.readThrough ?? 0)
+      && info.idle > (previous[id] ?? 0)) {
+      // 主视图只确认已加载的轮次。侧栏手动标已读使用当前目录，即使最近视图缓存的是上一轮。
+      if (retention.get(id)?.getSnapshot().retainedBy.mainView && bindings.get(id)?.idle !== info.idle) return
+      void action(id, 'unread', { value: false, idle: info.idle }).catch(() => refresh().catch(() => {}))
     }
-    receipts.set({ ...receipts.getSnapshot(), [id]: unread ? null : Date.parse(infos.get(id)?.updatedAt) || 0 })
+    receipts.set({ ...previous, [id]: unread ? null : activityTime(info) })
   }
   function unreadIds() {
     const values = receipts.getSnapshot()
@@ -64,9 +77,9 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       if (capabilities.getSnapshot()?.agentHost) return !isArchived(id) && !info.running && info.unread
       if (info.parentId || isArchived(id) || info.running || !Object.hasOwn(values, id)) return false
       if (values[id] === null) return true
-      // 独立 Hub 和嵌入页共用 agy 的查看记录。它只补充自动回执，手动未读仍归本浏览器。
-      const read = agent.connection === 'web-ui' ? Math.max(values[id], info.readThrough ?? 0) : values[id]
-      return !info.blank && !checkingPrompts.has(info) && info.hasPrompts !== false && read < Date.parse(info.updatedAt)
+      // 外部客户端的查看记录只补充自动回执，手动未读仍归本浏览器。
+      const read = agent.connection === 'web-ui' || opencode ? Math.max(values[id], info.readThrough ?? 0) : values[id]
+      return !info.blank && !checkingPrompts.has(info) && info.hasPrompts !== false && read < activityTime(info)
     })
   }
   async function action(sessionId, action, fields) {
@@ -188,7 +201,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
       const reads = receipts.getSnapshot()
       // 终端可能仅更新空闲摘要，消息时间仍等于离开时的已读回执。保留手动未读标记。
       if (!Object.hasOwn(reads, sessionId) || (completedInBackground && reads[sessionId] === Date.parse(next.updatedAt))) {
-        receipts.set({ ...reads, [sessionId]: previous.running ? 0 : previousTime })
+        receipts.set({ ...reads, [sessionId]: previous.running ? 0 : activityTime(previous) })
       }
     }
     infos.set(sessionId, next)
@@ -277,6 +290,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
         if (background && status !== 'running' && status !== 'idle') return
         if (log) {
           updateHistory(log, turns)
+          if (opencode) record.idle = status === 'idle' ? latest?.idle : undefined
           if (web && (status === 'idle' || status === 'running')) record.turns = turns
           if (turns.length) state.hasPrompts = true
         }
@@ -437,7 +451,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
   if (typeof window !== 'undefined') {
     const update = () => { if (document.visibilityState === 'visible') void refresh().catch(() => {}) }
     window.addEventListener('focus', update, { signal })
-    if (agent.connection === 'agent-host' || agent.brand === 'antigravity') {
+    if (nativeDirectory || agent.brand === 'antigravity') {
       watchSubscription(open, 'acp', new URLSearchParams({ agentId: agent.id, catalog: '1' }), signal,
         async () => {
           // 不丢失正在拉清单时到达的另一端更新。
@@ -445,7 +459,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
           await refresh()
         }, () => {})
     }
-    if (agent.connection !== 'agent-host' && !web) {
+    if (!nativeDirectory && !web) {
       const timer = setInterval(update, 30000)
       signal.addEventListener('abort', () => clearInterval(timer), { once: true })
     }

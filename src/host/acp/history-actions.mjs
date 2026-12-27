@@ -8,8 +8,8 @@ function changed() {
   throw new AcpHostError('会话历史已变化，请核对后再操作。', 409)
 }
 
-function targetTurn(record, capabilities, body) {
-  const turns = acpHistoryTurns(record.snapshot.log, capabilities)
+function targetTurn(log, capabilities, body) {
+  const turns = acpHistoryTurns(log, capabilities)
   const target = Number.isInteger(body.turn) && turns[body.turn]
   const anchor = body.action === 'fork' ? target?.fork : target?.rewind
   if (!anchor || !isDeepStrictEqual(anchor, body.anchor) || turns.length !== body.turnCount) changed()
@@ -18,19 +18,18 @@ function targetTurn(record, capabilities, body) {
 
 async function fork(transport, capabilities, record, body, signal) {
   const { sessionId, cwd, additionalDirectories } = record.info
-  const target = body.turn === undefined ? undefined : targetTurn(record, capabilities, body).fork
+  const target = body.turn === undefined ? undefined : targetTurn(record.snapshot.log, capabilities, body).fork
   if (capabilities.grok) {
     const response = await grokRequest(transport, 'session/fork', {
       sourceSessionId: sessionId, sourceCwd: cwd, newCwd: cwd, ...target,
     }, signal)
     return { sessionId: response.newSessionId, cwd: response.newCwd ?? cwd }
   }
-  if (capabilities.agentHost && target && body.turn === body.turnCount - 1) {
+  const last = body.turn === body.turnCount - 1
+  if (transport.read && target && (last || capabilities.opencode)) {
     if (record.busy || record.info.running) changed()
-    const log = await transport.read(record.info, signal)
-    const latest = acpHistoryTurns(log, capabilities)
-    if (latest.length !== body.turnCount || !isDeepStrictEqual(latest.at(-1)?.fork, target)) changed()
-    return { sessionId: (await transport.agent.request('session/fork', { sessionId, cwd })).sessionId, cwd }
+    targetTurn(await transport.read(record.info, signal, record.nativeInputs), capabilities, body)
+    if (last) return { sessionId: (await transport.agent.request('session/fork', { sessionId, cwd })).sessionId, cwd }
   }
   const anchor = target?.messageId ? {
     _meta: { jetbrains: { air: { fork: { version: 1, messageId: target.messageId } } } },
@@ -43,7 +42,7 @@ async function fork(transport, capabilities, record, body, signal) {
 
 async function rewind(transport, capabilities, record, body, signal, prepare) {
   const { sessionId } = record.info
-  const original = targetTurn(record, capabilities, body)
+  const original = targetTurn(record.snapshot.log, capabilities, body)
   let content, submitted
   if (body.text !== undefined) {
     if (typeof body.text !== 'string' || !body.requestId || typeof body.requestId !== 'string') {
@@ -63,7 +62,7 @@ async function rewind(transport, capabilities, record, body, signal, prepare) {
   await record.open(transport)
   signal.throwIfAborted()
   // 从只读历史切换到可写会话后，重新核对 Agent 在 load 回放中给出的位置。
-  const target = targetTurn(record, capabilities, body)
+  const target = targetTurn(record.snapshot.log, capabilities, body)
   if (record.busy || record.info.running || record.snapshot.queue?.length || !isDeepStrictEqual(original.content, target.content)) changed()
   if (capabilities.grok) {
     const { targetPromptIndex } = target.rewind
@@ -75,7 +74,13 @@ async function rewind(transport, capabilities, record, body, signal, prepare) {
     }, transport.signal)
     if (!result.success) throw new AcpHostError('Agent 未能回退对话。', 409)
   } else {
-    const result = await transport.agent.request('_session/rewind', { sessionId, cursorId: target.rewind.cursorId })
+    if (capabilities.opencode) {
+      const log = await transport.read(record.info, signal, record.nativeInputs)
+      targetTurn(log, capabilities, body)
+      if (record.busy || record.info.running) changed()
+    }
+    const result = await transport.agent.request('_session/rewind', { sessionId, cursorId: target.rewind.cursorId,
+      ...(capabilities.opencode && { cwd: record.info.cwd }) })
     if (!result.rewound) throw new AcpHostError('Agent 拒绝回退，请检查是否还有运行中的任务。', 409)
   }
   const log = record.snapshot.log.slice(0, target.start)
@@ -90,6 +95,7 @@ export async function mutateHistory(transport, record, body, signal, prepare = b
   const capabilities = await transport.ready
   const support = acpHistorySupport(capabilities)
   const { sessionId, cwd } = record.info
+  const target = capabilities.opencode ? { sessionId, cwd } : { sessionId }
   const { action } = body
   signal.throwIfAborted()
   if (!support[action === 'unarchive' ? 'archive' : action]) throw new AcpHostError('Agent 未提供该会话操作。', 409)
@@ -105,7 +111,7 @@ export async function mutateHistory(transport, record, body, signal, prepare = b
     if (capabilities.grok) {
       const result = await grokRequest(transport, 'session/delete', { sessionId, cwd }, transport.signal)
       if (!result.success) throw new AcpHostError('Agent 未能删除会话。')
-    } else await transport.agent.request('session/delete', { sessionId })
+    } else await transport.agent.request('session/delete', target)
     return { deleted: true }
   }
   if (action === 'rename') {
@@ -114,12 +120,12 @@ export async function mutateHistory(transport, record, body, signal, prepare = b
     const response = capabilities.grok
       ? await grokRequest(transport, 'session/rename', { sessionId, cwd, title }, transport.signal)
       : await transport.agent.request(capabilities.sessionCapabilities?.title ? 'session/set_title' : '_session/rename',
-        { sessionId, title })
+        { ...target, title })
     if (response?.success === false) throw new AcpHostError('Agent 未能更新会话标题。')
     record.updateInfo({ title: response?.title ?? title })
   } else {
     const method = capabilities.sessionCapabilities?.archive ? 'session/' : '_session/'
-    await transport.agent.request(method + action, { sessionId })
+    await transport.agent.request(method + action, target)
     if (action === 'archive' && capabilities.air?.includes('sessionArchive')) record.detach(transport, true)
     record.updateInfo({ archived: action === 'archive' })
   }

@@ -10,12 +10,14 @@ const source = new URL('../src/client/web-mode.jsx', import.meta.url)
 
 async function loadControls() {
   const stubs = {
-    react: `export const useCallback = fn => fn, useSyncExternalStore = (_subscribe, read) => read(), useRef = value => ({ current: value }), useLayoutEffect = () => {}`,
+    react: `export const useCallback = fn => fn, useSyncExternalStore = (_subscribe, read) => read(), useRef = value => ({ current: value }),
+      useLayoutEffect = () => {}, useEffect = () => {}, useId = () => 'field', useState = initial => [initial, () => {}]`,
     'react/jsx-runtime': `export const Fragment = Symbol(), jsx = (type, props) => ({ type, props }), jsxs = jsx`,
     '@deepseek-ai/dsh-client-store': `export function createSnapshotStore(value) {
       return { getSnapshot: () => value, subscribe: () => () => {}, set(next) { value = next } }
     }`,
     '@deepseek-ai/dsh-client-ui-primitives': `export const Switch = 'switch', Button = 'button', Modal = 'modal', Menu = 'menu',
+      Input = 'input', RiskConfirmation = 'warning', Toast = 'toast', IconApiOutlineMedium = 'icon', IconPlusOutlineRegular = 'icon',
       FishLogo = 'fish-logo', BrandWordmark = 'official-wordmark', IconChevronDownOutlineRegular = 'chevron', IconAgentPresetOutlineRegular = 'agent-mark',
       FISH_LOGO_PATH = 'M0 0', FISH_LOGO_VIEWBOX = { width: 23.16, height: 17.04 }`,
   }
@@ -25,6 +27,7 @@ async function loadControls() {
       return next(specifier, context)
     },
     load(url, context, next) {
+      if (url.endsWith('.module.css')) return { format: 'module', shortCircuit: true, source: 'export default {}' }
       if (url.startsWith(new URL('../assets/', import.meta.url).href) && url.endsWith('.svg')) {
         return { format: 'module', shortCircuit: true, source: `export default ${JSON.stringify(url)}` }
       }
@@ -33,7 +36,7 @@ async function loadControls() {
       return { format: 'module', shortCircuit: true, source: code }
     },
   })
-  try { return await import(source) } finally { hook.deregister() }
+  try { return { ...await import(source), ...await import('../src/client/native-acp/settings.jsx') } } finally { hook.deregister() }
 }
 
 function elements(node) {
@@ -85,6 +88,35 @@ const coexist = { mode: 'dsh', available: true, coexist: true, exclusive: false,
 const acpAgents = [{ id: 'work-grok', name: 'Agent', brand: 'grok' }, { id: 'personal', name: 'Agent' }]
 const modeMenu = panel => panel().find(node => node?.type === 'menu')
 const modeTrigger = panel => panel().find(node => node?.props?.['aria-haspopup'] === 'menu')
+
+test('OpenCode 来源设置显式切换原生服务，只有 ACP 显示启动参数和 MCP 注入', async t => {
+  const { installAcpSettings } = await loadControls()
+  const { ctx, registration, copy } = fixture(t)
+  installAcpSettings(ctx, t.signal)
+  const { options, render } = registration.get('settings.section')
+  const props = options.inject()
+  const changes = []
+  props.requests.mutate = patch => changes.push(patch)
+  function panel(connection) {
+    const agent = { id: 'work', command: '/opt/Open Code/opencode', name: 'Work', enabled: true, connection,
+      args: ['acp'], mcpServerNames: ['legacy'], envKeys: ['OPENCODE_CONFIG'] }
+    props.store.set({ view: { agents: [agent] } })
+    return elements(render({ ...props, t: key => copy()[key] }))
+  }
+  const toggle = view => view.find(node => node?.type === 'switch' && node.props.label === copy().opencode).props
+  const labels = view => view.filter(node => node?.type === 'label').map(node => node.props.children)
+  const native = panel('opencode')
+  assert.ok(modeMenu(() => native).props.items.some(item => item.id === 'opencode' && item.label === 'OpenCode'))
+  assert.ok(native.some(node => node?.props?.children === copy().opencodeService))
+  assert.equal(toggle(native).checked, true)
+  assert.deepEqual(labels(native).slice(0, 3), [copy().name, copy().command, 'OPENCODE_CONFIG'])
+  toggle(native).onChange(false)
+  const legacy = panel()
+  assert.equal(toggle(legacy).checked, false)
+  assert.deepEqual(labels(legacy).slice(2, 5), [copy().arguments, copy().mcpServers + ' · legacy', 'OPENCODE_CONFIG'])
+  toggle(legacy).onChange(true)
+  assert.deepEqual(changes, ['acp', 'opencode'].map(connection => ({ action: 'update', id: 'work', connection })))
+})
 
 test('侧栏等待状态只保留原生橙点和读屏说明，行尾沿用时间', async t => {
   const { installWebMode } = await loadControls()

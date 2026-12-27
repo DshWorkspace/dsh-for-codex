@@ -41,7 +41,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
   }
 
   async function checkWriter(transport, record) {
-    if (record.info.parentId) throw new AcpHostError('Antigravity 子会话仅支持查看历史。', 409)
+    if (record.info.parentId) throw new AcpHostError('子会话仅支持查看历史。', 409)
     if (!transport.antigravityHome) return
     const home = localHistory(transport, record, await transport.ready)
     if (hubs?.owns(transport.antigravityHome, record.info.sessionId)) {
@@ -139,7 +139,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
       if (record.busy || status !== 'idle' || queue.length || acpManagement.tasks.length) return
       // Agent Host 已为原生空草稿分配身份。首条待发项也可能已撤销，不能只看草稿标记。
       // 没有持久化输入时只撤掉明细流，保留 daemon 中的会话和权限。
-      if (capabilities.agentHost && !log.some(entry => entry.kind === 'prompt')) {
+      if (transport.attach && !log.some(entry => entry.kind === 'prompt')) {
         cancel()
         record.detach(transport)
         keepRecent(record)
@@ -147,7 +147,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
       }
       const persisted = await stored(record, transport, log)
       if (!persisted) return persisted
-      await checkWriter(transport, record)
+      if (!transport.attach) await checkWriter(transport, record)
       // 落盘核对期间重新进入的页面或写操作会撤销本次释放。已发出的 close 则必须等响应。
       if (releases.get(record) !== cancel || transport.signal.aborted || record.snapshot.revision !== revision) return
       const task = transport.agent.request('session/close', { sessionId: record.info.sessionId }).then(() => {
@@ -182,7 +182,9 @@ export function createAcpHistory({ records, discovered, session, connect, write,
   function remember(info) {
     // 首次目录到达前可能已按裸 ID 请求过会话。绑定的父级改变时，旧快照不能转给新地址。
     const record = records.get(info.sessionId)
-    if (record && record.info.parentId !== info.parentId) discard(info.sessionId, '子会话归属已变化。')
+    if (record && (record.info.parentId !== info.parentId || (record.capabilities.opencode && record.info.cwd !== info.cwd))) {
+      discard(info.sessionId, '会话归属或工作目录已变化。')
+    }
     discovered.set(info.sessionId, info)
     records.get(info.sessionId)?.updateInfo(info)
   }
@@ -202,7 +204,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
         if ((cwd === undefined || item.cwd === cwd) && !ids.has(id) && discovered.get(id) === item) {
           invalidateHistorySearch(transport, id)
           discovered.delete(id)
-          if (item.parentId) discard(id, '找不到此 Antigravity 子会话。')
+          if (capabilities.opencode || item.parentId) discard(id, '此会话已不在原生目录中。')
         }
       }
     }
@@ -287,7 +289,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     signal.throwIfAborted()
     transport.signal.throwIfAborted()
     record.capabilities = capabilities
-    const home = localHistory(transport, record, capabilities)
+    const home = transport.antigravityHome && localHistory(transport, record, capabilities)
     if (transport.catalog && !home) throw new AcpHostError('找不到此 Antigravity 会话。', 404)
     if (home && record.transport === transport && !readOnly) {
       const previous = snapshots.get(record)
@@ -299,7 +301,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
       }
     }
     if (record.running || writing.has(record) || users.has(record)) return
-    if (capabilities.agentHost && readOnly && !record.transport) {
+    if (transport.read && readOnly && !record.transport) {
       const log = await transport.read(record.info, signal)
       if (!record.transport) record.applyHistory(transport, log)
       return
@@ -458,7 +460,7 @@ export function createAcpHistory({ records, discovered, session, connect, write,
     const capabilities = await waitForRead(transport.ready, lifecycle)
     lifecycle.throwIfAborted()
     if (capabilities.air?.includes('sessionListSubscribe')) followDirectory(transport, record.info.cwd, lifecycle)
-    const home = localHistory(transport, record, capabilities)
+    const home = transport.antigravityHome && localHistory(transport, record, capabilities)
     // 外部会话只有在页面跟随时才需要静默提示。目录和其他会话的写入不能重置计时。
     let waiting
     let observed

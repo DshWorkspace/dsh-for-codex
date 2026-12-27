@@ -7,6 +7,7 @@ import { json, readJsonBody, requestSignal } from '../json-route.mjs'
 import { acpAgentMetadata, acpAgentSource } from '../acp-configuration.mjs'
 import { createSubscriptionQuota } from '../subscription-quota.mjs'
 import { openGrokTransport } from './grok/transport.mjs'
+import { openCodeTransport } from './opencode/transport.mjs'
 import { AcpSession } from './session.mjs'
 import { AcpHostError, publicAcpError } from './errors.mjs'
 import { openAcpTransport } from './transport.mjs'
@@ -92,7 +93,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, location, hubs) {
       const { transport, enablingWeb } = current
       current = undefined
       transport.close(new AcpHostError(startup ? 'ACP Agent 启动配置已更新。' : '此 ACP Agent 已停用。', 503))
-      if (transport.attach || transport.antigravityHome || startup?.connection === 'agent-host') {
+      if (transport.attach || transport.antigravityHome || startup?.connection === 'agent-host' || startup?.connection === 'opencode') {
         // 切到同一会话库的 Web UI 时，已核对的 Hub 会话仍可访问。新连接接替目录监听。
         if (!enablingWeb) discovered.clear()
         for (const record of records.values()) record.created = false
@@ -113,7 +114,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, location, hubs) {
       const { command, args = [], env = {}, connection, mcpServers } = next
       startup = { command, args, env, ...(mcpServers && { mcpServers }),
         ...(connection === 'agent-host' && { connection, profileId: location?.id, sourceId: next.id }),
-        ...(connection === 'web-ui' && { connection }) }
+        ...(['web-ui', 'opencode'].includes(connection) && { connection }) }
     }
     if (source) hubs.configure(source.id, startup)
     if (!isDeepStrictEqual(previous, startup)) {
@@ -124,7 +125,8 @@ function createAgent(ownerSignal, subprocess, remove, changed, location, hubs) {
         calibration = createAntigravityCalibration(location.directory, source.id, startup, AbortSignal.any([ownerSignal, sampling.signal]))
       }
     }
-    quota.configure(source?.brand || (current?.quota && !outdated()) ? startup : undefined, calibration?.clear)
+    const hasQuota = (source?.brand && source.brand !== 'opencode') || (current?.quota && !outdated())
+    quota.configure(hasQuota ? startup : undefined, calibration?.clear)
     if (outdated()) for (const record of records.values()) record.pauseQueue()
     if (current?.transport.antigravityHome && !current.startup.connection) {
       // 旧进程只保留已接收的操作。目录和历史立即按 Web 模式读取，避免旧 ACP 缓存漏掉新会话，
@@ -179,8 +181,10 @@ function createAgent(ownerSignal, subprocess, remove, changed, location, hubs) {
       if (session?.transport === transport) return session.requestPermission(method, params, signal)
       return cancelledInteraction(method)
     }
-    const transport = startup.connection === 'agent-host'
-      ? openGrokTransport(subprocess, startup, ownerSignal, id => {
+    const native = startup.connection === 'agent-host' ? openGrokTransport.bind(null, subprocess)
+      : startup.connection === 'opencode' ? openCodeTransport : undefined
+    const transport = native
+      ? native(startup, ownerSignal, id => {
         invalidateHistorySearch(transport, id)
         directoryChanged()
       })
@@ -193,7 +197,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, location, hubs) {
       }
     }, () => {})
     // 自定义来源只在当前连接声明支持时启用额度。未声明时沿用无额度、无重试的响应。
-    if (!source.brand) void transport.ready.then(caps => {
+    if (!source.brand || source.brand === 'opencode' && !native) void transport.ready.then(caps => {
       if (caps.quota && current?.transport === transport && !outdated()) {
         current.quota = true
         quota.configure(startup)
@@ -203,7 +207,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, location, hubs) {
       const retired = current?.transport !== transport
       if (!retired) {
         current = undefined
-        if (!source.brand) quota.configure(undefined)
+        if (!source.brand || source.brand === 'opencode') quota.configure(undefined)
       }
       for (const session of records.values()) {
         if (session.transport !== transport) continue
@@ -246,7 +250,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, location, hubs) {
     for (const row of rows) sessions.set(row.sessionId, row)
     for (const record of records.values()) {
       const { sessionId, cwd: sessionCwd } = record.info
-      if (capabilities.agentHost && !sessions.has(sessionId) && !record.info.blank) continue
+      if (transport.attach && !sessions.has(sessionId) && !record.info.blank) continue
       if (sessions.has(sessionId) || (record.created && (cwd === undefined || cwd === sessionCwd))) {
         sessions.set(sessionId, record.catalogInfo)
       }
@@ -289,12 +293,12 @@ function createAgent(ownerSignal, subprocess, remove, changed, location, hubs) {
       const connection = current
       connection.creating++
       try {
-        const response = capabilities.agentHost ? await transport.create(input, defaults)
+        const response = transport.create ? await transport.create(input, defaults)
           : await transport.agent.request(methods.agent.session.new, input)
         transport.signal.throwIfAborted()
-        const record = session(response.sessionId, cwd, true)
+        const record = session(response.sessionId, transport.create ? response.cwd ?? cwd : cwd, true)
         if (input.additionalDirectories) record.info.additionalDirectories = input.additionalDirectories
-        if (capabilities.agentHost) {
+        if (transport.attach) {
           record.created = true
           record.info.blank = true
           await record.open(transport)
@@ -302,7 +306,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, location, hubs) {
         for (const update of connection.updates.get(response.sessionId) ?? []) record.update(update)
         if (defaults) await record.applyDefaults(defaults)
         // 原生新建时就已附着，客户端可能在收到会话 ID 之前离开。
-        if (capabilities.agentHost) history.releaseWhenIdle(record)
+        if (transport.attach) history.releaseWhenIdle(record)
         return record.info
       } finally {
         if (!--connection.creating) connection.updates.clear()
@@ -317,7 +321,13 @@ function createAgent(ownerSignal, subprocess, remove, changed, location, hubs) {
     }
     try {
       void history.watch(record, signal, web && startup.connection === 'web-ui').catch(error => {
-        if (!signal.aborted && record.snapshot.status === 'opening') record.disconnect(error)
+        if (signal.aborted) return
+        // 重连握手可能早于 record.open 失败。已断开的可恢复会话也必须结束本次流，
+        // 否则浏览器只会收到心跳，再也等不到下一次附着。
+        const { status } = record.snapshot
+        if (status === 'opening' || (status === 'unavailable' && !record.transport && error?.status === 503)) {
+          record.disconnect(error)
+        }
       })
     } catch (error) {
       // spawn 同步错误也要转为会话状态，保留已打开的 SSE。
@@ -468,13 +478,22 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
       if (source.history.handles(action)) return json(await source.history.action(body, signal, prepare))
       if (action === 'options' && !source.info(sessionId)) throw new AcpHostError('找不到此 Agent 的会话。', 404)
       const record = source.session(required(sessionId, '缺少 ACP 会话 ID。'), cwd)
-      if (record.info.parentId) throw new AcpHostError('Antigravity 子会话仅支持查看历史。', 409)
+      if (record.info.parentId) throw new AcpHostError('子会话仅支持查看历史。', 409)
       switch (action) {
         case 'pin':
         case 'unread':
           if (!source.info(sessionId) || typeof value !== 'boolean') throw new AcpHostError('无法修改会话标记。', 409)
           return json(await source.write(signal, async transport => {
-            if (!(await transport.ready).agentHost) throw new AcpHostError('此来源不支持原生标记。', 409)
+            const caps = await transport.ready
+            if (caps.opencode && action === 'unread' && !value && Number.isFinite(body.idle)) {
+              // 回退、重发和另一端的下一轮都可能替换空闲边界。过期回执直接失效，
+              // 也不向页面回传可能晚于新快照抵达的旧会话摘要。
+              if (body.idle !== record.info.idle || record.info.running) return { accepted: false }
+              const accepted = await transport.agent.request('session/view', { sessionId, idle: body.idle, cwd: record.info.cwd })
+              if (accepted && body.idle === record.info.idle) record.updateInfo({ readThrough: body.idle })
+              return { accepted }
+            }
+            if (!caps.agentHost) throw new AcpHostError('此来源不支持原生标记。', 409)
             await transport.agent.request('session/' + action, { sessionId, value })
             record.updateInfo({ [action === 'pin' ? 'pinned' : 'unread']: value })
             return { session: record.info }
@@ -526,6 +545,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
               const live = record.nativeSession
               return { model: live.model, context: live.context }
             }
+            if (action === 'status' && caps.opencode) return record.nativeSession.status(signal)
             if (action === 'status' && caps.grok) {
               const [info, usage, changes] = await Promise.all(['session/info', 'session/usage', 'hunk-tracker/get-hunks']
                 .map(method => grokRequest(transport, method, { sessionId,

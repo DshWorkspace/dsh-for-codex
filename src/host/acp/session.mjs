@@ -19,9 +19,9 @@ function contentDigest(content) {
   return createHash('sha256').update(JSON.stringify(content)).digest('hex')
 }
 
-export function acpSessionInfo({ sessionId, cwd, title, updatedAt, archived, running, worktree, model, additionalDirectories, blank, firstPromptId, pinned, unread, readThrough }) {
+export function acpSessionInfo({ sessionId, cwd, title, updatedAt, archived, running, worktree, model, additionalDirectories, blank, firstPromptId, pinned, unread, readThrough, idle }) {
   const info = { sessionId, cwd }
-  for (const [key, value] of Object.entries({ title, updatedAt, archived, running, worktree, model, additionalDirectories, blank, firstPromptId, pinned, unread, readThrough })) {
+  for (const [key, value] of Object.entries({ title, updatedAt, archived, running, worktree, model, additionalDirectories, blank, firstPromptId, pinned, unread, readThrough, idle })) {
     if (value != null) info[key] = value
   }
   return info
@@ -152,10 +152,12 @@ export class AcpSession {
       ...(this.#preview && { historyWasPartial: true }),
       ...(this.#agyCalls && { agyCalls: this.#agyCalls }),
       ...(this.#transcript?.forkedFromId && { forkedFromId: this.#transcript.forkedFromId }),
+      ...(this.#native?.forkedFromId && { forkedFromId: this.#native.forkedFromId }),
       ...(grokMetrics && { grokMetrics }),
       ...(this.#transcript?.toolLabels && { agyToolLabels: this.#transcript.toolLabels }),
       capabilities: this.capabilities, commands: this.#commands ?? this.capabilities.commands ?? [],
-      acpManagement: this.#native ? { attached: true, agentHost: true, tasks: this.#native.tasks }
+      acpManagement: this.#native ? { attached: true, tasks: this.#native.tasks,
+        ...(this.capabilities.agentHost && { agentHost: true }), ...(this.capabilities.opencode && { opencode: true }) }
         : acpManagement(this.capabilities, this.#log, Boolean(this.transport), agy?.tasks ?? this.#observedTasks),
       tier: this.#tier,
       queue: this.#native?.queue ?? this.#queue.items, queuePaused: this.#native ? false : this.#queue.paused,
@@ -190,14 +192,14 @@ export class AcpSession {
     for (const listener of this.#listeners) listener(anchor)
   }
 
-  #setInfo({ title = this.info.title, updatedAt, archived, running, model, worktree, unread, readThrough, pinned, blank }) {
+  #setInfo({ title = this.info.title, updatedAt, archived, running, model, worktree, unread, readThrough, idle, pinned, blank }) {
     const incomingTime = Date.parse(updatedAt)
     // 原生目录可能晚于会话流写入，仅采纳至少同样新的时间。
     if (Number.isNaN(incomingTime) || incomingTime < Date.parse(this.info.updatedAt)) updatedAt = this.info.updatedAt
     const info = acpSessionInfo({ ...this.info, title, updatedAt, archived: archived ?? this.info.archived,
       // 首发回显或接收回执可能早于目录更新，迟到的空快照不能把会话改回草稿。
       blank: this.info.blank === false ? false : blank ?? this.info.blank,
-      unread: unread ?? this.info.unread, readThrough: readThrough ?? this.info.readThrough, pinned: pinned ?? this.info.pinned,
+      unread: unread ?? this.info.unread, readThrough: readThrough ?? this.info.readThrough, idle: idle ?? this.info.idle, pinned: pinned ?? this.info.pinned,
       running: running ?? this.info.running, model: model ?? this.info.model, worktree: worktree ?? this.info.worktree })
     if (this.info.parentId) info.parentId = this.info.parentId
     if (Object.keys({ ...info, ...this.info }).every(key => info[key] === this.info[key])) return false
@@ -207,7 +209,7 @@ export class AcpSession {
 
   updateInfo(info) {
     // agy 的目录摘要可能落后于本连接正在处理的轮次。
-    if (this.capabilities.antigravity && this.transport) info = { ...info, running: this.running }
+    if ((this.capabilities.antigravity && this.transport) || this.#native) info = { ...info, running: this.running }
     if (this.#setInfo(info)) this.#publish()
   }
 
@@ -255,7 +257,13 @@ export class AcpSession {
 
   /** 外部轮次只更新展示状态，不占用本连接的提交队列、审批或取消句柄。 */
   applyHistory(transport, log, info, status = 'idle', tasks, transcript) {
-    if (this.running || transport.signal.aborted || (this.transport && this.transport !== transport)) return
+    if (transport.signal.aborted || (this.transport && this.transport !== transport)) return
+    // 原生流补读时，日志和执行状态是同一个快照。纯历史读取不能覆盖本连接已接手的轮次。
+    if (this.#native && info?.running != null) {
+      const start = log.findLastIndex(entry => entry.kind === 'prompt')
+      this.#running = info.running ? { cancelling: false, start, entry: log[start] } : undefined
+      status = info.running ? 'running' : 'idle'
+    } else if (this.running) return
     if (log !== this.#log) {
       // Grok 回退和原生改写共用完整历史。只清理曾回显且已有去重回执的输入，
       // 队列、接收结果未知的提交和仍在等待回显的附件都不能靠缺失记录判定为撤销。
@@ -355,12 +363,12 @@ export class AcpSession {
       transport.signal.throwIfAborted()
       const { sessionId, cwd } = this.info
       this.capabilities = capabilities
-      if (capabilities.agentHost) {
+      if (transport.attach) {
         this.nativeInputs ??= new Map()
         const response = await transport.attach(this)
         if (transport.signal.aborted || this.transport !== transport) {
           response.live.close()
-          throw new AcpHostError('Grok 会话连接已变更。', 409)
+          throw new AcpHostError('原生会话连接已变更。', 409)
         }
         this.#log = response.log
         this.#terminals.clear()
@@ -415,9 +423,9 @@ export class AcpSession {
   // 配置只在实际开始时取值。终端持有的 Grok 会话可能在另一端切换模型和权限，
   // 不能用本客户端的默认值补齐。ACP 的审批通知也没有生效回执。
   #turnEnvironment(entry) {
-    const { agentHost, grok, antigravity } = this.capabilities
-    if (!(agentHost || grok || antigravity)) return
-    if (agentHost && !this.nativeInputs.has(entry.requestId)) return entry.environment
+    const { grok, antigravity } = this.capabilities
+    if (!(this.#native || grok || antigravity)) return
+    if (this.#native && !this.nativeInputs.has(entry.requestId)) return entry.environment
     const value = category => {
       const item = this.#configOptions.find(option => option.category === category)
       if (typeof item?.currentValue === 'string') return item.currentValue
@@ -426,7 +434,7 @@ export class AcpSession {
     const effort = value('thought_level')
     const mode = value('mode')
     const approval = this.#native?.approval
-    const trigger = entry.queued ? 'queue' : !agentHost && (entry.scheduled ? 'schedule' : 'user')
+    const trigger = entry.queued ? 'queue' : !this.#native && (entry.scheduled ? 'schedule' : 'user')
     return {
       ...(trigger && { trigger }),
       ...(model && { model }), ...(effort && { effort }),
@@ -476,7 +484,7 @@ export class AcpSession {
   get nativeSession() { return this.#native }
 
   applyOptions(transport, response) {
-    if (transport.signal.aborted || this.transport) return
+    if (transport.signal.aborted || (this.transport && (this.transport !== transport || !this.#native))) return
     this.#configOptions = sessionOptions(response, this.capabilities)
     this.#configRevision++
     if (response.availableCommands) this.#commands = acpCommands(response.availableCommands)
@@ -548,7 +556,8 @@ export class AcpSession {
     if (!replay && root && type === 'state_update' && !this.#running?.agy) {
       if (update.state === 'idle' && this.#running) {
         const { stopReason, interruptReason } = update
-        return this.#finish(this.#running, { stopReason, ...(this.#native && interruptReason && { interruptReason }) })
+        return this.#finish(this.#running, { stopReason, ...(this.#native && interruptReason && { interruptReason }),
+          ...(this.#native && update.error && { error: update.error }) })
       }
       if (['running', 'requires_action'].includes(update.state) && !this.#running) {
         this.#running = { cancelling: false }
@@ -608,8 +617,9 @@ export class AcpSession {
     const entry = { requestId, content, ...(mode === 'scheduled' && { scheduled: true }) }
     const native = this.#native
     if (native || mode === 'steer') {
-      if (native && (this.nativeInputs.has(requestId) || this.#log.some(item => item.requestId === requestId))) {
-        throw new AcpHostError('Grok 已收到或可能已收到此消息，请核对会话。', 409)
+      if (native && (this.nativeInputs.has(requestId) || native.queue.some(item => item.requestId === requestId)
+        || this.#log.some(item => item.requestId === requestId))) {
+        throw new AcpHostError('Agent 已收到或可能已收到此消息，请核对会话。', 409)
       }
       const { blank } = this.info
       const promise = native ? native.send(entry, mode === 'steer') : this.steer(entry)
@@ -760,7 +770,7 @@ export class AcpSession {
   settlePermission(requestId, optionId, answer) {
     if (this.#native) {
       const item = this.#native.interactions.find(item => item.view.requestId === requestId)
-      if (!item) throw new AcpHostError('Grok 审批已结束。', 409)
+      if (!item) throw new AcpHostError('原生交互已结束。', 409)
       return item.answer(optionId, answer)
     }
     this.#permissions.answer(requestId, optionId, answer)

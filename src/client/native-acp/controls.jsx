@@ -1,4 +1,5 @@
 import { Button, Menu, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
+import { QueueDock } from '@deepseek-ai/dsh-client-ui-conversation/src/client/queue/QueueDock.tsx'
 import { useRef, useState, useSyncExternalStore } from 'react'
 import { McpRequestCard, mcpInteractionLabels } from '../native-dsh/mcp-interaction.jsx'
 import { FileChangesRow, changeLabels } from '../native-dsh/turn-changes.jsx'
@@ -128,6 +129,14 @@ export function installAcpControls(ctx, ownsSession) {
   installAcpCommands(ctx, ownsSession)
   installAntigravityToolRows(ctx)
   installAntigravityArtifacts(ctx)
+  // OpenCode 的 inbox 支持撤回和转插话，不能改写已投递的正文。
+  adaptSlot(ctx, 'conversation.input.dock', entry => entry.options.id === 'queue', (inject, Native) => ({
+    inject,
+    component: function AgentQueue(props) {
+      const opencode = props.useSession(state => state.acpCapabilities?.opencode)
+      return opencode ? <QueueDock {...props} allowEdit={false} /> : <Native {...props} />
+    },
+  }))
   // 极简 Host 没有原生 DSH 模型和权限服务。全局预热读取空目录，各会话按来源查询真实选项。
   if (globalThis.__DSH_CODEX_WEB_MODE__?.standalone) {
     ctx.inject(['remote.models'], scope => scope.effect(() =>

@@ -34,8 +34,8 @@ export function createTurnEmitter(emit, turn, step = 0) {
         ...coordinates(), message: { id, role: 'assistant', content, source }, stream: [], ...extra,
       }, 'append')
     },
-    compact(time, compactionId, started) {
-      emit(started ? 'compaction/start' : 'compaction/end', time, { ...coordinates(), compactionId })
+    compact(time, compactionId, started, error) {
+      emit(started ? 'compaction/start' : 'compaction/end', time, { ...coordinates(), compactionId, ...(error && { error }) })
     },
     // 结果消息与调用可以有不同的原生 ID。是否已收到回执与是否有正文、计时无关。
     tool(time, callId, card, result, extra) {

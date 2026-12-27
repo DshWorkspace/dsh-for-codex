@@ -79,7 +79,7 @@ export function createAcpReferences(workspace, ownerSignal, snapshot, referenceT
     },
   }
 
-  const canRead = capabilities => capabilities.sessionRead || capabilities.grok || capabilities.agentHost
+  const canRead = capabilities => capabilities.sessionRead || capabilities.grok || capabilities.agentHost || capabilities.opencode
   const loaded = source => source?.log.length && complete(source)
 
   const candidates = {

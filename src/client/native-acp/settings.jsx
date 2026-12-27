@@ -2,7 +2,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { Button, IconApiOutlineMedium, IconPlusOutlineRegular, Input, Menu, Modal, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import css from '@deepseek-ai/dsh-client-ui-settings-models/src/client/ModelsSection.module.css'
 import { useEffect, useId, useState, useSyncExternalStore } from 'react'
-import { acpAgentBrand, acpAgentPresets } from '../../shared/acp-presets.js'
+import { acpAgentPresets, acpAgentSource } from '../../shared/acp-presets.js'
 import { leaveBlock } from '../web-mode.jsx'
 import { AcpDefaults } from './defaults.jsx'
 import { permissionLabels } from './permissions.jsx'
@@ -12,8 +12,10 @@ const locale = 'acp.settings'
 const labels = {
   zh: {
     ...permissionLabels.zh,
-    native: '使用 Grok Agent Host（关闭时使用 ACP）',
-    webUi: '本机使用 Antigravity Web UI',
+    'agent-host': '使用 Grok Agent Host（关闭时使用 ACP）',
+    'web-ui': '本机使用 Antigravity Web UI',
+    opencode: '使用 OpenCode 原生服务（关闭时使用 ACP）',
+    opencodeService: '与终端共用 OpenCode 服务和 MCP 配置。首次连接时按需启动服务，已禁用时不会自动启动。',
     webHelp: '需要支持 --hub 的 agy。本机官方界面使用 agy 的设置，以下 ACP 参数、默认值和 MCP 仅用于远程和后台。',
     title: 'ACP Agents', loading: '正在读取 ACP Agent 设置…', empty: '尚未配置 ACP Agent。', retry: '重试',
     add: '添加 Agent', adding: '正在添加…', custom: '自定义', edit: '编辑', done: '完成', cancel: '取消', remove: '移除 Agent',
@@ -21,6 +23,7 @@ const labels = {
     enabled: '启用', enableAgent: '启用 {name}', name: '显示名称', command: '启动命令', arguments: '启动参数',
     commandHelp: '输入可执行程序名称或路径。', argsHelp: '使用 JSON 字符串数组，例如 ["--acp"]。',
     grokHelp: '在 DSH Host 上安装并登录 Grok Build。命令可填写绝对路径。',
+    opencodeHelp: '在 DSH Host 上安装 OpenCode 2.x 并配置模型。命令可填写绝对路径。',
     claudeHelp: '在 DSH Host 上安装 Claude Agent ACP 适配器并配置认证。命令可填写绝对路径。',
     antigravityHelp: '在 Host 上安装 Antigravity CLI（Web UI 需 1.6.0 或更新版本，ACP 需 1.5.0 或更新版本），用 agy login 登录。',
     agentDefault: '跟随 Agent', newSessionDefaults: '此浏览器中的新会话默认值', optionUnavailable: '所选默认值当前不可用',
@@ -34,16 +37,19 @@ const labels = {
     submission: '请等待当前的提交完成。', draft: '刷新会放弃只保存在当前页面的编辑、模型选择或附件。是否继续？',
   },
   en: {
-    webUi: 'Use Antigravity Web UI locally',
+    'web-ui': 'Use Antigravity Web UI locally',
+    opencode: 'Use the native OpenCode service (ACP when off)',
+    opencodeService: 'Shares the OpenCode service and MCP configuration with the terminal. The service starts on first connection if needed, unless disabled.',
     webHelp: 'Requires agy with --hub. The local UI uses agy settings. ACP arguments, defaults and MCP apply to remote and background work.',
     ...permissionLabels.en,
-    native: 'Use Grok Agent Host (ACP when off)',
+    'agent-host': 'Use Grok Agent Host (ACP when off)',
     title: 'ACP Agents', loading: 'Reading ACP Agent settings…', empty: 'No ACP Agents are configured.', retry: 'Retry',
     add: 'Add Agent', adding: 'Adding…', custom: 'Custom', edit: 'Edit', done: 'Done', cancel: 'Cancel', remove: 'Remove Agent',
     removeTitle: 'Remove {name}?', removeHelp: 'This removes the source from this instance. Sessions remain with the Agent.',
     enabled: 'Enabled', enableAgent: 'Enable {name}', name: 'Display name', command: 'Launch command', arguments: 'Launch arguments',
     commandHelp: 'Enter an executable name or path.', argsHelp: 'Use a JSON array of strings, for example ["--acp"].',
     grokHelp: 'Install and sign in to Grok Build on the DSH host. You can enter an absolute path.',
+    opencodeHelp: 'Install OpenCode 2.x and configure a model on the DSH host. You can enter an absolute path.',
     claudeHelp: 'Install and configure authentication for Claude Agent ACP on the DSH host. You can enter an absolute path.',
     antigravityHelp: 'Install Antigravity CLI on the Host (1.6.0+ for Web UI, 1.5.0+ for ACP) and sign in with agy login.',
     agentDefault: 'Agent default', newSessionDefaults: 'Defaults for new sessions in this browser', optionUnavailable: 'Selected default unavailable',
@@ -153,19 +159,20 @@ function EnvironmentEditor({ keys, apply, disabled, t }) {
 }
 
 function AgentConnection({ kind, checked, disabled, t, onChange }) {
-  const label = t(kind === 'web-ui' ? 'webUi' : 'native')
+  const label = t(kind)
   return <>
     <div className={css.rowHead}>
       <span className={css.fieldLabel}>{label}</span>
       <Switch label={label} {...{ checked, disabled, onChange }} />
     </div>
     {kind === 'web-ui' && checked && <span className={css.fieldLabel}>{t('webHelp')}</span>}
+    {kind === 'opencode' && checked && <span className={css.fieldLabel}>{t('opencodeService')}</span>}
   </>
 }
 
 function AgentRow({ agent, mutate, disabled, t }) {
-  const connection = agent.connection === 'agent-host' ? agent.connection
-    : acpAgentPresets.find(row => row.id === acpAgentBrand(agent.command))?.connection
+  const source = acpAgentSource(agent)
+  const connection = acpAgentPresets.find(row => row.id === source.brand)?.connection
   const editorId = useId()
   const [open, setOpen] = useState(false)
   const [toggling, setToggling] = useState(false)
@@ -203,10 +210,10 @@ function AgentRow({ agent, mutate, disabled, t }) {
           disabled={disabled} apply={command => update({ command })} />
         {connection && <AgentConnection kind={connection} checked={agent.connection === connection} {...{ disabled, t }}
           onChange={native => void update({ connection: native ? connection : 'acp' })} />}
-        {agent.connection !== 'agent-host' && <AutoField label={t('arguments')} value={JSON.stringify(agent.args)} parse={parseAcpArguments} hint={t('argsHelp')}
+        {(!source.connection || source.connection === 'web-ui') && <AutoField label={t('arguments')} value={JSON.stringify(agent.args)} parse={parseAcpArguments} hint={t('argsHelp')}
           invalid={t('invalidArguments')} disabled={disabled} apply={args => update({ args })} />}
         <AcpDefaults agent={agent} t={t} />
-        <McpServersField names={agent.mcpServerNames} apply={mcpServers => update({ mcpServers })} {...{ disabled, t }} />
+        {source.connection !== 'opencode' && <McpServersField names={agent.mcpServerNames} apply={mcpServers => update({ mcpServers })} {...{ disabled, t }} />}
         <EnvironmentEditor keys={agent.envKeys} apply={env => update({ env })} {...{ disabled, t }} />
         <div><Button size="sm" className={css.dangerButton} disabled={disabled} onClick={() => setConfirm(true)}>{t('remove')}</Button></div>
       </div>
@@ -242,8 +249,10 @@ function AddAgent({ preset, mutate, close, disabled, t }) {
   const [env, setEnv] = useState([])
   const [nextEnvId, setNextEnvId] = useState(0)
   const [adding, setAdding] = useState(false)
-  const args = parseAcpArguments(argsText)
-  const mcpServers = parseAcpMcpServers(serversText)
+  // 新增时只提交当前可见的配置。原生预设保留切回 ACP 时所需的启动参数。
+  const opencode = native && preset?.connection === 'opencode'
+  const args = opencode ? preset.args : parseAcpArguments(argsText)
+  const mcpServers = opencode ? null : parseAcpMcpServers(serversText)
   const keys = env.map(entry => entry.key.trim())
   const unavailable = adding || disabled
   const dirty = name || command || argsText || serversText || !enabled || env.some(({ key, value }) => key || value)
@@ -269,7 +278,7 @@ function AddAgent({ preset, mutate, close, disabled, t }) {
     {preset?.connection && <AgentConnection kind={preset.connection} checked={native} disabled={unavailable} t={t} onChange={setNative} />}
     {(!native || preset?.connection === 'web-ui') && <TextField label={t('arguments')} value={argsText} hint={t('argsHelp')} invalid={!args ? t('invalidArguments') : undefined}
       disabled={unavailable} onChange={event => setArgsText(event.target.value)} />}
-    <McpServersField value={serversText} disabled={unavailable} t={t} onChange={event => setServersText(event.target.value)} />
+    {!opencode && <McpServersField value={serversText} disabled={unavailable} t={t} onChange={event => setServersText(event.target.value)} />}
     <div className={css.rowHead}>
       <span className={css.fieldLabel}>{t('enabled')}</span>
       <Switch label={t('enabled')} checked={enabled} disabled={unavailable} onChange={setEnabled} />
