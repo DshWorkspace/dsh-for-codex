@@ -154,6 +154,11 @@ export function createSessionPredictionTracker({
   }
 }
 
+// DSH 在原生组合结束后仍可能等待 Lexical 提交最后一次编辑。
+function isComposerComposing(editor, root) {
+  return root.hasAttribute('data-composer-composing') || editor.isComposing()
+}
+
 /**
  * 仅在预测占位实际挂载期间接管空草稿发送。DSH RC2 会禁用空框按钮，
  * 但快捷键经输入法、菜单和发送锁仲裁后仍会调用同一会话的 submit。
@@ -168,8 +173,8 @@ export function bindPredictionSubmit(element, input, sendLabel, accept) {
   const submit = input.submit
   function send(mode, source) {
     if (!mounted || button.disabled || !card.contains(button)) return
-    const editor = input.editor.getRootElement()
-    if (!card.contains(editor) || editor.hasAttribute('data-composer-composing') || input.editor.isComposing()) return
+    const root = input.editor.getRootElement()
+    if (!card.contains(root) || isComposerComposing(input.editor, root)) return
     if (!isInputStateEmpty(input.state.getSnapshot()) || !accept()) return
     submit.call(input, mode, source)
   }
@@ -200,55 +205,60 @@ export function bindPredictionSubmit(element, input, sendLabel, accept) {
 export function bindPredictionKeyboard({ editor, getPrediction, isInputEmpty, accept, dismiss, mobile = isMobilePredictionDevice() }) {
   if (!editor?.registerRootListener) return () => {}
   let root = null
+  let modifiedSpace = false
 
-  function canConsume(event) {
-    if (event.defaultPrevented || event.isComposing) return false
+  function availablePrediction(event) {
+    if (event.defaultPrevented || event.isComposing || isComposerComposing(editor, root)) return null
     const prediction = getPrediction()
-    if (!prediction?.text) return false
-    return isInputEmpty()
+    return prediction?.text && isInputEmpty() ? prediction : null
   }
 
   function onKeyDown(event) {
-    if (!canConsume(event)) return
-    const unmodified = !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey
-    if (!unmodified) return
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      dismiss()
-      return
-    }
-    if (!mobile && event.key === 'Tab') {
-      event.preventDefault()
-      const prediction = getPrediction()
-      if (prediction?.text) accept(prediction.text)
-      return
-    }
-    if (mobile && (event.key === ' ' || event.code === 'Space')) {
-      event.preventDefault()
-      const prediction = getPrediction()
-      if (prediction?.text) accept(prediction.text)
-    }
+    const space = event.key === ' ' || event.code === 'Space'
+    // 外接键盘的 Shift+Space 也会产生不带修饰键信息的 insertText。
+    const modified = event.shiftKey || event.ctrlKey || event.altKey || event.metaKey
+    modifiedSpace = space && modified
+    const shortcut = mobile ? space : event.key === 'Tab'
+    if (modified || (!shortcut && event.key !== 'Escape')) return
+    const prediction = availablePrediction(event)
+    if (!prediction) return
+    event.preventDefault()
+    if (event.key === 'Escape') dismiss()
+    else accept(prediction.text)
+  }
+
+  function resetSpace() {
+    modifiedSpace = false
   }
 
   function onBeforeInput(event) {
-    if (!mobile || !canConsume(event)) return
-    if (event.inputType === 'insertText' && event.data === ' ') {
-      event.preventDefault()
-      const prediction = getPrediction()
-      if (prediction?.text) accept(prediction.text)
-    }
+    if (modifiedSpace || event.inputType !== 'insertText' || event.data !== ' ') return
+    const prediction = availablePrediction(event)
+    if (!prediction) return
+    // 软键盘可能只发 beforeinput。Lexical 会在冒泡时自行写入空格，
+    // 仅取消浏览器默认动作无法阻止它再次修改刚填入的草稿。
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    accept(prediction.text)
   }
 
   function detach(target) {
     if (!target) return
     target.removeEventListener('keydown', onKeyDown)
-    target.removeEventListener('beforeinput', onBeforeInput)
+    if (!mobile) return
+    resetSpace()
+    target.removeEventListener('keyup', resetSpace)
+    target.removeEventListener('blur', resetSpace)
+    target.removeEventListener('beforeinput', onBeforeInput, true)
   }
 
   function attach(target) {
     if (!target) return
     target.addEventListener('keydown', onKeyDown)
-    target.addEventListener('beforeinput', onBeforeInput)
+    if (!mobile) return
+    target.addEventListener('keyup', resetSpace)
+    target.addEventListener('blur', resetSpace)
+    target.addEventListener('beforeinput', onBeforeInput, true)
   }
 
   const unregister = editor.registerRootListener((nextRoot, prevRoot) => {

@@ -161,14 +161,18 @@ test('Host 推送预测在输入后删空、notLoaded、切走复用时保留，
 })
 
 function fakeRoot() {
-  const listeners = new Map()
+  const capture = new Map()
+  const bubble = new Map()
   return {
-    addEventListener(type, fn) {
+    hasAttribute: () => false,
+    addEventListener(type, fn, useCapture = false) {
+      const listeners = useCapture ? capture : bubble
       const set = listeners.get(type) ?? new Set()
       set.add(fn)
       listeners.set(type, set)
     },
-    removeEventListener(type, fn) {
+    removeEventListener(type, fn, useCapture = false) {
+      const listeners = useCapture ? capture : bubble
       listeners.get(type)?.delete(fn)
     },
     dispatch(type, event) {
@@ -181,9 +185,16 @@ function fakeRoot() {
         metaKey: false,
         preventDefault() { this.defaultPrevented = true },
         stopPropagation() { this.stopped = true },
+        stopImmediatePropagation() { this.immediate = true },
         ...event,
       }
-      for (const fn of listeners.get(type) ?? []) fn(full)
+      for (const listeners of [capture, bubble]) {
+        for (const fn of listeners.get(type) ?? []) {
+          fn(full)
+          if (full.immediate) return full
+        }
+        if (full.stopped) break
+      }
       return full
     },
   }
@@ -200,6 +211,7 @@ test('桌面端 Tab、移动端 Space（含 beforeinput）接受预测，Esc 忽
   let dismissed = 0
   const root = fakeRoot()
   const editor = {
+    isComposing: () => false,
     registerRootListener(fn) {
       fn(root, null)
       return () => fn(null, root)
@@ -256,6 +268,60 @@ test('桌面端 Tab、移动端 Space（含 beforeinput）接受预测，Esc 忽
   empty = false
   assert.equal(root.dispatch('keydown', { key: ' ' }).defaultPrevented, false)
   unbindMobile()
+})
+
+test('手机软键盘只发 beforeinput 时在 Lexical 写入前填入预测，其他输入仍交给编辑器', () => {
+  const root = fakeRoot()
+  let draft = ''
+  let composing = false
+  // DSH 先挂载 Lexical 的冒泡监听器，再通知 registerRootListener。
+  // Lexical 自行编辑文档，不依赖浏览器的默认插入动作。
+  root.addEventListener('beforeinput', event => {
+    event.preventDefault()
+    draft += event.data
+  })
+  const unbind = bindPredictionKeyboard({
+    editor: {
+      registerRootListener(fn) { fn(root, null); return () => fn(null, root) },
+      isComposing: () => composing,
+    },
+    getPrediction: () => draft ? null : { text: '继续检查' },
+    isInputEmpty: () => !draft,
+    accept: text => { draft = text },
+    mobile: true,
+  })
+  const insert = (data, options) => root.dispatch('beforeinput', { inputType: 'insertText', data, ...options })
+  root.dispatch('keydown', { key: 'Unidentified', keyCode: 229 })
+  assert.equal(insert(' ').defaultPrevented, true)
+  assert.equal(draft, '继续检查')
+  insert(' ')
+  assert.equal(draft, '继续检查 ')
+
+  draft = ''
+  root.dispatch('keydown', { key: ' ', shiftKey: true })
+  insert(' ')
+  root.dispatch('keyup', { key: ' ' })
+  assert.equal(draft, ' ')
+  draft = ''
+  insert(' ')
+  assert.equal(draft, '继续检查')
+  for (const options of [{ isComposing: true }, { inputType: 'insertFromPaste' }]) {
+    draft = ''
+    insert(' ', options)
+    assert.equal(draft, ' ')
+  }
+  draft = ''
+  composing = true
+  insert(' ')
+  assert.equal(draft, ' ')
+  composing = false
+  draft = ''
+  insert('字')
+  assert.equal(draft, '字')
+  draft = ''
+  unbind()
+  insert(' ')
+  assert.equal(draft, ' ')
 })
 
 function composerFixture() {
