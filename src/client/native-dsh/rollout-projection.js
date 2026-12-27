@@ -19,9 +19,10 @@ function countTurn(stats, turn, sign) {
     stats.ttftTurns += sign
   }
   // 还没有结束的轮次也会累计 Token。速度的分子与分母必须覆盖同一组轮次。
-  if (turn.durationMs > 0 && turn.usage) {
+  const timedUsage = turn.self ? turn.self.usage : turn.usage
+  if (turn.durationMs > 0 && timedUsage) {
     stats.timedMs += sign * turn.durationMs
-    stats.timedTokens += sign * turn.usage.outputTokens
+    stats.timedTokens += sign * timedUsage.outputTokens
   }
 }
 

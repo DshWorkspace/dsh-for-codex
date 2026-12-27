@@ -16,6 +16,7 @@ import { planModeOf } from '../../shared/plan-mode.js'
 import { createHistoryItems } from './history-items.js'
 import { createHistoryNavigation } from './history-navigation.js'
 import { applyUsageFrame, createRolloutProjection } from './rollout-projection.js'
+import { includeSubagentUsage } from '../native-chat/subagent-usage.js'
 import { contextOverlay, createContextTimeline, hasContextViewer } from './context-timeline.js'
 import { createSessionQueue } from './session-queue.js'
 import { projectAsyncQuestions, projectNativeQuestions } from './native-questions.js'
@@ -74,6 +75,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   const contextBreakdown = createSnapshotStore(undefined)
   const tokenUsage = createSnapshotStore(undefined)
   const codexStats = createSnapshotStore(undefined)
+  let ownUsage, ownStats, subagentUsage
   const turnEnvironments = createSnapshotStore(new Map())
   const modelCallHeaders = createSnapshotStore(new Map())
   const modelCalls = createSnapshotStore(new Map())
@@ -662,11 +664,17 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
         if ('todos' in frame) todos.set(frame.todos ?? undefined)
         if ('contextPressure' in frame) contextPressure.set(frame.contextPressure ?? undefined)
         if ('contextBreakdown' in frame) contextBreakdown.set(frame.contextBreakdown ?? undefined)
-        if ('tokenUsage' in frame) tokenUsage.set(frame.tokenUsage ?? undefined)
         rollout.update(frame)
         if (frame.turnEnvironments || frame.turnWorkingDirectories) publishEnvironments(frame)
-        if (frame.turnStats || frame.turnModelCalls || 'weeklyRates' in frame) {
-          codexStats.set(applyUsageFrame(codexStats.getSnapshot(), frame, modelCalls.getSnapshot()))
+        if (frame.turnStats || frame.turnModelCalls || 'weeklyRates' in frame || 'tokenUsage' in frame || 'subagentUsage' in frame) {
+          if ('tokenUsage' in frame) ownUsage = frame.tokenUsage ?? undefined
+          if ('subagentUsage' in frame) subagentUsage = frame.subagentUsage
+          if (frame.turnStats || frame.turnModelCalls || 'weeklyRates' in frame) {
+            ownStats = applyUsageFrame(ownStats, frame, modelCalls.getSnapshot())
+          }
+          const stats = includeSubagentUsage(ownStats, ownUsage, subagentUsage)
+          tokenUsage.set(stats?.usage ?? ownUsage)
+          codexStats.set(stats)
         }
         timeline.update(frame)
         if ('turnPermission' in frame) {
@@ -742,6 +750,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
         titleHistory.set(new Map())
         contextPressure.set(undefined)
         contextBreakdown.set(undefined)
+        ownUsage = ownStats = subagentUsage = undefined
         tokenUsage.set(undefined)
         codexStats.set(undefined)
         turnEnvironments.set(new Map())

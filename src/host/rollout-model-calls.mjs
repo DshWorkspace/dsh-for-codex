@@ -70,7 +70,7 @@ export function recordModelOutput(turn, item, timestamp) {
 }
 
 /** 仅有原生响应 ID 的记录可以编号。重复用量通知不能领走下一次响应的请求。 */
-export function recordModelUsage(turn, value, timestamp) {
+export function recordModelUsage(turn, value, timestamp, usageOnly = false) {
   if (!turn?.id) return
   const id = value.response_id
   const seen = turn.responseIds ??= new Set()
@@ -94,7 +94,7 @@ export function recordModelUsage(turn, value, timestamp) {
   const usage = tokenUsage(value.usage)
   if (usage) {
     const { uncachedInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens } = usage
-    response.usage = { uncachedInputTokens, cacheReadTokens, outputTokens, ...(cacheWriteTokens && { cacheWriteTokens }) }
+    response.usage = usageOnly ? usage : { uncachedInputTokens, cacheReadTokens, outputTokens, ...(cacheWriteTokens && { cacheWriteTokens }) }
     // 统计页和上下文时间线共用响应落盘时间，不推算模型开始或解码时间。
     const time = Date.parse(timestamp)
     if (Number.isFinite(time)) response.time = time

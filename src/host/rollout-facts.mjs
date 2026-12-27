@@ -14,7 +14,7 @@ import { recordCompletedTool, updateExecutions } from './rollout-efficiency.mjs'
 import { contextBreakdown, contextComposition, matchUserMessage, recordContextItem, retainedMessages } from './rollout-context.mjs'
 import { indexGeneratedImage, indexImageViews, recordImageView } from './rollout-images.mjs'
 import { recordAgentMessage } from './rollout-agents.mjs'
-import { createWeeklyReader } from './weekly-usage.mjs'
+import { createWeeklyReader, weeklyRecords } from './weekly-usage.mjs'
 
 const statuses = new Set(['pending', 'in_progress', 'completed'])
 const userCancelled = /^(?:aborted by user(?: after \d[\d.msµnh ]*)?\.?|Wall time: \d+(?:\.\d+)? seconds\r?\naborted by user)\s*$/i
@@ -49,7 +49,7 @@ function displayPermission(recorded, turn) {
 }
 
 /** 仅消费 Codex 原生 rollout 中已落盘的结构化事实。后续读取从上次字节位置继续。 */
-export function createRolloutFacts(path, signal, threadId, images, contextTimeline = false, readRates) {
+export function createRolloutFacts(path, signal, threadId, images, contextTimeline = false, readRates, usageOnly = false) {
   if (!path || !isAbsolute(path)) return undefined
   const pendingPlans = new Map()
   const pendingToolCalls = new Map()
@@ -139,7 +139,9 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
   }
 
   function parseRecord(text) {
-    if (!/"(?:session_meta|task_started|turn_started|task_complete|turn_complete|turn_aborted|thread_rolled_back|thread_goal_(?:updated|cleared)|item_completed|user_message|plan_update|token_count|token_usage_record|thread_settings_applied|turn_context|response_item|compacted|context_compacted)"/.test(text)) return
+    if (usageOnly) {
+      if (!weeklyRecords.test(text.slice(0, 220))) return
+    } else if (!/"(?:session_meta|task_started|turn_started|task_complete|turn_complete|turn_aborted|thread_rolled_back|thread_goal_(?:updated|cleared)|item_completed|user_message|plan_update|token_count|token_usage_record|thread_settings_applied|turn_context|response_item|compacted|context_compacted)"/.test(text)) return
     try { return JSON.parse(text) } catch { return }
   }
 
@@ -147,7 +149,18 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
     const value = record.payload
     if (record.type === 'token_usage_record') {
       const turn = turns.findLast(turn => turn.id === value?.turn_id)
-      if (recordModelUsage(turn, value, record.timestamp)) {
+      // 继承记录后的 token_count 也属于祖先，不能再按旧格式累计快照补算一次。
+      if (usageOnly && value?.thread_id && value.thread_id !== threadId) {
+        if (turn) turn.inherited = true
+        return
+      }
+      if (recordModelUsage(turn, value, record.timestamp, usageOnly)) {
+        turn.rootTurnId ??= value.root_turn_id
+        if (usageOnly) {
+          const call = turn.modelCalls.at(-1)
+          call.rootTurnId = value.root_turn_id ?? turn.rootTurnId
+          call.responseId = value.response_id
+        }
         weeklyReader?.(record, turn)
         const firstInFork = Boolean(forkedFromId) && turn.modelCalls.length === 1 && turns.find(row => row.id) === turn
           && (!value.thread_id || value.thread_id === threadId)
@@ -158,6 +171,9 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
       return
     }
     weeklyReader?.(record)
+    // 档位、压缩等信息已交给同一套估算器。子会话不需要构建消息、上下文或工具投影。
+    if (usageOnly && record.type !== 'session_meta' && record.type !== 'turn_context'
+      && (record.type !== 'event_msg' || !['task_started', 'turn_started', 'thread_rolled_back', 'token_count'].includes(value?.type))) return
     if (record.type === 'session_meta') {
       // 继承的元数据不能把直接来源改成更早的祖先。
       if (!value?.id || value.id === threadId) {
@@ -228,7 +244,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
       if (value?.type === 'task_started' || value?.type === 'turn_started') {
         if (!value.turn_id || turns.at(-1)?.id !== value.turn_id) {
           // 每轮只继承分类计数。回退删除后续轮次即可恢复当时的活跃窗口。
-          turns.push({ id: value.turn_id, context: { ...turns.at(-1)?.context } })
+          turns.push({ id: value.turn_id, rootTurnId: value.root_turn_id, context: { ...turns.at(-1)?.context } })
           startTimeline(currentTurn())
           pending.add('turnPermission')
         }
@@ -291,6 +307,7 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
         }
       } else if (value?.type === 'token_count') {
         const turn = currentTurn()
+        if (turn.inherited && !turn.modelCalls) return
         if (recordTokenUsage(turn, value.info, turns.findLast(row => row.totalUsage)?.totalUsage)) {
           // 缺少逐次响应记录的旧历史仍有累计用量，不能把旧请求并入后续响应。
           if (turn.pendingResponse) turn.lastModelInput = undefined
@@ -592,6 +609,10 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
         await readRecords(filePath, compressed ? read() : read(cursor.offset, size - 1), cursor)
         weeklyReader?.estimatePending()
       }
+      if (usageOnly) {
+        pendingTurns.clear()
+        return { turns, usage: project.tokenUsage(), rates: project.weeklyRates }
+      }
       // 每种记录只标记自己影响的字段。上下文用量变动时无需遍历旧轮次或序列化其元数据。
       const changes = {}
       if (plans.size) pending.add('weeklyRates')
@@ -627,6 +648,8 @@ export function createRolloutFacts(path, signal, threadId, images, contextTimeli
   }
 
   return {
+    // 仅供 Host 核实归属和去重，不向浏览器发送原生响应 ID。
+    usageOwners: () => turns.map(({ id, rootTurnId, responseIds }) => ({ id, rootTurnId, responseIds })),
     read({ path: filePath = path, changesOnly = false } = {}) {
       // 元数据是可选的。缺失的旧文件不会中断通过 App Server 读取的聊天。
       queue = queue.then(() => scan(filePath, changesOnly)).catch(() => null)

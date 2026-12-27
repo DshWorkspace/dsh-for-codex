@@ -4676,6 +4676,7 @@ test('查看图片按同一调用中的顺序点读，追加、回退和断开�
 test('历史订阅跟随压缩日志替换，按解压后的字节范围读取图片', { timeout: 5000 }, async t => {
   const turn = { id: 'round', status: 'completed', items: [] }
   const fixture = await fakeCodex(t, {
+    'thread/list': () => ({ result: { data: [] } }),
     'thread/read': () => ({ result: { thread: { id: 'thread', historyMode: 'paginated', path, status: { type: 'idle' } } } }),
     'thread/turns/list': () => ({ result: { data: [turn] } }),
     'thread/items/list': () => ({ result: { data: [] } }),
@@ -4708,6 +4709,57 @@ test('历史订阅跟随压缩日志替换，按解压后的字节范围读取�
   assert.equal(updated.tokenUsage.totalTokens, 41)
   assert.deepEqual(updated.turnImageViews, { round: null })
   assert.equal((await fixture.get(url)).status, 404)
+})
+
+test('主会话订阅能发现新子代理并跟随用量，不订阅其聊天或重复加载目录', { timeout: 5000 }, async t => {
+  const turn = { id: 'main', status: 'completed', items: [] }
+  const children = []
+  const root = { id: 'root', name: 'root', status: { type: 'idle' } }
+  let unavailable = true
+  const { get, directory, messages, broadcast } = await fakeCodex(t, {
+    'thread/read': () => ({ result: { thread: root } }),
+    'thread/turns/list': () => ({ result: { data: [turn] } }),
+    'thread/list': ({ archived }) => {
+      if (unavailable) return { error: { code: -32000, message: 'catalog unavailable' } }
+      return { result: { data: archived ? [] : children } }
+    },
+  })
+  const event = (type, payload) => JSON.stringify({ type, payload }) + '\n'
+  const tokens = n => ({ input_tokens: 10 * n, cached_input_tokens: 6 * n, output_tokens: n, total_tokens: 11 * n })
+  const start = turn_id => event('event_msg', { type: 'task_started', turn_id, root_turn_id: 'main' })
+  const call = (turn_id, n) => event('token_usage_record', {
+    response_id: turn_id + n, turn_id, model: 'test', usage: tokens(1), turn_token_usage: tokens(n), thread_token_usage: tokens(n),
+  })
+  root.path = join(directory, 'root.jsonl')
+  await writeFile(root.path, start('main') + call('main', 1))
+  const reader = (await get('/api/codex/watch?threadId=root')).body.getReader()
+  t.after(() => reader.cancel())
+  async function next() {
+    for (;;) {
+      const frame = JSON.parse(new TextDecoder().decode((await reader.read()).value).slice(6))
+      if (frame.subagentUsage) return frame.subagentUsage
+    }
+  }
+  assert.deepEqual(await next(), [{ incomplete: true }])
+  unavailable = false
+  const child = { id: 'child', path: join(directory, 'child.jsonl'), parentThreadId: root.id }
+  await writeFile(child.path, start('a') + call('a', 1))
+  children.push(child)
+  broadcast({ method: 'thread/started', params: { thread: child } })
+  const [first] = await next()
+  assert.equal(first.turnId, 'main')
+  assert.equal(first.usage.totalTokens, 11)
+  assert.equal(first.weekly, undefined)
+  const before = messages.length
+  await appendFile(child.path, call('a', 2))
+  const [second] = await next()
+  assert.equal(second.usage.totalTokens, 22)
+  assert.equal(second.calls, 2)
+  assert.equal(messages.length, before)
+  assert.ok(messages.every(request => request.params?.threadId !== child.id))
+  children.pop()
+  broadcast({ method: 'thread/deleted', params: { threadId: child.id } })
+  assert.deepEqual(await next(), [])
 })
 
 test('分页历史 WAL 只唤醒检查点变动的会话，rollout 单独推送变化字段', { timeout: 5000 }, async t => {

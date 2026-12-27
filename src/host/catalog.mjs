@@ -65,6 +65,14 @@ export async function readChildThreads(request, parentThreadId, archived = false
   return archived ? threads.map(thread => ({ ...thread, archived: true })) : threads
 }
 
+/** 用原生祖先筛选一次覆盖所有层级。归档迁移期间同一线程可能出现在两页中。 */
+export async function readDescendantThreads(request, ancestorThreadId) {
+  const [active, archived] = await Promise.all([false, true].map(archived => readThreads(request, {
+    ancestorThreadId, sourceKinds: ['subAgent'], archived, useStateDbOnly: true,
+  })))
+  return mergePages(active, archived)
+}
+
 /** 精确读取子会话时以原生归档列表补齐 thread/read 未返回的归档标记。 */
 export async function readThreadSummary(request, threadId) {
   const result = await request('thread/read', { threadId })

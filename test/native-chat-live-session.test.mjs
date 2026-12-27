@@ -838,6 +838,56 @@ test('整轮速度按已计时的输出加权，增量替换、回退和重连�
   assert.equal(stats().durationMs, 2000)
 })
 
+test('子代理按根轮次分摊，同一摘要重发、主线程追加和重连不重复累计', async t => {
+  const source = mockTransport(t)
+  const { session, events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const send = frame => source().onmessage({ data: JSON.stringify({ type: 'rollout-facts', ...frame }) })
+  const usage = () => session.projections.faceOf('tokenUsage').getSnapshot()
+  const stats = () => session.projections.faceOf('codexStats').getSnapshot()
+  await send({ type: 'snapshot', mode: 'live', page: { data: [turn('b', 'inProgress', [ask])] } })
+  const messages = events.getSnapshot()
+  const tokens = n => ({ totalTokens: 100 * n, outputTokens: 10 * n, uncachedInputTokens: 20 * n,
+    cacheReadTokens: 70 * n, cacheWriteTokens: 0 })
+  const row = { calls: 1, durationMs: 1000, usage: tokens(1) }
+  const main = { tokenUsage: tokens(2), turnStats: { a: row, b: row }, weeklyRates: [0.1],
+    turnModelCalls: { a: [{ index: 0, usage: tokens(1), weekly: [0, 1] }], b: [{ index: 0, usage: tokens(1), weekly: [0, 2] }] } }
+  await send(main)
+  const contextPressure = { pressureTokens: 90, contextWindow: 1000 }
+  const subagentUsage = [
+    { id: 'child', turnId: 'a', usage: tokens(3), weekly: 0.3, calls: 3, models: ['one'] },
+    { id: 'child', turnId: 'b', usage: tokens(2), weekly: 0.2, calls: 2, models: ['two'] },
+    { id: 'nested', turnId: 'b', usage: tokens(4), weekly: 0.4, calls: 4 },
+  ]
+  await send({ subagentUsage, contextPressure })
+  await send({ subagentUsage })
+  assert.deepEqual(usage(), tokens(11))
+  assert.equal(stats().calls, 11)
+  assert.equal(stats().timedTokens, 20)
+  assert.equal(stats().durationMs, 2000)
+  assert.equal(stats().agents.length, 2)
+  assert.deepEqual(stats().agents[0].models, ['one', 'two'])
+  assert.equal(stats().agents[0].calls, 5)
+  assert.deepEqual(stats().byTurn.get('a').usage, tokens(4))
+  assert.equal(stats().byTurn.get('b').weekly, 0.8)
+  assert.deepEqual(session.projections.faceOf('contextPressure').getSnapshot(), contextPressure)
+  assert.equal(events.getSnapshot(), messages)
+  await send({ turnStats: { b: { ...row, calls: 2, usage: tokens(2) } }, tokenUsage: tokens(3),
+    turnModelCalls: { b: [{ index: 1, usage: tokens(1), weekly: [0, 3] }] } })
+  assert.deepEqual(usage(), tokens(12))
+  assert.equal(stats().byTurn.get('b').weekly, 1.1)
+  await send({ subagentUsage: [{ ...subagentUsage[0], turnId: undefined }] })
+  assert.deepEqual(usage(), tokens(6))
+  assert.equal(stats().byTurn.get('a').incomplete, true)
+  assert.equal(stats().byTurn.get('a').weekly, undefined)
+  await send({ subagentUsage: [] })
+  assert.deepEqual(usage(), tokens(3))
+  await send({ subagentUsage })
+  await source().onopen()
+  await send(main)
+  assert.deepEqual(usage(), tokens(2))
+  assert.equal(stats().agents, undefined)
+})
+
 test('上下文面板随增量明细更新，压缩缺少明细和重连时清空，聊天记录不重建', async t => {
   const source = mockTransport(t)
   const { session, events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })

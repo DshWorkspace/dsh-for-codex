@@ -127,7 +127,7 @@ function projectTurn(events, calls, stats, rates) {
     context: steps[calls.length - 1]?.context ?? null,
     cumulativeInput: usage ? inputTokens(usage) : metrics.cacheContext,
     wall: duration ?? null, ttft: stats?.ttftMs ?? null, ttftPending: 0, modelPending: 0,
-    tps: turnRate(usage?.outputTokens, duration) ?? null,
+    tps: turnRate((stats?.self ? stats.self.usage : usage)?.outputTokens, duration) ?? null,
   }
 }
 

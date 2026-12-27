@@ -6,7 +6,7 @@ import { threadModelOptions } from './model-preferences.mjs'
 import { submissionRuntime, validateSubmissionSettings } from './conversation-actions.mjs'
 import { resolveWorkspacePaths } from './workspace-paths.mjs'
 import { readEditableInput, sendAfterRevert } from './thread-edit.mjs'
-import { readThreads } from './catalog.mjs'
+import { readDescendantThreads } from './catalog.mjs'
 import { canonicalThreadId, createThreadSubmissionQueue, resumeThread, unarchiveForSubmission } from './thread-runtime.mjs'
 import { readLatestTurn } from './live-history.mjs'
 import { replaceUserInputText, userInputText } from '../shared/user-input.js'
@@ -213,10 +213,8 @@ export function createThreadActionRoute(socketPath, ownerSignal, submit = create
 async function archiveActivity(request, thread) {
   if (thread.status?.type === 'active') return [{ kind: 'turn' }]
   // Codex 归档会结束子代理，即使该代理已归档，原生协作运行时也可能仍在运行。
-  const pages = await Promise.all([false, true].map(archived => readThreads(request, {
-    ancestorThreadId: thread.id, sourceKinds: ['subAgent'], archived, useStateDbOnly: true,
-  })))
-  const items = pages.flat().filter(child => child.status?.type === 'active')
+  const children = await readDescendantThreads(request, thread.id)
+  const items = children.filter(child => child.status?.type === 'active')
     .map(child => ({ id: child.id, label: child.agentNickname || child.agentRole || child.name }))
   return items.length ? [{ kind: 'subagent', items }] : []
 }

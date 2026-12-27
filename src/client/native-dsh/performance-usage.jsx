@@ -10,12 +10,15 @@ import { acpWorkspaceIdentity } from '../native-acp/workspace-id.js'
 import { turnRate } from './rollout-projection.js'
 import { formatWeekly, weeklyTotal } from '../native-chat/weekly-usage.js'
 import { Efficiency, efficiencyLabels, TurnEnvironment } from './efficiency.jsx'
+import { AgentUsage } from './subagent-usage.jsx'
 
 const locale = 'codex.performance'
 const dock = 'conversation.composer.dock'
 const labels = {
   zh: {
     ...efficiencyLabels.zh,
+    weeklyShort: '周额度{value}', withAgents: '周{total}（子代理 {agents}）',
+    currentAgent: '当前 Agent', agents: '各 Agent 用量', agentCalls: '调用次数', agentShares: '周额度消耗 · 占合计',
     maxSteps: '已停止（达到最大步数）',
     recentInput: '最近输入 {tokens}', recorded: '已记录', input: '输入',
     counts: '{turns} 轮 · {steps} 次调用', turns: '{turns} 轮', duration: '累计轮次耗时',
@@ -24,6 +27,8 @@ const labels = {
   },
   en: {
     ...efficiencyLabels.en,
+    weeklyShort: 'Weekly quota {value}', withAgents: 'Week {total} (agents {agents})',
+    currentAgent: 'Current agent', agents: 'Agent usage', agentCalls: 'Calls', agentShares: 'Weekly quota used · Share',
     maxSteps: 'Stopped (maximum steps reached)',
     recentInput: 'Last input {tokens}', recorded: 'Recorded', input: 'Input',
     counts: '{turns} turns · {steps} calls', turns: '{turns} turns', duration: 'Total turn time',
@@ -63,6 +68,7 @@ export function SessionUsage({ Native, label, t, ...props }) {
   const detailed = props.usePerformanceUsage(mode => mode === 'detailed')
   const usage = props.useProjection('tokenUsage')
   const stats = props.useProjection('codexStats')
+  if (detailed && stats?.agents && usage) return <AgentUsage stats={stats} useProjection={props.useProjection} label={label} t={t} />
   const weekly = detailed && usage ? weeklyTotal(stats, usage) : undefined
   // TurnUsagePanel 自带推理明细，只有底栏原生会话面板需要补上该读数。
   const reasoning = usage?.cacheReadTokens != null ? usage.reasoningTokens : undefined
@@ -78,7 +84,10 @@ export function SessionUsage({ Native, label, t, ...props }) {
       if (parts.length > 1) return parts.join(' · ')
     }
     if (weekly != null && (key === 'stats.cacheHit' || key === 'stats.dialog.usageTitle')) {
-      return t(key, values) + ' · ' + label(stats.inheritedUsage ? 'forkWeeklyValue' : 'weeklyValue', { value: formatWeekly(weekly) })
+      const text = stats.inheritedUsage ? label('forkWeeklyValue', { value: formatWeekly(weekly) })
+        : key === 'stats.cacheHit' ? label('weeklyShort', { value: formatWeekly(weekly) })
+          : label('weeklyUsage') + ' ' + formatWeekly(weekly)
+      return t(key, values) + ' · ' + text
     }
     if (key !== 'message.turnUsage.output' || reasoning == null) return t(key, values)
     const tokens = t('message.turnUsage.count', { count: formatExactTokens(reasoning, t) })
@@ -118,28 +127,32 @@ function TurnPerformance({ Native, label, node, renderSlot, ...props }) {
   const detailed = props.usePerformanceUsage(mode => mode === 'detailed')
   if (!detailed) return <Native {...props} node={node} renderSlot={renderSlot} />
   // 轮次用量没有可靠的逐消息归属。直接交给原生轮尾面板，不伪造助手消息或流片段。
-  const usage = stats?.usage
+  const usage = stats?.self ? stats.self.usage : stats?.usage
+  const agents = stats?.agents && stats.usage
   function usageText(key, values) {
     if (key === 'message.turnUsage.input' && usage && usage.cacheReadTokens == null) return label('input')
     const text = props.t(key, values)
-    if (stats?.weekly == null || key !== 'message.turnUsage.consumed' && key !== 'message.turnUsage.title') return text
-    return text + ' · ' + label('weeklyValue', { value: formatWeekly(stats.weekly) })
+    if (stats?.weekly == null || agents) return text
+    if (key === 'message.turnUsage.title') return text + ' · ' + label('weeklyUsage') + ' ' + formatWeekly(stats.weekly)
+    if (key === 'message.turnUsage.consumed') return text + ' · ' + label('weeklyShort', { value: formatWeekly(stats.weekly) })
+    return text
   }
   const inActions = !!node.data.closing?.finalNode.messageId
-  const view = inActions && usage ? { ...node, data: { ...node.data, tokenUsage: usage } } : node
+  const view = inActions && (usage || agents) ? { ...node, data: { ...node.data, tokenUsage: agents ? undefined : usage } } : node
   const slot = inActions ? 'conversation.chat.assistant-actions' : 'conversation.chat.turnTail'
   // 正常结束的轮次标题已有耗时。没有回复操作行时，仅在能补充首 Token 延迟或速度时重复展示。
   const durationMs = stats?.durationMs ?? turn?.end?.data.codexDurationMs
   const titleShowsTime = turn?.start && turn.end?.data.reason?.kind === 'completed'
   const showDuration = durationMs != null && (inActions || !titleShowsTime || (durationMs > 0 && !!usage))
   const timed = stats?.ttftMs != null || showDuration
-  const showUsage = !inActions && !!usage
+  const showUsage = !!agents || !inActions && !!usage
   function renderWithTiming(name, owner, ...args) {
     const children = renderSlot(name, owner, ...args)
     if (name !== slot || !(timed || showUsage || hasCalls || environment)) return children
     const metrics = <>
       {timed && <TurnTiming durationMs={durationMs} ttftMs={stats?.ttftMs} usage={usage} label={label} t={props.t} />}
-      {showUsage && <TurnUsagePanel usage={usage} t={usageText} />}
+      {agents ? <AgentUsage stats={stats} turnId={turnId} useProjection={props.useProjection} label={label} t={props.t} />
+        : showUsage && <TurnUsagePanel usage={usage} t={usageText} />}
       {hasCalls && <Efficiency turnId={turnId} useProjection={props.useProjection} label={label} t={props.t} />}
       {environment && <TurnEnvironment environment={environment} label={label} />}
     </>

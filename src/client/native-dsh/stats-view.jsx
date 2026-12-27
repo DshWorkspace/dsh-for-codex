@@ -7,6 +7,8 @@ export const statsLabels = {
   zh: {
     weeklyValue: efficiencyLabels.zh.weeklyValue,
     forkWeeklyValue: efficiencyLabels.zh.forkWeeklyValue,
+    agentsTotal: '全量合计（含子代理）', incomplete: efficiencyLabels.zh.usageIncomplete,
+    agentsScope: '用量合计包含子代理。展开只显示当前 Agent 的调用，计时和上下文窗口也只看当前 Agent。',
     recorded: '已记录用量', recordedHelp: '只合计提供用量的轮次。', acpTime: '仅显示有独立计时的模型用时。',
     acpTotal: '会话用量与输入框底栏一致。总用时为已记录轮次耗时之和。',
     'phase.reasoning': '推理 {time}', 'phase.reply': '回复 {time}', 'phase.tool': '工具 {time}',
@@ -25,6 +27,8 @@ export const statsLabels = {
   en: {
     weeklyValue: efficiencyLabels.en.weeklyValue,
     forkWeeklyValue: efficiencyLabels.en.forkWeeklyValue,
+    agentsTotal: 'Full total (including subagents)', incomplete: efficiencyLabels.en.usageIncomplete,
+    agentsScope: 'Totals include subagents. Call details, timings and context window refer to the current agent.',
     recorded: 'Recorded usage', recordedHelp: 'Only turns reporting usage are included.', acpTime: 'Only measured model time is shown.',
     acpTotal: 'Same usage as the composer. Time sums measured turn durations.',
     'phase.reasoning': 'Reasoning {time}', 'phase.reply': 'Reply {time}', 'phase.tool': 'Tools {time}',
@@ -52,6 +56,8 @@ export function CodexStats({ eventSource, useStats, useProjection, label, t, acp
   const window = eventSource.getSnapshot()
   const snapshot = useMemo(() => project(window, native, calls, stats, usage), [project, window, native, calls, stats, usage])
   function text(key, values) {
+    if (stats?.agents && key === 'column.scope.title') return label('agentsScope')
+    if (stats?.agents && key === 'totals.full') return label(stats.incomplete ? 'incomplete' : 'agentsTotal')
     if (key === 'totals.weekly') return label(snapshot.sessionTotals && stats?.inheritedUsage ? 'forkWeeklyValue' : 'weeklyValue', values)
     if (acp && key === 'column.model.title') return label('acpTime')
     if (acp && key === 'totals.full.title') return label(stats?.partial ? 'recordedHelp' : 'acpTotal')

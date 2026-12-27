@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import test from 'node:test'
+import { zstdCompressSync } from 'node:zlib'
+import { watchSubagentUsage } from '../src/host/subagent-usage.mjs'
 import { createRolloutFacts } from '../src/host/rollout-facts.mjs'
 import { createWeeklyReader } from '../src/host/weekly-usage.mjs'
 import { calibrateWeekly, createWeeklyCalibration } from '../src/host/weekly-calibration.mjs'
@@ -136,6 +138,52 @@ const compressed = (turn, id = 'summary') => [
   record('compacted', { compaction_response_id: id }),
   event('token_count', { rate_limits: null, info: { last_token_usage: { ...tokens(0), total_tokens: 29081 } } }),
 ]
+
+test('跨轮、嵌套和归档的子代理各计自身，刷新系数与主线程回退时重算归属', { timeout: 5000 }, async t => {
+  const home = await directory(t)
+  const root = { id: 'root', path: join(home, 'root.jsonl') }
+  const child = { id: 'child', path: join(home, 'child.jsonl'), parentThreadId: 'root', agentNickname: 'A' }
+  const nested = { id: 'nested', path: join(home, 'nested.jsonl'), parentThreadId: 'child', agentNickname: 'B' }
+  const plans = new Map([['pro', [0.1, 0.2]]])
+  const rates = () => plans
+  const unit = tokens(125000)
+  function logged(thread_id, turn_id, root_turn_id, number, model = astra, tier = 'default') {
+    const call = response(turn_id, model, unit, turn_id)
+    Object.assign(call.payload, { thread_id, root_turn_id, thread_token_usage: tokens(number * 125000) })
+    return lines(start(turn_id), speed(tier, thread_id), call, call, snapshot(10, unit))
+  }
+  await writeFile(root.path, lines(meta({ id: 'root' })) + logged('root', 'r1', 'r1', 1) + logged('root', 'r2', 'r2', 2))
+  await writeFile(child.path, lines(meta({ id: 'child', parent_thread_id: 'root' }))
+    + logged('root', 'r1', 'r1', 1) + logged('child', 'first', 'r1', 1) + logged('child', 'second', 'r2', 2, sol, 'priority'))
+  await writeFile(nested.path + '.zst', zstdCompressSync(lines(meta({ id: 'nested', parent_thread_id: 'child' }))
+    + logged('nested', 'third', 'r2', 1, astra, 'ultrafast')))
+  const rootReader = createRolloutFacts(root.path, t.signal, root.id, null, false, rates)
+  await rootReader.read()
+  let next = Promise.withResolvers()
+  const lists = []
+  const monitor = watchSubagentUsage(async (method, params) => {
+    lists.push([method, params.ancestorThreadId, params.archived])
+    return { data: params.archived ? [nested, child] : [child] }
+  }, root, rootReader, t.signal, rates, rows => next.resolve(rows))
+  const values = rows => rows.map(row => [row.id, row.turnId, row.calls, row.usage?.totalTokens, row.models, row.weekly?.toFixed(2)])
+  const first = await next.promise
+  assert.deepEqual(values(first), [
+    ['child', 'r1', 1, 125000, [astra], '0.10'],
+    ['child', 'r2', 1, 125000, [sol], '0.10'],
+    ['nested', 'r2', 1, 125000, [astra], '0.60'],
+  ])
+  assert.doesNotMatch(JSON.stringify(first), /private-account|first|second|third|jsonl/)
+  next = Promise.withResolvers()
+  plans.set('pro', [0.3, 0.4])
+  monitor.update()
+  assert.deepEqual(values(await next.promise).map(row => row.at(-1)), ['0.30', '0.20', '1.80'])
+  next = Promise.withResolvers()
+  await appendFile(root.path, lines(event('thread_rolled_back', { num_turns: 1 })))
+  await rootReader.read()
+  monitor.update()
+  assert.deepEqual(values(await next.promise), [['child', 'r1', 1, 125000, [astra], '0.30']])
+  assert.deepEqual(lists, [['thread/list', 'root', false], ['thread/list', 'root', true]])
+})
 
 test('分支用首响应确定继承量，切换 persistent 后仍只估算新增调用，回退后恢复原范围', async t => {
   const file = join(await directory(t), 'fork.jsonl')

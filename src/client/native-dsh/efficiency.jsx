@@ -29,6 +29,7 @@ export const efficiencyLabels = {
     'trigger.user': '用户', 'trigger.queue': '队列', 'trigger.goal': '目标', 'trigger.exec': 'Exec', 'trigger.daemon_recovery': '后台恢复',
     equivalent: '等价消耗（估算）', share: '缓存消耗占比', delta: '上下文变化', requests: '工具请求', executed: '已识别的工具执行',
     weekly: '周额度', weeklyValue: '周额度 {value}', weeklyHelp: '按同账号、同套餐的本机记录估算占整周额度的比例。其他设备和 ChatGPT 用量会影响精度。',
+    weeklyUsage: '周额度消耗', usageIncomplete: '统计不完整', ownCalls: '当前 Agent · {count} 次调用',
     forkWeekly: '周额度（本分支新增）', forkWeeklyValue: '周额度（本分支新增）{value}',
     polls: '空轮询', pollInput: '空轮询缓存输入', truncated: '工具输出截断', reads: '重复读取', single: '连续低推理单工具',
     series: '{runs} 段 · {calls} 次', measured: '有用量记录的调用', callId: '模型调用 #{number}', turnId: '第 {number} 轮',
@@ -48,6 +49,7 @@ export const efficiencyLabels = {
     'trigger.user': 'User', 'trigger.queue': 'Queue', 'trigger.goal': 'Goal', 'trigger.exec': 'Exec', 'trigger.daemon_recovery': 'Daemon recovery',
     equivalent: 'Est. equivalent tokens', share: 'Cache cost share', delta: 'Context change', requests: 'Tool requests', executed: 'Observed executions',
     weekly: 'Weekly quota', weeklyValue: 'Weekly quota {value}', weeklyHelp: 'Estimated share of the weekly allowance based on local records for the same account and plan. Other devices and ChatGPT usage can affect accuracy.',
+    weeklyUsage: 'Weekly quota used', usageIncomplete: 'Incomplete usage', ownCalls: 'Current agent · {count} calls',
     forkWeekly: 'Weekly quota (this fork only)', forkWeeklyValue: 'Weekly quota (this fork only) {value}',
     polls: 'Empty polls', pollInput: 'Cached input for polls', truncated: 'Truncated tool output', reads: 'Repeated reads', single: 'Low reasoning, one tool',
     series: '{runs} runs · {calls} calls', measured: 'Calls with usage', callId: 'Model call #{number}', turnId: 'Turn {number}',
@@ -57,7 +59,7 @@ export const efficiencyLabels = {
   },
 }
 
-function Usage({ usage, reasoningTokens, weekly, forkOnly, label, t }) {
+export function Usage({ usage, reasoningTokens, weekly, forkOnly, label, t }) {
   const count = value => formatExactTokens(value, t)
   const share = formatCacheHitPercent(usage.cacheReadTokens, Math.round(equivalentTokens(usage) * 20), 1)
   return <>
@@ -67,7 +69,7 @@ function Usage({ usage, reasoningTokens, weekly, forkOnly, label, t }) {
     <dt>{label('output')}</dt><dd>{count(usage.outputTokens)}</dd>
     {reasoningTokens != null && <><dt>{label('thought')}</dt><dd>{count(reasoningTokens)}</dd></>}
     <dt>{label('equivalent')}</dt><dd title={label('weights')}>{count(Math.round(equivalentTokens(usage)))}</dd>
-    {weekly != null && <><dt>{label(forkOnly ? 'forkWeekly' : 'weekly')}</dt><dd title={label('weeklyHelp')}>{formatWeekly(weekly)}</dd></>}
+    {weekly != null && <><dt>{label(forkOnly ? 'forkWeekly' : 'weeklyUsage')}</dt><dd title={label('weeklyHelp')}>{formatWeekly(weekly)}</dd></>}
     {share != null && <><dt>{label('share')}</dt><dd>{share}%</dd></>}
   </>
 }
@@ -131,9 +133,9 @@ function StatAnchor({ rootRef, anchorName }) {
 }
 
 // 和会话统计、Token 用量共用原生定位、关闭行为及卡片布局。只在打开后挂载内容。
-export function EfficiencyPill({ turn, title, text, icon, children }) {
+export function EfficiencyPill({ turn, title, text, icon, children, stat }) {
   const { open, setOpen, rootRef, panelRef, anchorName } = useStatDialog()
-  return <span ref={rootRef} className={turn ? pill.root : dock.anchor}>
+  return <span ref={rootRef} className={turn ? pill.root : dock.anchor} data-composer-stat={stat}>
     <Tooltip label={title} side="top" portal delayMs={200} onlyWhenClipped disabled={open}>
       <button type="button" className={turn ? pill.trigger : dock.pill} aria-label={title}
         aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen(!open)}>
@@ -208,10 +210,10 @@ export function UsagePages({ rows, back, label, title, name, metric, value, chil
   const [selected, setSelected] = useState()
   const start = Math.min(page, Math.floor((rows.length - 1) / batchSize)) * batchSize
   const visible = rows.slice(start, start + batchSize)
-  const key = row => row.turn + '/' + (row.call?.step ?? row.call?.index ?? '')
+  const key = row => row.id ?? row.turn + '/' + (row.call?.step ?? row.call?.index ?? '')
   const item = visible.find(row => key(row) === selected)
   return <>
-    <Heading title={<button type="button" className={textButton} aria-label={label(item ? 'backToList' : 'back')}
+    <Heading title={!item && !back ? title : <button type="button" className={textButton} aria-label={label(item ? 'backToList' : 'back')}
       onClick={item ? () => setSelected(undefined) : back}>
       <IconChevronLeftOutlineMedium />{item ? name(item) : title}
     </button>}>
@@ -260,12 +262,15 @@ function EfficiencyReport({ title, turnId, useProjection, label, t }) {
   }
   const help = [label('weights'), label('weeklyHelp'), label('note', { length: minimumRun, limit: reasoningLimit })].join('\n')
   return <>
-    <Heading icon={<IconInspectOutlineRegular />} title={title} help={help} label={label}>
-      {drillDown('all', label('callCount', { count: formatExactTokens(all.length, t) }))}
+    <Heading icon={<IconInspectOutlineRegular />} title={stats?.agents ? title + ' · ' + label('callCount', { count: stats.calls }) : title}
+      help={help} label={label}>
+      {drillDown('all', label(stats?.agents ? 'ownCalls' : 'callCount', { count: formatExactTokens(all.length, t) }))}
     </Heading>
     <dl className={dialog.details}>
       {measured !== all.length && <><dt>{label('measured')}</dt><dd>{measured}/{all.length}</dd></>}
-      {!!measured && <Usage usage={totals} weekly={weekly} forkOnly={!turnId && !!stats?.inheritedUsage} label={label} t={t} />}
+      {stats?.incomplete && <><dt>{label('weeklyUsage')}</dt><dd>{label('usageIncomplete')}</dd></>}
+      {(stats?.agents ? stats.usage : !!measured) && <Usage usage={stats?.agents ? stats.usage : totals} weekly={weekly}
+        forkOnly={!turnId && !!stats?.inheritedUsage} label={label} t={t} />}
       <dt>{drillDown('polls', label('polls'))}</dt><dd>{report.polls.length}</dd>
       <dt>{label('pollInput')}</dt><dd>{pollInput == null ? label('unknown') : formatExactTokens(pollInput, t)}</dd>
       <dt>{drillDown('truncated', label('truncated'))}</dt><dd>{report.truncated.length}</dd>

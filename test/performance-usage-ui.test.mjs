@@ -12,6 +12,7 @@ import { projectAcpEvents } from '../src/client/native-acp/events.js'
 import { acpProjections } from '../src/client/native-acp/projections.js'
 import { trajectoryCoordinates } from '../src/client/native-chat/trajectory.js'
 import { applyUsageFrame, updateCodexStats } from '../src/client/native-dsh/rollout-projection.js'
+import { includeSubagentUsage } from '../src/client/native-chat/subagent-usage.js'
 
 // 用实际 DSH 底栏与轮尾组件验证数据契约。仅替换依赖浏览器的基础控件。
 const primitives = `
@@ -68,6 +69,7 @@ const hook = registerHooks({
   },
 })
 const { installPerformanceUsage } = await import('../src/client/native-dsh/performance-usage.jsx')
+const { AgentUsageDetails } = await import('../src/client/native-dsh/subagent-usage.jsx')
 const { installReplyActions } = await import('../src/client/native-dsh/reply-actions.jsx')
 const { installForkSource } = await import('../src/client/native-dsh/fork-source.jsx')
 const reference = await import('@deepseek-ai/dsh-client-ui-primitives')
@@ -260,6 +262,10 @@ test('统计页按逐次模型汇总周额度，只有分支的会话合计标�
   assert.deepEqual(weekly(total), [...rows, '0.039'])
   assert.deepEqual(weekly(undefined), [...rows, '0.039'])
   assert.deepEqual(weekly({ ...total, totalTokens: 500, outputTokens: 320 }), rows)
+  const agents = includeSubagentUsage(codexStats, total, [{ id: 'child', turnId: 't', usage, calls: 1, weekly: 0.011 }])
+  const combined = table(entries, turns, { projections: { codexCallDetails, codexStats: agents, tokenUsage: agents.usage } })
+  assert.deepEqual([...combined.matchAll(/周额度 ≈([\d.]+)%/g)].map(match => match[1]), ['0.05', '0.037', '0.002', '0.05'])
+  assert.match(combined, /全量合计.*3 次调用/)
   const inheritedUsage = { ...usage, outputTokens: 210, totalTokens: 300 }
   const tokenUsage = { ...total, uncachedInputTokens: 60, cacheReadTokens: 210, outputTokens: 230, totalTokens: 500 }
   const fork = updateCodexStats(codexStats, { t: { ...codexStats.byTurn.get('t'), inheritedUsage } })
@@ -757,7 +763,7 @@ test('DSH 简洁与详细模式显示各自的读数，其他来源保留原生�
     answer: { ...projections.codexStats.byTurn.get('answer'), weekly: 0.0369 },
   })
   for (const entry of [usage, tail]) {
-    assert.match(render(entry, 'detailed'), /周额度 ≈0.037%/)
+    assert.match(render(entry, 'detailed'), /周额度≈0.037%/)
     assert.doesNotMatch(render(entry, 'compact') + render(entry, 'detailed', 'native'), /周额度/)
   }
   const previous = projections.codexStats
@@ -766,8 +772,26 @@ test('DSH 简洁与详细模式显示各自的读数，其他来源保留原生�
   })
   projections.tokenUsage = Object.fromEntries(Object.entries(tokenUsage).map(([key, value]) => [key, value * 2]))
   assert.match(render(usage, 'detailed'), /280 tok.*周额度（本分支新增）≈0.037%/)
-  assert.match(render(tail, 'detailed'), /用量 140 tok.*周额度 ≈0.037%/)
+  assert.match(render(tail, 'detailed'), /用量 140 tok.*周额度≈0.037%/)
   assert.doesNotMatch(render(usage, 'compact') + render(tail, 'detailed'), /本分支新增/)
+  const main = updateCodexStats(previous, { answer: { ...previous.byTurn.get('answer'), weekly: 0.09075 } })
+  const child = { id: 'agent', name: '/root/check', turnId: 'answer', calls: 3, weekly: 0.40912,
+    usage: { ...tokenUsage, uncachedInputTokens: 90, cacheReadTokens: 0, totalTokens: 140 }, models: ['gpt-6.3-astra'] }
+  projections.codexStats = includeSubagentUsage(main, tokenUsage, [child])
+  projections.tokenUsage = projections.codexStats.usage
+  assert.match(render(activity, 'detailed'), /1 轮 · 5 次调用.*整轮 10 tok\/s/)
+  assert.match(render(usage, 'compact'), /缓存命中 35%/)
+  for (const entry of [usage, tail]) {
+    assert.match(render(entry, 'detailed'), /280 tok.*周≈0\.500%（子代理 0\.409%）/)
+    assert.doesNotMatch(render(entry, 'compact') + render(entry, 'detailed', 'native'), /子代理|周≈/)
+  }
+  assert.match(render(tail, 'detailed'), /整轮均速 10 tok\/s/)
+  const details = renderToStaticMarkup(createElement(AgentUsageDetails, { stats: projections.codexStats,
+    t: text({ ...common, ...zh }), label: text(copy), useProjection: (key, select) => select(projections[key]) }))
+  assert.match(details, /周额度消耗.*当前 Agent.*≈0\.091% · 18\.2%.*\/root\/check.*≈0\.409% · 81\.8%/)
+  projections.codexStats = includeSubagentUsage(main, tokenUsage, [{ ...child, weekly: undefined }])
+  assert.match(render(usage, 'detailed'), /统计不完整/)
+  assert.doesNotMatch(render(tail, 'detailed'), /周≈|周额度≈/)
   projections.codexStats = previous
   projections.tokenUsage = tokenUsage
   assert.doesNotMatch(render(tail, 'compact'), /首 Token|用量/)

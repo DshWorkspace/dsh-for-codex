@@ -1,3 +1,4 @@
+import { combineUsage } from '../../shared/token-usage.js'
 import { updateCodexStats } from '../native-dsh/rollout-projection.js'
 import { acpTurnEnded } from '../../shared/acp-history.js'
 import { equivalentTokens } from '../../shared/equivalent-tokens.js'
@@ -84,20 +85,6 @@ function normalize(raw, separate = false) {
   if (uncachedInputTokens < 0 || (uncachedInputTokens !== input && uncachedInputTokens + cached !== input)) return
   return { totalTokens, uncachedInputTokens, outputTokens, ...(read != null && { cacheReadTokens: read }),
     ...(write != null && { cacheWriteTokens: write }), ...(reasoningTokens <= outputTokens && { reasoningTokens }) }
-}
-
-// 可选项只在两份记录都提供时合并。累计计数器重置后不能把负差值记入当前轮。
-function combine(left, right, sign = 1) {
-  if (!left || !right) return left ?? right
-  const result = {}
-  for (const [key, value] of Object.entries(left)) {
-    if (right[key] == null) continue
-    const next = value + sign * right[key]
-    if (next < 0) return
-    result[key] = next
-  }
-  result.uncachedInputTokens = result.totalTokens - result.outputTokens - (result.cacheReadTokens ?? 0) - (result.cacheWriteTokens ?? 0)
-  if (result.uncachedInputTokens >= 0) return result
 }
 
 function projectCalls(agyCalls, entries) {
@@ -204,7 +191,7 @@ export function createAcpUsage() {
         if (total) {
           cumulative = total
           through = current?.index ?? -1
-          if (current?.base) current.delta = combine(total, current.base, -1)
+          if (current?.base) current.delta = combineUsage(total, current.base, -1)
           changed = true
         }
       }
@@ -255,7 +242,7 @@ export function createAcpUsage() {
       const last = details?.at(-1)
       // 最后一次工具调用可能已经落盘但最终答复还没有。整轮回执优先于残缺的日志前缀。
       const complete = details?.length && details.every(call => call.usage) && (!row.usage || last.finalReply)
-      const usage = complete ? details.reduce((sum, call) => combine(sum, call.usage), undefined) : row.usage ?? row.delta
+      const usage = complete ? details.reduce((sum, call) => combineUsage(sum, call.usage), undefined) : row.usage ?? row.delta
       const key = capabilities?.grok ? turns[row.index].promptIndex : row.start.nativeTurn
       const native = grokMetrics?.[key]
       const agy = agyCalls?.[id]
@@ -275,7 +262,7 @@ export function createAcpUsage() {
         if (environment) environments.set(id, environment)
       }
       if (row.index > through) {
-        if (usage) total = combine(total, usage)
+        if (usage) total = combineUsage(total, usage)
         else partial = true
       }
       if (last) {

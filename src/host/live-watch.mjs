@@ -5,6 +5,7 @@ import { createCatalogActivityMonitor } from './catalog-activity.mjs'
 import { watchNativeHistory } from './history-watch.mjs'
 import { createHistoryTail, readItemTail, readThreadTurns } from './live-history.mjs'
 import { createRolloutFacts } from './rollout-facts.mjs'
+import { watchSubagentUsage } from './subagent-usage.mjs'
 import { createWeeklyCalibration } from './weekly-calibration.mjs'
 import { createNativeUnreadMonitor } from './unread-watch.mjs'
 import { watchConversationQueue } from './queue-watch.mjs'
@@ -169,6 +170,8 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
           let awaitingPreview
           let receiptSequence = 0
           let rolloutFacts
+          let subagents
+          let readRates
           let observedThread
           let historyWatch
           let updateAccountQuota
@@ -213,12 +216,22 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
           async function sendFacts() {
             const path = observedThread.path
             if (!path) return
-            rolloutFacts ??= createRolloutFacts(path, signal, threadId, imageViews, contextTimeline,
-              weeklyCalibration(connection.initialize.codexHome, signal, wakeFacts))
+            if (!rolloutFacts) {
+              readRates = weeklyCalibration(connection.initialize.codexHome, signal, () => {
+                wakeFacts()
+                subagents?.update()
+              })
+              rolloutFacts = createRolloutFacts(path, signal, threadId, imageViews, contextTimeline, readRates)
+            }
             const facts = await rolloutFacts?.read({ path, changesOnly: true })
             if (!facts || signal.aborted) return
             const { settingsStamp: stamp, ...projection } = facts
             if (Object.keys(projection).length) send({ type: 'rollout-facts', ...projection })
+            if (facts.turnStats || 'tokenUsage' in facts) {
+              if (subagents) subagents.update()
+              else subagents = watchSubagentUsage(connection.request, observedThread, rolloutFacts, signal, readRates,
+                subagentUsage => send({ type: 'rollout-facts', subagentUsage }))
+            }
             if (stamp === undefined || stamp === settingsStamp) return
             settingsStamp = stamp
             // 旁路连接不会成为线程订阅者。原生设置落盘时仅读回该线程的当前模型。
@@ -351,7 +364,10 @@ export function createWatchRoute(socketPath, ownerSignal, questions, backgroundT
               void readCatalogUpdates()
               return
             }
-            if ((message.params?.threadId ?? message.params?.thread?.id) !== (observedThread?.id ?? threadId)) return
+            if ((message.params?.threadId ?? message.params?.thread?.id) !== (observedThread?.id ?? threadId)) {
+              subagents?.notify(message)
+              return
+            }
             if (message.method === 'thread/queue/changed') {
               wakeQueue?.()
               return

@@ -11,6 +11,9 @@ const sol = 'gpt-6.2-sol'
 // 和 CodexLimitationOverlay 共用口径。6.3 Astra 的订阅可用量约为同价 6.2 的三倍。
 const prices = new Map([[astra, 8], ['gpt-6.3-astra', 8 / 3], [sol, 2]])
 
+// 校准与子代理统计都只检查行首的结构化类型，避免解码工具输出和图片正文。
+export const weeklyRecords = /"(?:session_meta|thread_settings_applied|turn_context|token_usage_record|token_count|compacted|context_compacted|task_started|turn_started|task_complete|turn_complete|turn_aborted|thread_rolled_back|user_message|UserMessage)"/
+
 function matches(usage, last) {
   return usage && last && usage.totalTokens === last.total_tokens && usage.outputTokens === last.output_tokens
     && usage.totalTokens - usage.outputTokens === last.input_tokens && usage.cacheReadTokens === last.cached_input_tokens
