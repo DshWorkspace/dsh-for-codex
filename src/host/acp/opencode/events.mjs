@@ -54,7 +54,7 @@ function textEvent(record, step, { type, data, created }, buffered) {
 }
 
 /** 订阅和快照重叠时按原生身份合并。只有无法在本地定位的变更才返回 true 请求补读。 */
-export function createOpenCodeEvents(record, log, inbox = []) {
+export function createOpenCodeEvents(record, log, inbox = [], fileLink) {
   const state = openCodeHistoryState(log)
   const { known, steps, idle } = state
   let { start, compact } = state
@@ -63,12 +63,13 @@ export function createOpenCodeEvents(record, log, inbox = []) {
   }
   const pending = new Map(inbox.map(row => [row.id, row]))
 
-  function finish(time, outcome, error, continuing = false) {
+  function finish(time, outcome, error, headTurnId) {
     const result = openCodeResult(steps, start, time, outcome, error)
     steps.clear()
     start = compact = undefined
-    if (continuing || !record.running) record.nativeEntry({ kind: 'done', time, ...result })
-    else record.update({ sessionUpdate: 'state_update', state: 'idle', ...result })
+    // 队列连续消费时只结算前一轮。执行结束后才有与原生历史一致的 idle 消息 ID。
+    if (!headTurnId || !record.running) record.nativeEntry({ kind: 'done', time, headTurnId, ...result })
+    else record.update({ sessionUpdate: 'state_update', state: 'idle', headTurnId, ...result })
   }
 
   return (event, buffered = false) => {
@@ -97,8 +98,8 @@ export function createOpenCodeEvents(record, log, inbox = []) {
         known.add(inboxID)
         // 只有 delivered 才写对话。队列转插话不再产生第二条用户输入。
         const queued = start != null && row.delivery === 'queue'
-        if (queued) finish(created, 'succeeded', undefined, true)
-        const entry = openCodeInput(inboxID, row.payload, created, start != null, record.nativeInputs, row.delivery)
+        if (queued) finish(created, 'succeeded')
+        const entry = openCodeInput(inboxID, row.payload, created, start != null, record.nativeInputs, row.delivery, fileLink)
         if (queued) entry.queued = true
         start ??= created
         record.nativeEntry(entry)
@@ -118,7 +119,7 @@ export function createOpenCodeEvents(record, log, inbox = []) {
           return
         }
         if (id) known.add(id)
-        finish(created, type.slice('session.execution.'.length), data.error)
+        finish(created, type.slice('session.execution.'.length), data.error, id)
         return
       }
       case 'session.shell.started':
@@ -132,7 +133,7 @@ export function createOpenCodeEvents(record, log, inbox = []) {
         if (known.has(id)) return
         compact = id
         known.add(id)
-        record.nativeEntry(compactEntry(created, true))
+        record.nativeEntry({ ...compactEntry(created, true), before: id })
         return
       }
       case 'session.compaction.ended':

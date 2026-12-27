@@ -8,19 +8,23 @@ import { AcpHostError } from './errors.mjs'
 
 const headers = { 'Cache-Control': 'no-store' }
 
+/** 上传回执与原生历史共用同一份仓库定位和会话归属，绝不沿用 Agent 返回的文件地址。 */
+export function acpFileLink(attachments, agentId, sessionId, file) {
+  const uri = pathToFileURL(attachments.fileHostPath(file)).href
+  return { type: 'resource_link', uri, name: file.name, size: file.bytes,
+    _meta: { 'dsh/file': { agentId, sessionId, file } } }
+}
+
 /** ACP 上传沿用 DSH 文件仓库，回执只允许同来源的同一会话提交。 */
 export function createAcpFiles(attachments, workspace, ownerSignal, lookup) {
   const owner = async (agentId, sessionId) => agentId && sessionId && await workspace(agentId, sessionId) && [agentId, sessionId]
   const transfer = createFileTransfer(attachments, acpFileUploadPath, ownerSignal,
     query => owner(query.get('agentId'), query.get('sessionId')))
-  const uri = file => pathToFileURL(attachments.fileHostPath(file)).href
-
   function resolve(agentId, sessionId, receiptId) {
     const file = transfer.verifiedFile([agentId, sessionId], receiptId)
     if (!file) return
     // resource_link 是 ACP 必选能力。交给本机 Agent 的是可读文件地址，不暴露上传回执。
-    return { type: 'resource_link', uri: uri(file), name: file.name, size: file.bytes,
-      _meta: { 'dsh/file': { agentId, sessionId, file } } }
+    return acpFileLink(attachments, agentId, sessionId, file)
   }
 
   const download = {
@@ -30,7 +34,7 @@ export function createAcpFiles(attachments, workspace, ownerSignal, lookup) {
         const query = new URL(request.url).searchParams
         const part = await lookup(query.get('agentId'), query.get('sessionId'), query.get('attachmentId'), query.get('name'))
         const file = part?._meta?.['dsh/file']?.file
-        if (file && part.uri === uri(file)) return file
+        if (file && part.uri === pathToFileURL(attachments.fileHostPath(file)).href) return file
       })
     },
   }

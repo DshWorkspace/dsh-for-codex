@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises'
 import { isDeepStrictEqual } from 'node:util'
 import { openAcpSettings } from '../acp-settings.mjs'
 import { createAcpRuntime } from './routes.mjs'
+import { acpFileLink } from './files.mjs'
 import { identity, markdownModule, protocol, serviceBuild, serviceLocation, transportOptions } from './service-protocol.mjs'
 import { AcpHostError, publicAcpError } from './errors.mjs'
 
@@ -19,8 +20,6 @@ const web = createRequire(host.resolve('@deepseek-ai/dsh-web-app'))
 const { formatSessionMarkdown } = web('@deepseek-ai/dsh-session-log-export')
 
 const { formatAcpMarkdown } = await import(markdownModule.href)
-const referenceTools = { ...reference, render: (snapshot, agentId, context) =>
-  formatAcpMarkdown(snapshot, agentId, formatSessionMarkdown, context) }
 
 function respond(stream, value) {
   stream.end(JSON.stringify({ value }) + '\n')
@@ -46,6 +45,14 @@ async function serve(profile, location) {
   const [psk, build] = await Promise.all([readFile(location.credential), serviceBuild()])
   if (psk.length !== 32) throw new Error('ACP 服务凭据无效。')
   const ctx = new Context()
+  const referenceTools = { ...reference, render: (snapshot, agentId, context) =>
+    formatAcpMarkdown(snapshot, agentId, formatSessionMarkdown, context) }
+  // Profile 目录和 DSH_HOME 可以不同。按宿主实际的附件仓库核对重放，不能从 OpenCode 路径推断根目录。
+  if (profile.home) {
+    const { LocalAttachmentStore } = host('@deepseek-ai/dsh-attachment-local')
+    const attachments = new LocalAttachmentStore(ctx, { dshHome: profile.home })
+    referenceTools.fileLink = acpFileLink.bind(null, attachments)
+  }
   const owner = new AbortController()
   const clients = new Set()
   const observers = new Set()
@@ -171,6 +178,6 @@ async function serve(profile, location) {
   }
 }
 
-const profile = { dir: process.argv[2] }
+const profile = { dir: process.argv[2], home: process.argv[4] }
 const location = await serviceLocation(profile)
 await withFileLock(location.lock, () => serve(profile, location), { waitMs: 5000 })

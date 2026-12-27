@@ -363,6 +363,17 @@ test('OpenCode 会话以原生 inbox 标识撤回和转插话，保留模型、�
   for (const kind of ['steer', 'remove']) assert.equal((await session.updateQueue(row.id, { kind })).ok, true)
   assert.deepEqual(calls.filter(([, input]) => input.action === 'queue').map(([, input]) => input),
     ['steer', 'remove'].map(kind => ({ agentId: 'work', sessionId: rawId, cwd, action: 'queue', itemId: row.id, change: { kind } })))
+  const steer = { ...queued, delivery: 'steer' }
+  await emit([], 'running', { capabilities: caps, queue: [steer] })
+  assert.deepEqual(session.projections.faceOf('inbox').getSnapshot()['next-step'], [row])
+  assert.deepEqual(session.projections.faceOf('inbox').getSnapshot()['next-turn'], [])
+  assert.equal((await session.updateQueue(null, { kind: 'resume' })).ok, false)
+  await emit([], 'idle', { capabilities: caps, queue: [steer], queuePaused: true })
+  assert.deepEqual(session.projections.faceOf('inbox').getSnapshot()['next-turn'], [row])
+  assert.equal((await session.prompt([{ type: 'text', text: '追加' }], 'queue')).ok, true)
+  assert.equal(session.getSnapshot().running, false)
+  assert.equal((await session.updateQueue(null, { kind: 'resume' })).ok, true)
+  assert.deepEqual(calls.at(-1)[1], { agentId: 'work', sessionId: rawId, cwd, action: 'queue', itemId: row.id, change: { kind: 'resume' } })
 })
 
 test('独立 agy 的查看回执只清除对应活动的自动未读，手动未读和后续回复不受影响', async t => {
@@ -1219,4 +1230,41 @@ test('取消一个 ACP 历史等待者只释放自己的引用', async t => {
   await emit([update('user_message_chunk', '保留当前会话', true)], 'idle')
   assert.equal((await current.ready).sessionId, displayId)
   assert.equal(calls.filter(([path]) => path === '/web/api/acp/watch').length, 1)
+})
+
+test('OpenCode 目录初次看到原生旧回执就标未读，待答类型随另一端切换和撤销', async t => {
+  const caps = { ...capabilities, opencode: true }
+  const { source: { sessions }, aggregate, watches } = await fixture(t, false, caps, opencode)
+  const row = { ...info, sessionId: 'ses_wait', idle: 200, readThrough: 100, webWaiting: 'approval' }
+  const other = { ...info, sessionId: 'ses_unknown', idle: 200 }
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ sessions: [row, other], capabilities: caps }))
+  const current = () => aggregate.sessions.list.getSnapshot().byId['work:ses_wait']
+  await sessions.refresh()
+  assert.deepEqual(sessions.unreadIds(), ['ses_wait'])
+  assert.equal(current().webWaiting, 'approval')
+  row.readThrough = row.idle
+  row.webWaiting = 'question'
+  await sessions.refresh()
+  assert.deepEqual(sessions.unreadIds(), [])
+  assert.equal(current().webWaiting, 'question')
+  delete row.webWaiting
+  await sessions.refresh()
+  assert.equal(current().webWaiting, undefined)
+  assert.equal(watches.length, 0)
+})
+
+test('OpenCode 原生目录已删除的空白和运行中会话不再保留或复用', async t => {
+  const caps = { ...capabilities, opencode: true }
+  const { source: { sessions } } = await fixture(t, true, caps, opencode)
+  const blank = await sessions.create({ cwd })
+  const rows = [{ ...info, running: true }, { sessionId: blank, cwd, blank: true }]
+  t.mock.method(globalThis, 'fetch', async url => url.pathname.endsWith('/sessions')
+    ? Response.json({ sessions: rows, capabilities: caps })
+    : Response.json({ session: { sessionId: 'replacement', cwd } }))
+  await sessions.refresh()
+  assert.equal(await sessions.create({ cwd }), blank)
+  rows.length = 0
+  await sessions.refresh()
+  assert.deepEqual(sessions.list.getSnapshot().ids, [])
+  assert.equal(await sessions.create({ cwd }), 'replacement')
 })

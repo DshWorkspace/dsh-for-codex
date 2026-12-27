@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { projectAcpEvents } from '../src/client/native-acp/events.js'
-import { acpProjections } from '../src/client/native-acp/projections.js'
+import { acpProjections, createAcpProjections } from '../src/client/native-acp/projections.js'
 import { createOpenCodeEvents } from '../src/host/acp/opencode/events.mjs'
 import { openCodeContent, projectOpenCodeMessages, readOpenCodeHistory } from '../src/host/acp/opencode/history.mjs'
 import { turnMessages } from '../src/host/acp/history-read.mjs'
@@ -256,6 +256,34 @@ test('OpenCode 共享压缩输入 ID 只生成压缩事件，独立 Shell 不会
   }
   assert.equal(visible(replay, 'tool/result')[0].message.content[0].text, cwd)
   assert.equal(acpHistoryTurns(replay)[0].rewind, undefined)
+})
+
+test('OpenCode 独立压缩只计入会话累计，轮中压缩随本轮结算，状态用量与底栏一致', async t => {
+  const initial = [user('msg_a', 'first', 1), assistant('msg_x', 2, [text('answer')], 9, 'stop'), idle('msg_10', 10)]
+  const compact = { type: 'compaction', id: 'msg_compact', status: 'completed', reason: 'manual',
+    tokens: { ...tokens, input: 40 }, time: { created: 12 } }
+  const { record, log, send } = await attach(t, initial)
+  const project = createAcpProjections()
+  const first = project(record.snapshot, undefined, 0)
+  assert.equal(first.tokenUsage.totalTokens, 21)
+  const from = log.length
+  send('execution.started', 11)
+  send('compaction.started', 12, { inputID: compact.id, reason: 'manual' })
+  send('compaction.ended', 13, { tokens: compact.tokens })
+  send('execution.succeeded', 14)
+  const messages = [...initial, compact, idle('msg_14', 14)]
+  const replay = list => acpProjections({ log: projectOpenCodeMessages(list), capabilities, status: 'idle' })
+  for (const projected of [project(record.snapshot, undefined, from), replay(messages)]) {
+    assert.equal(projected.tokenUsage.totalTokens, 72)
+    assert.equal(projected.usage.totalTokens, 72)
+    assert.deepEqual(projected.codexStats.byTurn, first.codexStats.byTurn)
+  }
+  const next = replay([...messages, user('msg_b', 'second', 20),
+    { ...compact, id: 'msg_auto', reason: 'auto', time: { created: 21 } },
+    assistant('msg_y', 23, [text('after compact')], 30, 'stop'), idle('msg_31', 31)])
+  assert.equal(next.codexStats.byTurn.get('2').usage.totalTokens, 72)
+  assert.equal(next.tokenUsage.totalTokens, 144)
+  assert.equal(next.usage.totalTokens, 144)
 })
 
 test('OpenCode 压缩失败在实时和重放中都标为失败，不泄露原始诊断', async t => {

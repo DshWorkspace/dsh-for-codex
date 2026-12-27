@@ -195,8 +195,7 @@ export function createAcpUsage() {
           changed = true
         }
       }
-      if (!current) continue
-      if (showDetails && (kind === 'user_message_chunk' || kind === 'user_message'
+      if (current && showDetails && (kind === 'user_message_chunk' || kind === 'user_message'
         || kind === 'agent_message_chunk' || kind === 'agent_message' || kind === 'agent_thought_chunk')) {
         const id = update._meta?.modelId
         if (!current.model && typeof id === 'string' && id) {
@@ -207,6 +206,14 @@ export function createAcpUsage() {
       if (!acpTurnEnded(entry)) continue
       const raw = entry.usage ?? update?.usage ?? update?._meta?.quota?.token_count
       const usage = normalize(raw, capabilities?.claude)
+      if (!current) {
+        // OpenCode 的独立压缩没有用户输入，收到结算时只增加会话累计。
+        if (capabilities?.opencode && usage) {
+          cumulative = combineUsage(cumulative, usage)
+          changed = true
+        }
+        continue
+      }
       if (usage) current.usage = usage
       if (capabilities?.grok) {
         current.calls = count(raw?.modelCalls) ?? current.calls
@@ -224,6 +231,7 @@ export function createAcpUsage() {
       // load 时的接收时间不是原轮次的起止时间。Agent Host 历史带原生 run.start/end。
       if (entry.kind === 'done' && (!entry.replay && !current.start.replay || capabilities?.agentHost)
         && entry.time >= current.start.time) current.durationMs ??= entry.time - current.start.time
+      if (capabilities?.opencode) current = undefined
       changed = true
     }
     if (!changed) return result

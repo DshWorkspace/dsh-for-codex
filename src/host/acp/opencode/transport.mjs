@@ -17,11 +17,13 @@ const optionEvents = new Set(['model.updated', 'provider.updated', 'agent.update
 const offline = () => new AcpHostError('OpenCode 共享服务连接已断开，请核对服务状态。', 503)
 
 /** 一个来源共享一个官方客户端和事件流。断开时交回现有重连机制，下一次附着从原生快照恢复。 */
-export function openCodeTransport(config, owner, directoryChanged) {
+export function openCodeTransport(config, owner, directoryChanged, fileLink) {
   const lifetime = new AbortController()
   const signal = AbortSignal.any([owner, lifetime.signal])
   const close = reason => lifetime.abort(reason)
   const sessions = new Map()
+  const waiting = new Map()
+  const filesFor = sessionID => fileLink?.bind(null, sessionID)
   let client
 
   function dispatch(event) {
@@ -33,6 +35,11 @@ export function openCodeTransport(config, owner, directoryChanged) {
       return
     }
     const id = data?.sessionID ?? data?.form?.sessionID
+    if (type.startsWith('permission.') || type.startsWith('form.') || type === 'location.shutdown') {
+      if (location) waiting.delete(location.directory)
+      else waiting.clear()
+      directoryChanged(id)
+    }
     if (!id) return
     sessions.get(id)?.receive(event)
     if (directoryEvents.has(type) || type.startsWith('session.execution.')) directoryChanged(id)
@@ -73,6 +80,42 @@ export function openCodeTransport(config, owner, directoryChanged) {
     throw reason
   })
 
+  // OpenCode 的待办清单都以目录为范围。只保留会话和提示类型，表单内容留待打开会话后读取。
+  async function readWaiting(directory) {
+    const input = { location: { directory } }
+    const [permissions, forms] = await Promise.all([
+      client.permission.request.list(input, { signal }),
+      client.form.list(input, { signal }),
+    ])
+    const result = new Map()
+    for (const item of permissions.data) result.set(item.sessionID, 'approval')
+    for (const item of forms.data) result.set(item.sessionID, 'question')
+    return result
+  }
+
+  async function pendingInteractions(rows, stop) {
+    if (!rows.length) return
+    // 清单查询会加载工作区，先限定在服务已加载的目录。独立表单可能不属于正在执行的轮次。
+    const loaded = await client.debug.location.list({ signal: stop }).catch(() => [])
+    stop.throwIfAborted()
+    const active = new Set(loaded.map(item => item.directory))
+    const directories = new Set()
+    for (const row of rows) if (!row.parentId && (row.running || active.has(row.cwd))) directories.add(row.cwd)
+    const pending = new Map()
+    await waitForRead(Promise.all(Array.from(directories, async directory => {
+      // 同一来源共享读取。交互变化时仅失效受影响的目录，提示读取失败不能阻止会话清单加载。
+      if (!waiting.has(directory)) {
+        const read = readWaiting(directory).catch(() => {
+          if (waiting.get(directory) === read) waiting.delete(directory)
+        })
+        waiting.set(directory, read)
+      }
+      const statuses = await waiting.get(directory)
+      if (statuses) for (const [id, kind] of statuses) pending.set(id, kind)
+    })), stop)
+    return pending
+  }
+
   async function create({ cwd }, defaults) {
     // 冷启动时插件目录可能尚未发布。随新会话提交明确的选择，避免第一条消息使用其他模型。
     const location = { directory: cwd }
@@ -91,14 +134,14 @@ export function openCodeTransport(config, owner, directoryChanged) {
 
   async function read(info, stop, submitted) {
     await openCodeInfo(client, info, stop)
-    return readOpenCodeHistory(client, info.sessionId, stop, submitted)
+    return readOpenCodeHistory(client, info.sessionId, stop, submitted, undefined, filesFor(info.sessionId))
   }
 
   async function attach(record) {
     const { sessionId } = record.info
     sessions.get(sessionId)?.close()
     // 注册在所有异步读取之前。快照返回后仅补入还没有被该次读取覆盖的事件。
-    const live = attachOpenCode(record, client, signal)
+    const live = attachOpenCode(record, client, signal, filesFor(sessionId))
     sessions.set(sessionId, live)
     live.signal.addEventListener('abort', () => {
       if (sessions.get(sessionId) === live) sessions.delete(sessionId)
@@ -118,5 +161,5 @@ export function openCodeTransport(config, owner, directoryChanged) {
     if (method === 'session/close') return sessions.get(params.sessionId)?.close()
     return changeOpenCodeSession(client, method, params, cancellationSignal)
   }
-  return { ready, signal, close, create, attach, read, agent: { request }, mcpServers: () => [] }
+  return { ready, signal, close, create, attach, read, pendingInteractions, agent: { request }, mcpServers: () => [] }
 }

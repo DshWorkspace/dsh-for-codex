@@ -74,7 +74,7 @@ function installReading(ctx, combined, agents) {
   const stops = agents.flatMap(({ sessions }) => [sessions.list.subscribe(sync), sessions.receipts.subscribe(sync)])
   sync()
   const restore = installUnreadStatus(status, state, false, id => Boolean(sessions.acpSession(id)))
-  const removePending = agents.some(agent => agent.web) && publishPendingStatus(state,
+  const removePending = agents.some(agent => agent.web || agent.connection === 'opencode') && publishPendingStatus(state,
     ctx.uiSession.registerPendingInteraction(() => 0))
   installReadingAcknowledgements(ctx, sessions, { state,
     async acknowledge(id) {

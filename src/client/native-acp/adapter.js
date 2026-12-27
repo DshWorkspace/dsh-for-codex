@@ -75,10 +75,12 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     return [...infos.keys()].filter(id => {
       const info = infos.get(id)
       if (capabilities.getSnapshot()?.agentHost) return !isArchived(id) && !info.running && info.unread
-      if (info.parentId || isArchived(id) || info.running || !Object.hasOwn(values, id)) return false
+      if (info.parentId || isArchived(id) || info.running) return false
+      // 新浏览器可以直接沿用 OpenCode 已记录的查看时间。没有任一端回执时不把历史全标未读。
+      if (!Object.hasOwn(values, id) && !(opencode && info.readThrough != null)) return false
       if (values[id] === null) return true
       // 外部客户端的查看记录只补充自动回执，手动未读仍归本浏览器。
-      const read = agent.connection === 'web-ui' || opencode ? Math.max(values[id], info.readThrough ?? 0) : values[id]
+      const read = agent.connection === 'web-ui' || opencode ? Math.max(values[id] ?? 0, info.readThrough ?? 0) : values[id]
       return !info.blank && !checkingPrompts.has(info) && info.hasPrompts !== false && read < activityTime(info)
     })
   }
@@ -121,7 +123,8 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     for (const info of infos.values()) {
       const { sessionId: id, cwd, parentId, updatedAt, blank, running, worktree, model } = info
       const title = (parentId && infos.get(parentId)?.childLabels?.[id]) || info.title
-      const waiting = web && running && (info.webWaiting || (info.waiting && (info.openQuestion ? 'question' : 'approval')))
+      const waiting = opencode ? info.webWaiting
+        : web && running && (info.webWaiting || (info.waiting && (info.openQuestion ? 'question' : 'approval')))
       const row = byId[id] = {
         id, cwd, ...(worktree && { worktree }), ...(model && { model }), ...(title && { title }), displayTitle: title || directoryTitle(cwd),
         ...(info.hubActive && { hubActive: true }),
@@ -249,12 +252,13 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
           const current = infos.get(info.sessionId)
           const hub = { hubActive: info.hubActive === true, webWaiting: info.webWaiting }
           if (current === before.get(info.sessionId)) remember(info.sessionId, info, hub)
-          // 正文流可能在清单返回前更新运行时间，但只有目录能报告后台 Hub 的交互和撤销。
-          else if (web && current) remember(info.sessionId, undefined, hub)
+          // 正文流可能在清单返回前更新运行时间，后台交互和撤销仍需采纳这次目录结果。
+          else if ((web || opencode) && current) remember(info.sessionId, undefined, hub)
         }
         if (result.capabilities?.sessionCapabilities?.list) {
           for (const [id, info] of before) {
-            if (!ids.has(id) && (info.parentId || !info.blank && !info.running) && infos.get(id) === info) infos.delete(id)
+            // OpenCode 创建时即持久化，完整原生目录也能确认空白或此前运行的会话已被删除。
+            if (!ids.has(id) && (opencode || info.parentId || !info.blank && !info.running) && infos.get(id) === info) infos.delete(id)
           }
         }
         catalogError = null

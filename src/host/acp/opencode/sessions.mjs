@@ -31,15 +31,27 @@ export async function openCodeInfo(client, { sessionId, cwd, parentId }, signal)
   return info
 }
 
-async function rewind(client, info, params) {
+async function rewind(client, info, params, signal) {
   const sessionID = info.id
   // 已有暂存点可能带文件恢复，不能移动、提交或清除另一客户端的操作。
   if (info.revert) throw new AcpHostError('请先在 OpenCode 中处理已暂存的回退。', 409)
   const revert = await client.session.revert.stage({ sessionID, messageID: params.cursorId, files: false })
-  if (revert.messageID !== params.cursorId || revert.snapshot || revert.files?.length) {
-    throw new AcpHostError('OpenCode 回退边界与预期不一致，请在原生客户端核对。', 409)
+  // commit 不接受预期的末端或暂存 ID。暂存后消息仍可读取，紧邻提交复核原生末端和暂存点，
+  // 检测到另一端的更改时也不代为清除其暂存或处理待发消息。
+  const [current, page, queue] = await Promise.all([
+    openCodeInfo(client, params, signal),
+    client.message.list({ sessionID, order: 'desc', limit: 1 }, { signal }),
+    client.session.inbox.list({ sessionID }, { signal }),
+  ])
+  if (page.data[0]?.id !== params.nativeHeadId || queue.length || [revert, current.revert].some(item =>
+    item?.messageID !== params.cursorId || item.partID || item.snapshot || item.files?.length)) {
+    throw new AcpHostError('OpenCode 会话或暂存点已变化，未提交回退，请在原生客户端核对。', 409)
   }
-  await client.session.revert.commit({ sessionID })
+  try {
+    await client.session.revert.commit({ sessionID })
+  } catch {
+    throw new AcpHostError('无法确认 OpenCode 回退是否完成，请先核对原生历史。', 409)
+  }
   return { rewound: true }
 }
 
@@ -66,19 +78,24 @@ export async function changeOpenCodeSession(client, method, params, signal) {
     return true
   }
   if (method === 'session/unarchive') return client.session.update({ sessionID, archived: false })
-  const active = await client.session.active({ signal })
+  // 网页队列只显示用户输入，原生 inbox 中还可能有压缩或工作目录变更。
+  const [active, queue] = await Promise.all([
+    client.session.active({ signal }),
+    method === '_session/rewind' ? client.session.inbox.list({ sessionID }, { signal }) : [],
+  ])
   if (active[sessionID]) throw new AcpHostError('OpenCode 会话仍在运行，请先停止或等待结束。', 409)
+  if (queue.length) throw new AcpHostError('请先处理 OpenCode 中的待发消息，再修改对话记录。', 409)
   switch (method) {
     case 'session/archive': return client.session.update({ sessionID, archived: true })
     case 'session/delete':
       await checkChildren(client, sessionID, active, signal)
       return client.session.remove({ sessionID })
     case 'session/fork': {
-      // 非末轮分支的锚点是下一条用户输入，末轮分支则由公共历史操作核对后复制完整历史。
+      // 回复之后第一条消息也可能是独立 Shell 或手动压缩。
       const fork = await client.session.fork({ sessionID, before: params.baseHistoryBlobId })
       return { sessionId: fork.id }
     }
-    case '_session/rewind': return rewind(client, info, params)
+    case '_session/rewind': return rewind(client, info, params, signal)
     default: throw new AcpHostError('OpenCode 未提供此操作。', 409)
   }
 }

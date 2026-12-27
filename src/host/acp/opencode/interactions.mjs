@@ -31,8 +31,7 @@ function permissionCard(client, item, signal) {
   } }
 }
 
-function nativeOnly() {
-  const message = '此表单需要在 OpenCode 原生客户端处理。'
+function nativeOnly(message = '此表单需要在 OpenCode 原生客户端处理。') {
   return { view: { form: { serverName: 'OpenCode', readOnly: true, message } },
     answer() { throw new AcpHostError(message, 409) } }
 }
@@ -110,7 +109,7 @@ function formCard(client, item, signal) {
 }
 
 /** 一次原生附着共享同一份待答清单。SSE 重新拉取清单时保留正在提交的状态，旧卡片不能再次应答。 */
-export async function openCodeInteractions(client, sessionID, signal, refresh) {
+export async function openCodeInteractions(client, sessionID, signal, refresh, readOnly = false) {
   signal.throwIfAborted()
   const [permissions, forms] = await Promise.all([
     client.permission.list({ sessionID }, { signal }),
@@ -123,7 +122,8 @@ export async function openCodeInteractions(client, sessionID, signal, refresh) {
     if (item.sessionID !== sessionID) return
     const requestId = item.id
     const existing = previous?.get(requestId)
-    const card = project(client, item, signal)
+    // 子会话没有写入权限，继续跟随请求的撤销，但不显示无法提交的应答按钮。
+    const card = readOnly ? nativeOnly('子会话仅支持查看，请在 OpenCode 原生客户端处理此请求。') : project(client, item, signal)
     const view = { requestId, ...card.view }
     if (existing && isDeepStrictEqual(existing.view, view)) return current.set(requestId, existing)
     let sent = false

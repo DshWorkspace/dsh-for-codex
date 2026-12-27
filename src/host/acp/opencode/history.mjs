@@ -40,10 +40,10 @@ function assistant(log, message, state) {
 }
 
 /** 从旧到新按实际投递顺序还原。一次原生 execution 可以连续消费多轮排队输入，只有最后才写 idle。 */
-export function projectOpenCodeMessages(messages, submitted, observed = Date.now()) {
+export function projectOpenCodeMessages(messages, submitted, observed = Date.now(), fileLink) {
   const log = []
-  const state = { known: new Set(), steps: new Map(), observed }
-  let previous
+  const state = { known: new Set(), steps: new Map(), observed, nativeHeadId: messages.at(-1)?.id }
+  let previous, headTurnId
   function finish(time, outcome, error) {
     log.push({ kind: 'done', time, ...openCodeResult(state.steps, state.start, time, outcome, error) })
     state.start = previous = state.compact = undefined
@@ -58,7 +58,7 @@ export function projectOpenCodeMessages(messages, submitted, observed = Date.now
       if (state.start != null && previous?.completed != null && previous.finish === 'stop' && !openCodeSteer(message, submitted)) {
         finish(previous.completed, 'succeeded')
       }
-      log.push(openCodeInput(id, message, time.created, state.start != null, submitted))
+      log.push(openCodeInput(id, message, time.created, state.start != null, submitted, undefined, fileLink))
       state.start ??= time.created
       previous = undefined
     } else if (type === 'assistant') {
@@ -69,21 +69,24 @@ export function projectOpenCodeMessages(messages, submitted, observed = Date.now
     } else if (type === 'shell') {
       log.push(openCodeShell(message))
     } else if (type === 'compaction') {
-      log.push(compactEntry(time.created, true))
+      log.push({ ...compactEntry(time.created, true), before: id })
       if (message.status === 'running') state.compact = id
       else {
         state.steps.set(id, { tokens: message.tokens })
         log.push(compactEntry(time.created, false, message.error))
       }
-    }
+    } else continue
+    headTurnId = id
   }
+  // 切换模型和 Agent 也追加原生记录。网页核对最后一条对话记录，Host 另存实际末端供提交前复核。
+  if (log.length) log.at(-1).headTurnId = headTurnId
   for (const entry of log) entry.replay = true
   snapshots.set(log, state)
   return log
 }
 
 /** 最新页先作只读预览，完整历史跨页合并后再划分轮次。翻页游标已包含顺序，不能再传 order。 */
-export async function readOpenCodeHistory(client, sessionID, signal, submitted, preview) {
+export async function readOpenCodeHistory(client, sessionID, signal, submitted, preview, fileLink) {
   const messages = new Map()
   const cursors = new Set()
   let cursor, observed
@@ -96,9 +99,9 @@ export async function readOpenCodeHistory(client, sessionID, signal, submitted, 
     cursor = page.cursor.next
     if (cursor) {
       if (cursors.has(cursor)) throw new AcpHostError('OpenCode 返回了重复的消息游标，请重新打开会话。', 409)
-      if (cursors.size === 0 && preview) preview(projectOpenCodeMessages([...messages.values()].reverse(), submitted))
+      if (cursors.size === 0 && preview) preview(projectOpenCodeMessages([...messages.values()].reverse(), submitted, observed, fileLink))
       cursors.add(cursor)
     }
   } while (cursor)
-  return projectOpenCodeMessages([...messages.values()].reverse(), submitted, observed)
+  return projectOpenCodeMessages([...messages.values()].reverse(), submitted, observed, fileLink)
 }

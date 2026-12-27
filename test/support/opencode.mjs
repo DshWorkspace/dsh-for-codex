@@ -4,10 +4,16 @@ import { once } from 'node:events'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { OpenCode } from '@opencode/client'
 import { Service } from '@opencode/client/service'
+import { openAcpSettings } from '../../src/host/acp-settings.mjs'
+import { openAcpClient } from '../../src/host/acp/service-client.mjs'
+import { serviceLocation } from '../../src/host/acp/service-protocol.mjs'
 import { localPort } from '../../src/host/acp/antigravity-extension/launch.mjs'
+import { acpRequests, assertProcessExited } from './acp-agent.mjs'
+import { createLocalAttachmentStore } from './dsh-attachments.mjs'
 
 const run = promisify(execFile)
 
@@ -103,4 +109,40 @@ export async function isolatedOpenCode(t, command) {
       return OpenCode.make({ baseUrl: url, headers: Service.headers(endpoint) })
     },
   }
+}
+
+/** 独立的 ACP 服务可在测试中重启，OpenCode 和 DSH 附件仓库继续使用同一份隔离数据。 */
+export async function setupOpenCode(t, command) {
+  const agentId = 'fixture'
+  const owners = []
+  let location
+  async function stopHost() {
+    for (const owner of owners) owner.abort()
+    const pid = location && await readFile(location.lock + '.lock', 'utf8').then(Number).catch(() => undefined)
+    if (pid) {
+      process.kill(pid, 'SIGTERM')
+      await assertProcessExited(pid, 7000)
+    }
+  }
+  t.after(stopHost)
+  const fixture = await isolatedOpenCode(t, command)
+  const { dir, cwd, agent } = fixture
+  const profile = { dir: join(dir, 'profile'), home: dir, installAnchor: fileURLToPath(import.meta.resolve('@deepseek-ai/dsh/package.json')) }
+  await mkdir(profile.dir)
+  const attachments = await createLocalAttachmentStore(dir)
+  location = await serviceLocation(profile)
+  async function open() {
+    const owner = new AbortController()
+    owners.push(owner)
+    const settings = await openAcpSettings(profile, [agent])
+    const client = await openAcpClient(profile, settings, owner.signal, attachments, assert.fail)
+    const api = acpRequests(t, client.routes, owner)
+    const list = () => api.json('sessions', { agentId })
+    const { capabilities, sessions } = await list()
+    assert.equal(capabilities.opencode, true)
+    assert.ok(!capabilities.agentHost)
+    return { ...api, sessions, list, owner, schedule: client.schedule,
+      observe: id => api.watch(id, agentId, AbortSignal.any([owner.signal, t.signal]), false, cwd) }
+  }
+  return { ...fixture, open, stopHost }
 }

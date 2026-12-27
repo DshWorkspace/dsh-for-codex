@@ -146,7 +146,7 @@ test('Grok 技能和设置绑定所选来源，只读历史仍能浏览插件且
   assert.deepEqual(await source.candidates({ sessionId: 'other:owner' }, { query: '' }), [])
   const candidates = await source.candidates({ sessionId: 'g:owner' }, { query: 'view' })
   assert.deepEqual(candidates.map(row => row.name), ['demo'])
-  assert.deepEqual(source.onPick({ candidate: candidates[0] }), { text: '/demo ' })
+  assert.deepEqual(source.onPick({ candidate: candidates[0], session }), { text: '/demo ' })
   assert.deepEqual(calls, [['_x.ai/skills/list', { sessionId: 'owner', cwd: '/workspace' }]])
   state.acpManagement.attached = false
   update()
@@ -156,6 +156,10 @@ test('Grok 技能和设置绑定所选来源，只读历史仍能浏览插件且
   assert.equal(slots.get(plugins)({}).props.readOnly, true)
   state.commands = [{ skill: true, name: 'agent-skill' }, { name: 'compact' }]
   assert.deepEqual(await source.candidates({ sessionId }, { query: '' }), [state.commands[0]])
+  // 同一菜单按当前会话选用标记，OpenCode 的句中引用不能变成斜杠路径。
+  state.acpCapabilities = { opencode: true }
+  assert.deepEqual(source.onPick({ candidate: state.commands[0], session, position: 'inline' }), { text: '$agent-skill ' })
+  delete state.acpCapabilities
   assert.equal(calls.length, 1)
   // Grok 不注册回复评分，原生命令仍能打开会话反馈草稿。取消第二次确认时不能发出任何请求。
   assert.equal(slots.has('conversation.chat.assistant-actionsacp-feedback'), false)

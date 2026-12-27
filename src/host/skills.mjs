@@ -8,9 +8,10 @@ import { threadReferencesIn } from '../shared/thread-references.js'
 const nameContinuation = /^[\p{L}\p{M}\p{N}_:-]/u
 const otherToolLink = /^\]\s*\(\s*(app|mcp|plugin):\/\//
 
-function mentionedSkills(text, candidates) {
+/** 保留原文位置供原生客户端绑定技能；同名技能只需要加载一次。 */
+export function skillMentions(text, candidates) {
   const names = [...candidates].sort((left, right) => right.length - left.length)
-  const mentioned = new Set()
+  const mentioned = new Map()
   const references = threadReferencesIn(text)
   for (const { index } of text.matchAll(/\$/g)) {
     if (references.some(ref => index >= ref.start && index < ref.end)) continue
@@ -19,7 +20,7 @@ function mentionedSkills(text, candidates) {
     const name = names.find(candidate => text.startsWith(candidate, start)
       && !nameContinuation.test(text.slice(start + candidate.length)))
     if (!name || (text[index - 1] === '[' && otherToolLink.test(text.slice(start + name.length)))) continue
-    mentioned.add(name)
+    if (!mentioned.has(name)) mentioned.set(name, { start: index, end: start + name.length, text: '$' + name })
   }
   return mentioned
 }
@@ -49,10 +50,10 @@ export async function resolveInputSkills(request, input, readCwd, previousText =
     return input.filter(part => part.type === 'skill')
   }) : []
   const first = firstSkillsByName(skills)
-  const names = mentionedSkills(text, first.keys())
+  const names = skillMentions(text, first.keys())
   const previousCandidates = new Set(first.keys())
   for (const part of input) if (part.type === 'skill') previousCandidates.add(part.name)
-  const previousNames = mentionedSkills(previousText, previousCandidates)
+  const previousNames = skillMentions(previousText, previousCandidates)
   const usedNames = new Set()
   const usedPaths = new Set()
   const resolved = input.filter(part => {

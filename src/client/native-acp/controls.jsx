@@ -111,13 +111,29 @@ function ConfigOption({ option, session, t }) {
   </>
 }
 
+function ResumeQueue({ session, t }) {
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState('')
+  async function resume() {
+    setPending(true)
+    setError('')
+    const result = await session.updateQueue(null, { kind: 'resume' })
+    if (!result.ok) setError(result.error.message)
+    setPending(false)
+  }
+  return <>
+    <Button size="sm" variant="outline" disabled={pending} onClick={resume}>{t('resume')}</Button>
+    {error && <span role="alert">{error}</span>}
+  </>
+}
+
 function ConfigControls({ acpSourceSession: session, t, useSession }) {
   const directory = session.acpConfigOptions
   const options = useSyncExternalStore(directory.subscribe, directory.getSnapshot)
-  const paused = useSession(state => state.queuePaused)
+  const paused = useSession(state => state.queuePaused && !state.subagent)
   const group = acpModelGroup(options)
   return <>
-    {paused && <Button size="sm" variant="outline" onClick={() => session.updateQueue(null, { kind: 'resume' })}>{t('resume')}</Button>}
+    {paused && <ResumeQueue session={session} t={t} />}
     {options.filter(option => !option.permissionAgent && option.id !== group?.configId && option.id !== group?.effortId
       && (option.type === 'boolean' || option.type === 'select'))
       .map(option => <ConfigOption key={option.id} {...{ option, session, t }} />)}

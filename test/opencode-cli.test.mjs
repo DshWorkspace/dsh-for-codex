@@ -2,53 +2,19 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import test from 'node:test'
-import { openAcpSettings } from '../src/host/acp-settings.mjs'
-import { openAcpClient } from '../src/host/acp/service-client.mjs'
-import { serviceLocation } from '../src/host/acp/service-protocol.mjs'
 import { acpHistoryTurns } from '../src/shared/acp-history.js'
 import { acpProjections } from '../src/client/native-acp/projections.js'
 import { turnMessages } from '../src/host/acp/history-read.mjs'
-import { acpRequests, assertProcessExited, prompt } from './support/acp-agent.mjs'
-import { isolatedOpenCode } from './support/opencode.mjs'
+import { prompt } from './support/acp-agent.mjs'
+import { setupOpenCode } from './support/opencode.mjs'
 
 const command = process.env.DSH_OPENCODE_TEST_BIN
 const agentId = 'fixture'
 const options = { skip: !command, timeout: 60_000 }
 const prompts = state => acpHistoryTurns(state.log).map(turn => turn.content[0].text)
 
-async function setup(t) {
-  const owners = []
-  let location
-  async function stopHost() {
-    for (const owner of owners) owner.abort()
-    const pid = location && await readFile(location.lock + '.lock', 'utf8').then(Number).catch(() => undefined)
-    if (pid) {
-      process.kill(pid, 'SIGTERM')
-      await assertProcessExited(pid, 7000)
-    }
-  }
-  t.after(stopHost)
-  const fixture = await isolatedOpenCode(t, command)
-  const { dir, cwd, agent } = fixture
-  const profile = { dir, installAnchor: fileURLToPath(import.meta.resolve('@deepseek-ai/dsh/package.json')) }
-  location = await serviceLocation(profile)
-  async function open() {
-    const owner = new AbortController()
-    owners.push(owner)
-    const settings = await openAcpSettings(profile, [agent])
-    const client = await openAcpClient(profile, settings, owner.signal, undefined, assert.fail)
-    const api = acpRequests(t, client.routes, owner)
-    const list = () => api.json('sessions', { agentId })
-    const { capabilities, sessions } = await list()
-    assert.equal(capabilities.opencode, true)
-    assert.ok(!capabilities.agentHost)
-    return { ...api, sessions, list, owner, schedule: client.schedule,
-      observe: id => api.watch(id, agentId, AbortSignal.any([owner.signal, t.signal]), false, cwd) }
-  }
-  return { ...fixture, open, stopHost }
-}
+const setup = t => setupOpenCode(t, command)
 
 // 明确指定 OpenCode 2.x 后才运行。两个独立客户端共享本机服务，模型不会访问真实账号。
 test('OpenCode 冷启动后接入外部执行、跨 Host 重启恢复审批与问答，发送、撤回和停止作用于同一服务', options, async t => {
@@ -138,7 +104,7 @@ test('OpenCode 新建、切换选项、历史同步、分支、仅回退对话�
   assert.equal(copied.forkedFromId, sessionId)
   const file = join(cwd, 'keep.txt')
   await writeFile(file, 'unchanged')
-  await api.action({ action: 'rewind', sessionId, turn: 1, turnCount: 2, anchor: turns[1].rewind })
+  await api.action({ action: 'rewind', sessionId, turn: 1, turnCount: 2, anchor: turns[1].rewind, headTurnId: turns.at(-1).headTurnId })
   await watch(state => prompts(state).length === 1)
   assert.equal(await readFile(file, 'utf8'), 'unchanged')
   assert.deepEqual((await peer.message.list(native)).data.filter(row => row.type === 'user').map(row => row.text), ['first'])
@@ -296,4 +262,64 @@ test('OpenCode 旧回复分支不带后续独立 Shell，压缩交给原生服�
   assert.equal(compressed.log.find(entry => entry.update?.sessionUpdate === 'auto_compact_completed').update.error, undefined)
   await peer.experimental.session.wait(native)
   assert.ok((await peer.message.list(native)).data.some(row => row.type === 'compaction' && row.status === 'completed'))
+})
+
+test('OpenCode 跨端替换末轮后拒绝旧回退，编辑校验失败不丢历史，正常编辑可重发', options, async t => {
+  const fixture = await setup(t)
+  const api = await fixture.open()
+  const peer = await fixture.peer()
+  const { session: { sessionId } } = await api.action({ action: 'new', cwd: fixture.cwd, defaults: { model: 'test-local/probe' } })
+  const native = { sessionID: sessionId }
+  const watch = await api.observe(sessionId)
+  const history = async () => (await peer.message.list({ ...native, order: 'asc' })).data
+  const until = async text => acpHistoryTurns((await watch(state =>
+    state.status === 'idle' && state.log.at(-1)?.kind === 'done' && prompts(state).at(-1) === text)).log)
+  await api.action(prompt(sessionId, randomUUID(), 'first'))
+  await until('first')
+  await api.action(prompt(sessionId, randomUUID(), 'old'))
+  const [first, old] = await until('old')
+  const rewind = { action: 'rewind', sessionId, turn: 0, turnCount: 2, anchor: first.rewind, headTurnId: old.headTurnId }
+  await peer.session.revert.stage({ ...native, messageID: old.rewind.cursorId, files: false })
+  await peer.session.revert.commit(native)
+  await peer.session.prompt({ ...native, text: 'replacement' })
+  const [, latest] = await until('replacement')
+  const before = (await history()).map(item => item.id)
+  await api.action(rewind, 409)
+  assert.notEqual(latest.headTurnId, old.headTurnId)
+  assert.equal(latest.headTurnId, before.at(-1))
+  // 模型变更也会追加原生消息，但不替换最后一轮回复。
+  await peer.session.switchModel({ ...native, model: { providerID: 'test-local', id: 'other' } })
+  await watch(state => state.configOptions.some(option => option.id === 'model' && option.currentValue === 'test-local/other'))
+  const afterModel = (await history()).map(item => item.id)
+  const edit = { ...rewind, headTurnId: latest.headTurnId, requestId: randomUUID() }
+  const failure = await api.action({ ...edit, text: '/compact x' }, 400)
+  assert.match(failure.error, /压缩命令/)
+  assert.equal((await peer.session.get(native)).revert, undefined)
+  assert.deepEqual((await history()).map(item => item.id), afterModel)
+  await api.action({ ...edit, text: 'edited' })
+  await until('edited')
+  assert.deepEqual((await history()).filter(row => row.type === 'user').map(row => row.text), ['edited'])
+})
+
+test('OpenCode 从回复分支不带之后的独立压缩，下一轮输入也不覆盖此边界', options, async t => {
+  const fixture = await setup(t)
+  const api = await fixture.open()
+  const peer = await fixture.peer()
+  const { session: { sessionId } } = await api.action({ action: 'new', cwd: fixture.cwd, defaults: { model: 'test-local/probe' } })
+  const watch = await api.observe(sessionId)
+  await api.action(prompt(sessionId, randomUUID(), 'before'))
+  await watch(state => state.status === 'idle' && state.info.idle && prompts(state).length === 1)
+  fixture.reply('## Objective\nTest a branch.\n\n## Work State\n### Completed\n- Read a file.\n\n## Next Move\nCheck the branch.')
+  await api.action({ action: 'manage', sessionId, input: { operation: 'compact' } })
+  const compacted = await watch(state => state.status === 'idle'
+    && state.log.some(entry => entry.update?.sessionUpdate === 'auto_compact_completed'))
+  async function fork(state) {
+    const turns = acpHistoryTurns(state.log)
+    const { session } = await api.action({ action: 'fork', sessionId, turn: 0, turnCount: turns.length, anchor: turns[0].fork })
+    const copied = await peer.message.list({ sessionID: session.sessionId, order: 'asc' })
+    assert.deepEqual(copied.data.map(row => row.type), ['user', 'assistant', 'idle'])
+  }
+  await fork(compacted)
+  await api.action(prompt(sessionId, randomUUID(), 'after'))
+  await fork(await watch(state => state.status === 'idle' && prompts(state).length === 2))
 })

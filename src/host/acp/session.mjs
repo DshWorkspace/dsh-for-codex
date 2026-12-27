@@ -160,7 +160,7 @@ export class AcpSession {
         ...(this.capabilities.agentHost && { agentHost: true }), ...(this.capabilities.opencode && { opencode: true }) }
         : acpManagement(this.capabilities, this.#log, Boolean(this.transport), agy?.tasks ?? this.#observedTasks),
       tier: this.#tier,
-      queue: this.#native?.queue ?? this.#queue.items, queuePaused: this.#native ? false : this.#queue.paused,
+      queue: this.#native?.queue ?? this.#queue.items, queuePaused: this.#native ? !!this.#native.queuePaused : this.#queue.paused,
       permissions: this.#native?.interactions.map(item => item.view) ?? this.#permissions.views,
       configOptions, acceptedRequestIds: Array.from(this.#receipts.keys()),
       ...(this.#error && { error: this.#error }),
@@ -599,6 +599,14 @@ export class AcpSession {
     return true
   }
 
+  // 原生侧可能已有输入而本 Host 没有回执。编辑重发须在旧历史仍完整时也做同一检查。
+  checkNativeInput(requestId) {
+    if (this.#native && (this.nativeInputs.has(requestId) || this.#native.queue.some(item => item.requestId === requestId)
+      || this.#log.some(item => item.requestId === requestId))) {
+      throw new AcpHostError('Agent 已收到或可能已收到此消息，请核对会话。', 409)
+    }
+  }
+
   /** 用浏览器原始提交做去重。上传收据和引用解析后的正文可以随历史变化。 */
   async prompt(requestId, content, mode = 'queue', submitted = content) {
     if (this.receipt(requestId, submitted)) return
@@ -617,10 +625,7 @@ export class AcpSession {
     const entry = { requestId, content, ...(mode === 'scheduled' && { scheduled: true }) }
     const native = this.#native
     if (native || mode === 'steer') {
-      if (native && (this.nativeInputs.has(requestId) || native.queue.some(item => item.requestId === requestId)
-        || this.#log.some(item => item.requestId === requestId))) {
-        throw new AcpHostError('Agent 已收到或可能已收到此消息，请核对会话。', 409)
-      }
+      this.checkNativeInput(requestId)
       const { blank } = this.info
       const promise = native ? native.send(entry, mode === 'steer') : this.steer(entry)
       this.#pendingPrompts.set(requestId, { digest, promise })

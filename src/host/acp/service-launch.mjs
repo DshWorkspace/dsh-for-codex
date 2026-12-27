@@ -16,6 +16,7 @@ const unavailable = () => new AcpHostError('无法连接或验证此 Profile 的
 async function launch(profile, id) {
   const entry = fileURLToPath(new URL('./service.mjs', import.meta.url))
   const args = [process.execPath, entry, profile.dir, profile.installAnchor]
+  if (profile.home) args.push(profile.home)
   // --scope 保留当前工作目录及 DSH 的启动环境，同时脱离 Web 服务的控制组。
   const cgroup = process.platform === 'linux' && await readFile('/proc/self/cgroup', 'utf8')
   const managed = cgroup && /\/user@\d+\.service\/.*\.service(?:\/|$)/m.test(cgroup)

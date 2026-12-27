@@ -57,14 +57,21 @@ export function createAcpProjections() {
           break
       }
     }
-    const inbox = { 'next-step': [], 'next-turn': queue.map(entry => ({
-      id: entry.itemId ?? entry.requestId, role: 'user', content: contentBlocks(entry, 'queue:' + entry.requestId, attachments),
-      source: { kind: 'user', rpcId: entry.requestId },
-    })) }
+    const inbox = { 'next-step': [], 'next-turn': [] }
+    for (const entry of queue) {
+      // 运行中的插话由 DSH 聊天区显示。停止后仍留在 inbox 的消息回到可撤回的待发列表。
+      const steering = entry.delivery === 'steer' && snapshot.status === 'running'
+      inbox[steering ? 'next-step' : 'next-turn'].push({
+        id: entry.itemId ?? entry.requestId, role: 'user', content: contentBlocks(entry, 'queue:' + entry.requestId, attachments),
+        source: { kind: 'user', rpcId: entry.requestId },
+      })
+    }
     const todos = [...plans.values()].flat().filter(item => item?.content).map(({ content, status }) => ({ content, status }))
     const phase = ['blocked', 'limited', 'budgetLimited'].includes(goal?.status) ? 'blocked' : goal?.status
     const metrics = measure(snapshot, from, turns ?? acpHistoryTurns(log, capabilities), entries)
-    return { todos: todos.length ? todos : undefined, inbox, ...metrics, usage, goal, goalRevision,
+    // OpenCode 每次只报告本次执行的增量。/status 与底栏共用历史累计值。
+    return { todos: todos.length ? todos : undefined, inbox, ...metrics,
+      usage: capabilities?.opencode ? metrics.tokenUsage : usage, goal, goalRevision,
       goalState: goal ? { goal: { id: String(goal.createdAt ?? goal.objective), revision: goalRevision, objective: goal.objective, phase } } : null }
   }
 }

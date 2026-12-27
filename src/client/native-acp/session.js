@@ -271,7 +271,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     if (sending === receipt) {
       sending = undefined
       // 重试的 HTTP 受理也可能只是 Host 核对到旧回执。运行状态继续由观察流确认。
-      if (!retry) hostRunning = true
+      if (!retry && !state.getSnapshot().queuePaused) hostRunning = true
     }
     if (receipt.observed) observeSubmission(receipt.requestId)
     else acknowledge(submissions.get(receipt.requestId))
@@ -312,7 +312,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     beginSubmission({ mode, text, attachments: previews, onAccept, onRetire, edit }) {
       const requestId = randomUUID()
       const echo = { requestId, time: Date.now(), text, attachments: previews,
-        placement: mode === 'steer' ? 'steering' : hostRunning ? 'queued' : 'transcript' }
+        placement: mode === 'steer' ? 'steering' : hostRunning || state.getSnapshot().queuePaused ? 'queued' : 'transcript' }
       if (edit) {
         echo.editKey = edit.key
         echo.attachments = submissionAttachments(edit.data.content, attachments)
@@ -376,7 +376,13 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
       return value ? { ok: true, value: { attachment: value.attachment, data: value.data } } : unsupported()
     },
     async updateQueue(itemId, change) {
-      if (state.getSnapshot().acpCapabilities?.opencode && !['remove', 'steer'].includes(change.kind)) return unsupported()
+      if (state.getSnapshot().acpCapabilities?.opencode) {
+        if (!['remove', 'steer', 'resume'].includes(change.kind)) return unsupported()
+        if (change.kind === 'resume') {
+          if (!state.getSnapshot().queuePaused) return unsupported()
+          itemId = projections.get('inbox').getSnapshot()['next-turn'][0].id
+        }
+      }
       return control('queue', { itemId, change })
     },
     command: async () => ({ ok: true, value: { matched: false } }),

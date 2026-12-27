@@ -41,7 +41,7 @@ function directory(value) {
   return value
 }
 
-function createAgent(ownerSignal, subprocess, remove, changed, location, hubs) {
+function createAgent(ownerSignal, subprocess, remove, changed, location, hubs, fileLink) {
   const records = new Map()
   const discovered = new Map()
   const changes = new EventTarget()
@@ -187,7 +187,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, location, hubs) {
       ? native(startup, ownerSignal, id => {
         invalidateHistorySearch(transport, id)
         directoryChanged()
-      })
+      }, fileLink?.bind(null, source.id))
       : (startup.connection === 'web-ui' ? openAntigravityWeb : openAcpTransport)(
         subprocess, startup, ownerSignal, notify, permission)
     current = { transport, startup, creating: 0, updates: creating }
@@ -246,16 +246,20 @@ function createAgent(ownerSignal, subprocess, remove, changed, location, hubs) {
     if (!startup) return listDraining(cwd)
     const sessions = new Map()
     const rows = await history.list(transport, cwd, signal)
+    const pending = startup && transport.pendingInteractions && await transport.pendingInteractions(rows, signal)
     if (!startup) return listDraining(cwd)
     for (const row of rows) sessions.set(row.sessionId, row)
     for (const record of records.values()) {
       const { sessionId, cwd: sessionCwd } = record.info
-      if (transport.attach && !sessions.has(sessionId) && !record.info.blank) continue
+      if (transport.attach && !sessions.has(sessionId) && (capabilities.opencode || !record.info.blank)) continue
       if (sessions.has(sessionId) || (record.created && (cwd === undefined || cwd === sessionCwd))) {
         sessions.set(sessionId, record.catalogInfo)
       }
     }
-    const rowsForClient = Array.from(sessions.values(), row => hubs.catalogInfo(transport.antigravityHome, row, localWeb && source.id))
+    const rowsForClient = Array.from(sessions.values(), row => {
+      const webWaiting = !row.parentId && pending?.get(row.sessionId)
+      return webWaiting ? { ...row, webWaiting } : hubs.catalogInfo(transport.antigravityHome, row, localWeb && source.id)
+    })
     return { sessions: rowsForClient, capabilities }
   }
 
@@ -388,7 +392,8 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
       if (!next.has(id)) runtime.setConfiguration(undefined)
     }
     for (const [id, configuration] of next) {
-      const runtime = runtimes.get(id) ?? createAgent(ownerSignal, subprocess, () => runtimes.delete(id), changed, location, hubs)
+      const runtime = runtimes.get(id) ?? createAgent(ownerSignal, subprocess, () => runtimes.delete(id),
+        changed, location, hubs, referenceTools?.fileLink)
       runtimes.set(id, runtime)
       runtime.setConfiguration(configuration)
     }

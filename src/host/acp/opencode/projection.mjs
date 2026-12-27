@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 const requestPrefix = 'msg_dsh_'
 const steered = new WeakSet()
 
@@ -11,8 +13,22 @@ export function openCodeSteer(message, submitted) {
     || steered.has(submitted?.get(openCodeRequestId(message.id))))
 }
 
+// OpenCode 保存提交时的原始字节。按内容重建仓库引用，必须与同一 DSH_HOME 生成的 URI 完全一致。
+// 不读取来源 URI，也不从原生 metadata 接受附件 ID、路径或会话归属。
+function storedFile({ name, source, data }, fileLink) {
+  if (!fileLink || source?.type !== 'uri' || !name || typeof data !== 'string') return
+  const bytes = Buffer.from(data, 'base64')
+  const attachmentId = 'sha256:' + createHash('sha256').update(bytes).digest('hex')
+  try {
+    const link = fileLink({ name, bytes: bytes.length, attachmentId })
+    if (link.uri === source.uri) return link
+  } catch {
+    // 其他客户端的文件名可能不符合 DSH 仓库规则，只保留原生显示信息。
+  }
+}
+
 /** 只有本机已核对的提交保留下载身份。OpenCode 历史里的文件地址和会话引用正文不能直接交给网页。 */
-export function openCodeContent(payload, submitted) {
+export function openCodeContent(payload, submitted, fileLink) {
   if (submitted) return submitted
   const skills = (payload.skills ?? []).filter(item => !item.mention && item.name).map(item => '/' + item.name)
   const text = [...skills, payload.text].filter(Boolean).join(' ')
@@ -20,20 +36,21 @@ export function openCodeContent(payload, submitted) {
   for (const file of payload.files ?? []) {
     if (file.description?.startsWith('dsh-session:')) {
       blocks.push({ type: 'resource', resource: { uri: file.description } })
-    } else if (file.mime?.startsWith('image/') && file.data) {
-      blocks.push({ type: 'image', mimeType: file.mime, data: file.data })
-    } else {
-      blocks.push({ type: 'text', text: file.name ? '@' + file.name : '[文件]' })
+      continue
     }
+    const link = storedFile(file, fileLink)
+    if (link) blocks.push(link)
+    else if (file.mime?.startsWith('image/') && file.data) blocks.push({ type: 'image', mimeType: file.mime, data: file.data })
+    else blocks.push({ type: 'text', text: file.name ? '@' + file.name : '[文件]' })
   }
   return blocks
 }
 
-export function openCodeInput(id, payload, time, steer, submitted, delivery) {
+export function openCodeInput(id, payload, time, steer, submitted, delivery, fileLink) {
   const requestId = openCodeRequestId(id)
   const original = submitted?.get(requestId)
   if (original && delivery === 'steer') steered.add(original)
-  return { kind: steer ? 'steer' : 'prompt', time, requestId, content: openCodeContent(payload, original),
+  return { kind: steer ? 'steer' : 'prompt', time, requestId, content: openCodeContent(payload, original, fileLink),
     ...(!steer && { before: id, nativeTurn: id }) }
 }
 

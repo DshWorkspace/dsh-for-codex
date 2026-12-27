@@ -137,7 +137,9 @@ function Worktrees({ session, scope, useSession, useSessions, t }) {
 
 /** 只将 ACP 能力装入已绑定的会话，聚合和独立来源共享相同入口。 */
 export function installAcpManagement(ctx, ownsSession) {
-  installSkillSource(ctx, 'acp-skill', ownsSession, skills, '/')
+  // OpenCode 能在正文中绑定多个技能，保留 $ 标记，避免把普通绝对路径解释成技能。
+  installSkillSource(ctx, 'acp-skill', ownsSession, skills, (sessions, id) =>
+    sessions.binding(id)?.session.getSnapshot().acpCapabilities?.opencode ? '$' : '/')
   installManagedTasks(ctx, ownsSession)
   installGrokFeedback(ctx, ownsSession)
   if (globalThis.__DSH_CODEX_WEB_MODE__?.mode !== 'aggregate') installCapabilityStyles(ctx)

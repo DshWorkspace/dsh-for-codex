@@ -36,8 +36,9 @@ export function installSkillSource(ctx, name, ownsSession, load, prefix) {
         const search = query.toLowerCase()
         return skills.filter(({ name, label }) => name.toLowerCase().includes(search) || label?.toLowerCase().includes(search))
       },
-      onPick({ candidate }) {
-        return { text: `${prefix}${candidate.name} ` }
+      onPick({ candidate, session }) {
+        const marker = typeof prefix === 'function' ? prefix(scope.sessions, session.sessionId) : prefix
+        return { text: `${marker}${candidate.name} ` }
       },
     }
     const unregister = triggers.registerSource(source)

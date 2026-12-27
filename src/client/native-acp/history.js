@@ -59,8 +59,15 @@ export function attachAcpHistory(binding, capabilities, action, restore) {
   }
 
   function anchor(turn, key) {
-    if (turn?.[key] && acpHistorySupport(capabilities.getSnapshot())[key]) {
-      return { turn: turn.index, turnCount: turns.length, anchor: turn[key] }
+    const caps = capabilities.getSnapshot()
+    if (turn?.[key] && acpHistorySupport(caps)[key]) {
+      const result = { turn: turn.index, turnCount: turns.length, anchor: turn[key] }
+      // 确认框和编辑器可能跨过其他客户端的回退重发，必须保留打开时的历史末端。
+      if (caps.opencode && key === 'rewind') {
+        result.headTurnId = turns.at(-1).headTurnId
+        if (!result.headTurnId) return
+      }
+      return result
     }
   }
   function input(turn) {

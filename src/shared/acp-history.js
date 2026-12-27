@@ -93,10 +93,11 @@ export function createAcpTurnIndex() {
   function applyNativeAnchor(turn, entry) {
     if (entry.nativeTurn) turn.fork = { throughTurnId: entry.nativeTurn }
     if (!entry.before) return
-    turn.rewind = { cursorId: entry.before }
     // 原生运行 ID 只在当前 daemon 有效。下一条输入的历史引用才是持久的上一轮末尾。
     const previous = turns[turn.index - 1]
-    if (previous) previous.fork = { baseHistoryBlobId: entry.before }
+    // 两轮间可能已有独立压缩的边界。仅同一条输入补发游标时才替换已有位置。
+    if (previous && (!previous.fork?.baseHistoryBlobId || turn.rewind)) previous.fork = { baseHistoryBlobId: entry.before }
+    turn.rewind = { cursorId: entry.before }
   }
 
   return (log, from, capabilities) => {
@@ -111,15 +112,15 @@ export function createAcpTurnIndex() {
       const { update } = entry
       if (update?.childSessionId) continue
       const kind = update?.sessionUpdate
-      // 独立命令占用原生历史位置，但没有用户输入、模型调用或可编辑消息。
+      // 分支以回复之后第一条独立消息为界。轮内自动压缩属于该轮，不截断其后的回复。
+      if (entry.before && (entry.kind === 'shell' || (!current && kind === 'auto_compact_started'))) {
+        const previous = turns.at(-1)
+        if (previous?.sent && !previous.fork?.baseHistoryBlobId) previous.fork = { baseHistoryBlobId: entry.before }
+      }
       if (entry.kind === 'shell') {
         if (current) current.ended = true
         current = undefined
-        // OpenCode 分支以紧随其后的消息为界，独立 Shell 也能提供该边界。
-        const previous = turns.at(-1)
-        if (entry.before && previous?.sent) previous.fork = { baseHistoryBlobId: entry.before }
         turns.push({ start: index, index: turns.length, content: [], ended: true })
-        continue
       }
       if (kind === 'cursor_update') {
         if (update.cursorId && update.anchor) applyCursor(update, current)
@@ -164,6 +165,8 @@ export function createAcpTurnIndex() {
         if (entry.rejected) current.rejected = true
         current = undefined
       }
+      const headTurnId = entry.headTurnId ?? update?.headTurnId
+      if (headTurnId && turns.length) turns.at(-1).headTurnId = headTurnId
     }
 
     for (let index = first; index < turns.length; index++) {

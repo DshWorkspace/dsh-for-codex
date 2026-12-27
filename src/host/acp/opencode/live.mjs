@@ -8,17 +8,19 @@ import { openCodeOptions } from './options.mjs'
 import { openCodeInteractions } from './interactions.mjs'
 
 /** 订阅先于读取。按同一原生 ID 补齐快照期间的事件，活跃输出直接写入既有增量流。 */
-export function attachOpenCode(record, client, parent) {
+export function attachOpenCode(record, client, parent, fileLink) {
   const { sessionId: sessionID, cwd } = record.info
   const transport = record.transport
   const lifetime = new AbortController()
   const signal = AbortSignal.any([parent, lifetime.signal])
   const live = { cwd, signal, open, start, receive, send, cancel, configure, changeQueue, compact, status,
+    // 暂停没有单独的原生标记。重连也以未启动执行的 inbox 为准。
+    get queuePaused() { return !record.running && live.queue.length > 0 },
     close: () => lifetime.abort(), queue: [], interactions: [], tasks: [] }
   const requested = new Set()
   const info = () => openCodeInfo(client, record.info, signal)
   const inbox = () => client.session.inbox.list({ sessionID }, { signal })
-  const interactions = () => openCodeInteractions(client, sessionID, signal, () => refresh('interactions'))
+  const interactions = () => openCodeInteractions(client, sessionID, signal, () => refresh('interactions'), !!record.info.parentId)
   let options, project, initial, refreshing
   let pending = []
 
@@ -27,7 +29,7 @@ export function attachOpenCode(record, client, parent) {
     const [log, active, items, requests, settings] = await Promise.all([
       readOpenCodeHistory(client, sessionID, signal, record.nativeInputs, log => {
         if (!signal.aborted) record.nativePreview(log)
-      }),
+      }, fileLink),
       client.session.active({ signal }), inbox(), interactions(), openCodeOptions(client, session, signal),
     ])
     signal.throwIfAborted()
@@ -35,8 +37,8 @@ export function attachOpenCode(record, client, parent) {
     live.forkedFromId = session.fork?.sessionID
     options = settings
     live.interactions = requests
-    live.queue = openCodeQueue(items, record.nativeInputs)
-    project = createOpenCodeEvents(record, log, items)
+    live.queue = openCodeQueue(items, record.nativeInputs, fileLink)
+    project = createOpenCodeEvents(record, log, items, fileLink)
     return { live, log, configOptions: settings.configOptions, availableCommands: settings.availableCommands }
   }
 
@@ -64,7 +66,7 @@ export function attachOpenCode(record, client, parent) {
           if (history) pending = []
           const session = history || work.has('options') || work.has('info') ? await info() : undefined
           const [log, active, items, requests, settings] = await Promise.all([
-            history && readOpenCodeHistory(client, sessionID, signal, record.nativeInputs),
+            history && readOpenCodeHistory(client, sessionID, signal, record.nativeInputs, undefined, fileLink),
             session && client.session.active({ signal }),
             (history || work.has('queue')) && inbox(),
             work.has('interactions') && interactions(),
@@ -72,7 +74,7 @@ export function attachOpenCode(record, client, parent) {
           ])
           if (signal.aborted) return
           if (items) {
-            live.queue = openCodeQueue(items, record.nativeInputs)
+            live.queue = openCodeQueue(items, record.nativeInputs, fileLink)
             if (live.pending && live.queue.some(item => item.requestId === live.pending.requestId)) live.pending = undefined
           }
           if (requests) live.interactions = requests
@@ -81,7 +83,7 @@ export function attachOpenCode(record, client, parent) {
             record.applyOptions(transport, settings)
           }
           if (history) {
-            project = createOpenCodeEvents(record, log, items)
+            project = createOpenCodeEvents(record, log, items, fileLink)
             record.applyHistory(transport, log, openCodeRow(session, active))
             drain()
           } else if (session) record.updateInfo(openCodeRow(session, active))
@@ -126,24 +128,43 @@ export function attachOpenCode(record, client, parent) {
   }
 
   async function send(entry, steer) {
-    const session = await info()
+    // 另一端可能已停止执行并留有待发项，发消息不能顺便恢复尚未同步到页面的队列。
+    const [session, waiting] = await Promise.all([info(), !record.running && inbox()])
     if (session.revert) throw new AcpHostError('请先在 OpenCode 中处理已暂存的回退。', 409)
     if (steer && !record.running) throw new AcpHostError('OpenCode 当前轮次已结束，插话未送达。', 409)
-    const result = await sendOpenCodeInput(client, record, entry, steer, options, signal)
-    // 交付事件可以早于 HTTP 回执。定时任务需要持续看到原消息，直到该条输入真正得到回复。
-    if (result?.type === 'user' && !live.queue.some(row => row.itemId === result.id)
+    const paused = !record.running && (waiting ? waiting.some(item => item.type === 'user') : live.queuePaused)
+    const result = await sendOpenCodeInput(client, record, entry, steer, options, signal, paused ? false : undefined)
+    // 交付或撤回都可以早于 HTTP 回执。已撤回的提交不再保留在 nativeInputs 中。
+    if (result?.type === 'user' && record.nativeInputs.has(entry.requestId) && !live.queue.some(row => row.itemId === result.id)
       && !record.snapshot.log.some(row => row.requestId === entry.requestId)) {
       live.pending = { id: result.id, requestId: entry.requestId }
     }
     void refresh('queue')
   }
 
+  // 插话只能针对运行中的会话。继续队列只能针对空闲会话的队首，逐次写入前重新核对。
+  async function changeDelivery(inboxID, running, from, to) {
+    const [items, active] = await Promise.all([inbox(), client.session.active({ signal })])
+    const target = running ? items.find(item => item.id === inboxID) : items[0]
+    if (target?.id !== inboxID || target.delivery !== from
+      || record.running !== running || Boolean(active[sessionID]) !== running) {
+      throw new AcpHostError('OpenCode 队列或运行状态已变化，请重新核对。', 409)
+    }
+    await client.session.inbox.update({ sessionID, inboxID, delivery: to }, { signal })
+  }
+
   async function changeQueue(inboxID, action) {
+    const resume = action?.kind === 'resume'
+    if (resume) inboxID ??= live.queue[0]?.itemId
     const current = live.queue.find(row => row.itemId === inboxID)
     if (!current) throw new AcpHostError('OpenCode 队列已变化，请重新核对。', 409)
     if (action?.kind === 'remove') await client.session.inbox.cancel({ sessionID, inboxID }, { signal })
-    else if (action?.kind === 'steer') await client.session.inbox.update({ sessionID, inboxID, delivery: 'steer' }, { signal })
-    else throw new AcpHostError('OpenCode 不支持此队列操作。', 409)
+    else if (resume || action?.kind === 'steer') {
+      // 2.6.7 没有独立的 resume RPC。空闲时将队首转为 steer 可唤醒原队列。
+      // 已是插话的队首需先改回 queue。始终操作原 ID，不撤回、重发或中断其他端的执行。
+      if (resume && current.delivery === 'steer') await changeDelivery(inboxID, false, 'steer', 'queue')
+      await changeDelivery(inboxID, !resume, 'queue', 'steer')
+    } else throw new AcpHostError('OpenCode 不支持此队列操作。', 409)
     await refresh('queue')
   }
 
@@ -158,6 +179,7 @@ export function attachOpenCode(record, client, parent) {
   }
 
   function compact() {
+    if (live.queuePaused) throw new AcpHostError('请先继续或清空暂停的 OpenCode 队列。', 409)
     return client.session.compact({ sessionID }, { signal })
   }
 
