@@ -29,21 +29,14 @@ test('单文件 agy-hub 只在成功启动局域网入口后更新本端口的�
     console.log('http://localhost:' + port + '/#private-upstream')
     setInterval(() => {}, 1000)
   `, { mode: 0o700 })
-  // 在独立 HOME 中模拟 Telegram Link 的两个导出模块，所有请求只交给测试进程。
+  // 只提供双参数入口，Hub 不再读取配置或导入 Telegram 客户端。
   await writeFile(join(plugin, 'lib/index.js'), `
-    export async function loadSettings() {
-      const chatId = process.env.MODE === 'missing' ? undefined : process.env.MODE === 'group' ? -123 : 123
-      return { botToken: 'private-bot', proxy: 'local-proxy', chatId }
-    }
-    export async function updateStartupMessage(service, url, request) {
-      console.log(JSON.stringify({ service, url, ...request }))
-      if (process.env.MODE === 'error') throw new Error(request.token + request.params.text)
+    export async function notifyStartupLink(...args) {
+      console.log(JSON.stringify(args))
+      if (process.env.MODE === 'error') throw new Error('private-bot ' + args[1])
       if (process.env.MODE === 'hang') await new Promise(() => setInterval(() => {}, 1000))
-      return process.env.MODE !== 'incomplete'
+      if (process.env.MODE === 'warning') return 'Telegram Link 测试提示'
     }
-  `)
-  await writeFile(join(plugin, 'lib/telegram.js'), `
-    export function parseProxy(value) { return { host: value } }
   `)
   // 只给测试子进程模拟终端。记录线程退出后再断言，避免靠固定延时判断是否已通知。
   const preload = join(home, 'terminal.mjs')
@@ -90,28 +83,18 @@ test('单文件 agy-hub 只在成功启动局域网入口后更新本端口的�
     }
     assert.equal(started, ['failed', 'local', 'disabled'].includes(mode) ? 0 : 1)
     assert.doesNotMatch(warnings, /private-|_dsh\/agy\/start|http:/)
-    assert.equal(calls.length, ['ok', 'error', 'incomplete', 'hang'].includes(mode) ? 1 : 0)
+    const expected = ['ok', 'error', 'warning', 'hang'].includes(mode) ? [['agy-hub:' + port, links[1]]] : []
+    assert.deepEqual(calls.map(line => JSON.parse(line)), expected)
     if (mode === 'failed') {
       assert.equal(child.exitCode, 2)
       assert.equal(links.length, 0)
-    } else if (['missing', 'group', 'error', 'incomplete'].includes(mode)) assert.match(warnings, /Telegram Link/)
+    } else if (mode === 'legacy') assert.match(warnings, /请更新 dsh-telegram-link/)
+    else if (mode === 'warning') assert.match(warnings, /Telegram Link 测试提示/)
+    else if (mode === 'error') assert.match(warnings, /Telegram Link 更新失败/)
     else assert.equal(warnings, '')
     if (mode !== 'ok') return
-    const { token, service, url, params, proxy } = JSON.parse(calls[0])
-    assert.equal(token, 'private-bot')
-    assert.deepEqual(proxy, { host: 'local-proxy' })
-    assert.equal(service, 'agy-hub:' + port)
-    assert.equal(url, links[1])
-    assert.equal(params.chat_id, 123)
-    assert.equal(params.link_preview_options.is_disabled, true)
-    assert.match(params.text, /agy-hub/)
-    assert.doesNotMatch(params.text, /localhost|127\.0\.0\.1|private-/)
-    const [link] = params.entities
-    assert.equal(link.type, 'text_link')
-    assert.equal(params.text.slice(link.offset, link.offset + link.length), links[1])
-    assert.equal(link.url, links[1])
-    assert.ok(link.url.startsWith(origin + '/_dsh/agy/start#'))
-    return new URL(link.url).hash
+    assert.ok(links[1].startsWith(origin + '/_dsh/agy/start#'))
+    return new URL(links[1]).hash
   }
 
   await run('disabled')
@@ -119,5 +102,7 @@ test('单文件 agy-hub 只在成功启动局域网入口后更新本端口的�
   const first = await run('ok')
   assert.ok(first)
   assert.notEqual(await run('ok'), first)
-  for (const mode of ['failed', 'local', 'missing', 'group', 'incomplete', 'error', 'hang']) await run(mode)
+  for (const mode of ['failed', 'local', 'warning', 'error', 'hang']) await run(mode)
+  await writeFile(join(plugin, 'lib/index.js'), 'export function updateStartupMessage() { throw new Error("legacy") }')
+  await run('legacy')
 })

@@ -25,33 +25,15 @@ export function notifyTelegramLink(url, port, signal, warn) {
   }
 }
 
-// 不挂载 DSH 启动流程，也不轮询发现新收件人。消息 ID 及失效处理统一交给 Telegram Link。
+// 只传服务标识和本次启动链接。插件负责配置、消息格式和回执，返回可直接显示的提示。
 async function updateLink(plugin, url, port) {
-  const { loadSettings, updateStartupMessage } = await import(pathToFileURL(join(plugin, 'lib/index.js')).href)
-  if (!updateStartupMessage) {
-    parentPort.postMessage('请更新 dsh-telegram-link 插件以支持编辑启动消息。')
+  const { notifyStartupLink } = await import(pathToFileURL(join(plugin, 'lib/index.js')).href)
+  if (typeof notifyStartupLink !== 'function') {
+    parentPort.postMessage('请更新 dsh-telegram-link 插件以支持启动链接通知。')
     return
   }
-  const { botToken, chatId, proxy } = await loadSettings()
-  if (!botToken || !/^[1-9]\d*$/.test(String(chatId))) {
-    parentPort.postMessage('Telegram Link 缺少 Bot 凭据或固定私聊 ID，已跳过通知。')
-    return
-  }
-  const { parseProxy } = await import(pathToFileURL(join(plugin, 'lib/telegram.js')).href)
-  const heading = '🔗 agy-hub 已启动\n\n'
-  const confirmed = await updateStartupMessage('agy-hub:' + port, url, {
-    token: botToken, proxy: parseProxy(proxy),
-    params: {
-      chat_id: chatId,
-      text: heading + url + '\n\n仅在本次运行期间有效，请勿转发。',
-      // 显式指定完整点击目标，避免客户端猜测链接边界时截断 # 后的启动凭据。
-      entities: [{ type: 'text_link', offset: heading.length, length: url.length, url }],
-      link_preview_options: { is_disabled: true },
-    },
-  })
-  if (!confirmed) {
-    parentPort.postMessage('Telegram Link 未确认完整的局域网链接已送达，请检查目标私聊。')
-  }
+  const warning = await notifyStartupLink('agy-hub:' + port, url)
+  if (warning) parentPort.postMessage(warning)
 }
 
 if (import.meta.main && !isMainThread) await updateLink(workerData.plugin, workerData.url, workerData.port)
