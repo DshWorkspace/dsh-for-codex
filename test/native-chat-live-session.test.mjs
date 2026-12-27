@@ -2229,6 +2229,37 @@ test('轮内详情按原生顺序补齐摘要，保留已有消息身份', async
   assert.deepEqual(cursors, [null, 'next'])
 })
 
+test('轮内向前补页保持已读回复和后续轮次的上下文序号，早期轮次不与新记录重叠', async t => {
+  const source = mockTransport(t)
+  const { session, events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
+  const send = frame => source().onmessage({ data: JSON.stringify(frame) })
+  const view = session.projections.faceOf('contextTimeline')
+  const recent = { ...answer, id: 'recent', text: '较近的进度' }
+  const earlier = { ...answer, id: 'earlier', text: '较早的进度' }
+  const old = turn('old', 'completed', [{ ...ask, id: 'old-input' }, { ...answer, id: 'old-output' }])
+  const later = turn('later', 'completed', [{ ...ask, id: 'next-input' }, { ...answer, id: 'next-output' }])
+  const summary = { ...turn('long', 'completed', [ask, answer]), itemsView: 'summary', historyItemsBefore: answer.id }
+  await send({ type: 'snapshot', mode: 'live', historyMode: 'paginated', page: { data: [later, summary, old] } })
+  const usage = { uncachedInputTokens: 20, outputTokens: 5 }
+  await send({ type: 'rollout-facts', turnContexts: { long: { turn: 2 }, later: { turn: 3 } }, turnModelCalls: {
+    long: [earlier, recent, answer].map(({ id }, index) => ({ index, messageId: id, usage })),
+    later: [{ index: 0, messageId: 'next-output', usage }],
+  } })
+  const original = events.getSnapshot()
+  const initial = view.getSnapshot().requests.slice(-2).map(row => row.seq)
+  const seq = id => events.getSnapshot().entries.find(({ event }) => event.data.message?.id === id).event.seq
+  assert.deepEqual(initial, [seq('answer'), seq('next-output')])
+  globalThis.fetch = async url => Response.json(new URL(url).searchParams.has('cursor')
+    ? { data: [earlier, ask], nextCursor: null } : { data: [recent], nextCursor: 'previous' })
+  assert.equal(await session.loadHistoryDetails('long'), true)
+  const recentSeq = seq('recent')
+  assert.deepEqual(view.getSnapshot().requests.slice(-3).map(row => row.seq), [recentSeq, ...initial])
+  assert.equal(await session.loadHistoryDetails('long'), true)
+  assert.deepEqual(view.getSnapshot().requests.map(row => row.seq), [seq('earlier'), recentSeq, ...initial])
+  assert.deepEqual(events.getSnapshot().entries, projectCodexTurns([old, turn('long', 'completed', [ask, earlier, recent, answer]), later]))
+  assert.deepEqual(original.entries, projectCodexTurns([old, summary, later]))
+})
+
 test('轮内补读取消后可立即接管，定位与手动展开共享新请求，旧回执不能覆盖新内容', async t => {
   const source = mockTransport(t)
   const { session, events } = createCodexHistory({ effect: install => t.after(install()) }, { id: 'thread' })
@@ -2325,10 +2356,12 @@ test('进行中的长轮次从首屏锚点向前补齐，同时保留实时追�
   assert.equal((await requested.promise).searchParams.get('beforeItem'), recent.id)
   await emit({ type: 'change', turn: { id: 'long', status: 'completed' }, items: [answer] })
   assert.deepEqual(replies(), ['recent', 'answer'])
+  const liveEnd = history.events.getSnapshot().entries.at(-1).event
   page.resolve(Response.json({ data: [prior, ask], nextCursor: null }))
   await finished.promise
   assert.deepEqual(replies(), ['prior', 'recent', 'answer'])
-  assert.equal(history.events.getSnapshot().entries.at(-1).event.type, 'turn/end')
+  assert.equal(liveEnd.type, 'turn/end')
+  assert.equal(history.events.getSnapshot().entries.at(-1).event.seq, liveEnd.seq)
 })
 
 test('没有续读检查点的新快照会补齐同轮新增锚点之前的活动', { timeout: 1500 }, async t => {

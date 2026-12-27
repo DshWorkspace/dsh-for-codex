@@ -177,6 +177,28 @@ test('单独的压缩使用 DSH 平铺过程，展开轮次就能看到 compact�
   assert.equal(grouping('assistant-step'), 'collapsed')
 })
 
+test('历史回复补页后沿用同一行，原生节点仍按最新步号读取', async () => {
+  const Seat = memo(() => null)
+  const Flow = memo(props => createElement(Seat, { ...props, key: props.nodeKey }))
+  const { flow } = await fixture(Flow)
+  function seat(step, messageId, groupPart, status = 'closed') {
+    const nodeKey = `assistant-step:1:${step}`
+    const node = { kind: 'assistant-step', location: { turn: { start: { data: { codexTurnId: 'long' } }, status } },
+      data: { finalNode: { messageId } } }
+    const nodeStore = { get: key => key === nodeKey ? node : undefined }
+    const wrapper = flow({ nodeKey, nodeStore, groupPart }).props.children[0]
+    return wrapper.type.type(wrapper.props)
+  }
+  const before = seat(1, 'answer')
+  const after = seat(5, 'answer')
+  assert.equal(before.key, after.key)
+  assert.notEqual(before.props.nodeKey, after.props.nodeKey)
+  assert.notEqual(before.key, seat(1, 'earlier').key)
+  assert.notEqual(seat(2, 'split', 'reasoning').key, seat(2, 'split', 'response').key)
+  assert.equal(seat(5, 'answer', undefined, 'open').key, after.key)
+  assert.equal(seat(5, undefined, undefined, 'open').key, 'assistant-step:1:5')
+})
+
 test('已折叠的历史过程延迟挂载工具，展开、平铺和运行中的过程保留全部内容', async () => {
   const members = ['command', 'question', 'reasoning'].map(key => ({ key }))
   const Header = ({ open }) => createElement('button', { 'aria-expanded': open }, '过程')

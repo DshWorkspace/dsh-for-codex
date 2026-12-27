@@ -71,8 +71,17 @@ const HistoryProcess = memo(function HistoryProcess({ render, ...props }) {
 /** 沿用 DSH 的 memo 聊天流与分组，其他来源和未识别的插槽实现原样渲染。 */
 const HistoryFlow = memo(function HistoryFlow({ render, ...props }) {
   return adaptChildren(render(props), element => {
+    // 补齐早期消息会重排 DSH 步号。只让 React 按原生消息复用已落定的回复，
+    // nodeKey 仍指向当前步骤，避免重挂正文时丢失链接焦点和右键菜单。
+    const { nodeKey, nodeStore, groupPart } = element.props
+    const node = nodeKey && nodeStore?.get(nodeKey)
+    if (node?.kind === 'assistant-step') {
+      const turnId = node.location.turn?.start?.data.codexTurnId
+      const messageId = node.data.finalNode?.messageId
+      if (turnId && messageId) return cloneElement(element, { key: JSON.stringify(['codex', turnId, messageId, groupPart]) })
+    }
     const group = element.type?.type
-    if (typeof group !== 'function' || !element.props.groupKey || !element.props.nodeStore) return element
+    if (typeof group !== 'function' || !element.props.groupKey || !nodeStore) return element
     return <HistoryProcess key={element.key} render={group} {...element.props} />
   })
 })

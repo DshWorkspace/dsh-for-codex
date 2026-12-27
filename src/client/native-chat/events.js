@@ -410,9 +410,11 @@ export function projectTextDelta(previous, { itemId, delta }) {
 }
 
 /** 从首个变化的原生条目继续转换，给出应替换的事件后缀及其位置。 */
-export function projectCodexTurnUpdate(turn, { firstSeq, beforeTurn = newestHistoryBoundary, ...options }, firstChanged) {
+export function projectCodexTurnUpdate(turn, {
+  firstSeq, beforeSeq = newestHistoryBoundary, beforeTurn = newestHistoryBoundary, ...options
+}, firstChanged) {
   const { offset, events } = turnEvents(turn, beforeTurn - 1, options, firstChanged)
-  return { offset, entries: eventEntries(events, (firstSeq ?? newestHistoryBoundary - events.length) + offset) }
+  return { offset, entries: eventEntries(events, firstSeq == null ? beforeSeq - events.length : firstSeq + offset) }
 }
 
 /** 将按时间正序排列的 Codex 轮次投影为原版 DSH Conversation 的内存事件窗口。 */

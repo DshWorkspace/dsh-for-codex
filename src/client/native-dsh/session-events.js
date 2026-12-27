@@ -352,7 +352,8 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
         lifetime.throwIfAborted()
         rollbackAttachments = cacheAttachments(images, true)
       }
-      renderTurn(next, firstChanged)
+      const backfill = prefixIds !== undefined && state.getSnapshot().historyMode === 'paginated'
+      renderTurn(next, firstChanged, backfill)
       if (firstChanged < next.items.length || next.status !== 'inProgress') rollout.refreshModelCalls([next.id])
     } catch (error) {
       // 投影可能已推进轮次内的事件位置。撤回原生合并，让重放重新生成该轮事件。
@@ -383,17 +384,21 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     if (affected.length) publish()
   }
 
-  function renderTurn(next, firstChanged) {
+  function renderTurn(next, firstChanged, backfill = false) {
     const row = rowsById.get(next.id)
     const existing = row?.entries
     const tailRow = rows.at(-1)
     const tail = tailRow?.entries
+    // 轮内补页在已显示的尾部之前插入记录。与整轮前插一样，从原末尾倒排事件，
+    // 避免每批都改变最近回复及其上下文请求的 seq。实时追加仍从原起点续写。
+    const fromEnd = backfill && row !== undefined
     const options = tail && {
-      firstSeq: existing?.[0].event.seq ?? tail.at(-1).event.seq + 1,
+      firstSeq: fromEnd ? undefined : existing?.[0].event.seq ?? tail.at(-1).event.seq + 1,
+      beforeSeq: fromEnd ? existing.at(-1).event.seq + 1 : undefined,
       beforeTurn: existing ? existing[0].event.data.turn + 1 : tail[0].event.data.turn + 2,
     }
     const projection = projectionOptions({ ...options, previews: transcript.previewsFor(next.id) })
-    const { offset, entries } = projectCodexTurnUpdate(next, projection, firstChanged)
+    const { offset, entries } = projectCodexTurnUpdate(next, projection, fromEnd ? 0 : firstChanged)
     if (!row) {
       const added = { id: next.id, entries }
       rows.push(added)
@@ -407,7 +412,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     for (const [index, entry] of entries.entries()) {
       const current = existing[offset + index]
       if (!current) break
-      if (JSON.stringify(current) === JSON.stringify(entry)) entries[index] = current
+      if (current.event.seq === entry.event.seq && JSON.stringify(current) === JSON.stringify(entry)) entries[index] = current
       else changed = true
     }
     if (!changed && length === existing.length) return
@@ -422,14 +427,14 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     rebuildWindow = true
     existing.length = offset
     for (const entry of entries) existing.push(entry)
-    if (row === tailRow) return
-    const index = rows.indexOf(row)
-    const following = rows[index + 1]
-    if (!following) return
-    const overlap = row.entries.at(-1).event.seq - following.entries[0].event.seq + 1
+    // 相邻轮次重叠时只向插入方向腾出空间，旧快照仍保留原有序号。
+    if (row === (fromEnd ? rows[0] : tailRow)) return
+    const boundary = rows.indexOf(row) + (fromEnd ? 0 : 1)
+    const overlap = rows[boundary - 1].entries.at(-1).event.seq - rows[boundary].entries[0].event.seq + 1
     if (overlap <= 0) return
-    for (const later of rows.slice(index + 1)) {
-      later.entries = later.entries.map(entry => ({ ...entry, event: { ...entry.event, seq: entry.event.seq + overlap } }))
+    const shift = fromEnd ? -overlap : overlap
+    for (const adjacent of fromEnd ? rows.slice(0, boundary) : rows.slice(boundary)) {
+      adjacent.entries = adjacent.entries.map(entry => ({ ...entry, event: { ...entry.event, seq: entry.event.seq + shift } }))
     }
   }
 
