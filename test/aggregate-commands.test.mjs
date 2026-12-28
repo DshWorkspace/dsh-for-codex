@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { build } from 'esbuild'
 import { patchedDshSource } from '../scripts/patched-dsh-source.mjs'
+import { createAggregateDraftPicker } from '../src/client/native-dsh/aggregate-draft-picker.js'
 
 const fixtures = {
   '@deepseek-ai/dsh-client-store': `export function createSnapshotStore(initial) {
@@ -30,6 +31,7 @@ const fixtures = {
 const { outputFiles } = await build({
   stdin: {
     contents: `export { Context } from '@deepseek-ai/cordis'
+      export { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
       export { CommandUiRuntime } from '@deepseek-ai/dsh-client-ui-commands/src/client/service.ts'
       export { installCommands } from './src/client/native-dsh/commands.jsx'
       export { installAcpControls } from './src/client/native-acp/controls.jsx'
@@ -46,7 +48,7 @@ const { outputFiles } = await build({
     builder.onLoad({ filter: /.*/, namespace: 'headless-ui' }, input => ({ contents: fixtures[input.path] }))
   } }],
 })
-const { Context, CommandUiRuntime, installCommands, installAcpControls, codexNativeSessionId } = await import(
+const { Context, CommandUiRuntime, installCommands, installAcpControls, codexNativeSessionId, createSnapshotStore } = await import(
   `data:text/javascript;base64,${Buffer.from(outputFiles[0].text + '\n//# sourceURL=aggregate-commands-fixture.mjs').toString('base64')}`)
 
 async function setup(t, agent) {
@@ -117,7 +119,10 @@ async function setup(t, agent) {
       register(options, component) { registrations.set(options.id ?? options.name, { ...options, component }); return () => {} },
     })
     ctx.plugin(CommandUiRuntime)
-    installCommands(ctx, codexNativeSessionId, true)
+    const picker = createAggregateDraftPicker([{ id: 'dsh' }, { id: 'codex' }], {
+      sessions, sessionIdentity: sessionId => ({ sourceId: sessionId === external ? 'codex' : 'dsh' }),
+    }, createSnapshotStore(undefined))
+    installCommands(ctx, codexNativeSessionId, picker)
     if (agent) {
       ctx.provide('uiSession', { provide() {}, registerPendingInteraction() {} })
       installAcpControls(ctx, id => id === agent.sessionId)
@@ -129,7 +134,7 @@ async function setup(t, agent) {
     startSession, consumed, commandUi: page.ctx.get('commandUi') }
 }
 
-test('Codex 的 /new 和 /clear 回车后只调用原生新建会话，保留其他来源的命令处理', async t => {
+test('聚合页的 /new 和 /clear 以当前 Codex 来源新建会话，保留其他来源的命令处理', async t => {
   const { slash, id, external, startSession, consumed, executeCalls, requestCalls } = await setup(t)
   const target = { sessionId: external }
   const rows = await slash.candidates(target, { query: '', position: 'leading', signal: t.signal })
@@ -141,7 +146,9 @@ test('Codex 的 /new 和 /clear 回车后只调用原生新建会话，保留其
     assert.equal(await enter({ sessionId: id }, '/' + name), undefined)
   }
   assert.deepEqual(consumed, [{ kind: 'bare-token', token: '/new' }, { kind: 'bare-token', token: '/clear' }])
-  assert.deepEqual(startSession.mock.calls.map(call => call.arguments), [[], []])
+  assert.deepEqual(startSession.mock.calls.map(call => call.arguments), [
+    [undefined, { agentPreset: 'harness:codex' }], [undefined, { agentPreset: 'harness:codex' }],
+  ])
   assert.deepEqual([executeCalls, requestCalls], [[], []])
 })
 

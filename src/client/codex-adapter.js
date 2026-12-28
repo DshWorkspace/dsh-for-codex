@@ -128,7 +128,7 @@ export function createCodexAdapter(ctx, signal, standalone, aggregate, open) {
       installHistoryPreferences(ctx, signal)
       installComposerPredictions(ctx, signal, ownsSession, nativeThreadId)
       installThreadTitleSettings(ctx, signal, modelCatalog, loadModelCatalog)
-      installCommands(ctx, nativeThreadId, aggregate)
+      installCommands(ctx, nativeThreadId, draftPicker)
       installPlanDocuments(ctx, ownsSession)
       installModelCalls(ctx, ownsSession)
       installBackgroundTerminals(ctx, catalog.backgroundTerminals, nativeThreadId)

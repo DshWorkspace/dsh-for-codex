@@ -143,7 +143,8 @@ export async function openRenameMenu(scope, sessionId) {
 }
 
 /** 给 DSH 原生命令菜单贡献 Codex 命令，按触发命令时的会话 ID 执行。 */
-export function installCommands(ctx, nativeThreadId = id => id, aggregate = false) {
+export function installCommands(ctx, nativeThreadId = id => id, draftPicker) {
+  const aggregate = Boolean(draftPicker)
   ctx.effect(() => ctx.locale.register(locale, commandLabels))
   const t = ctx.locale.bind(locale)
   installGoalBar(ctx, t, nativeThreadId)
@@ -174,8 +175,14 @@ export function installCommands(ctx, nativeThreadId = id => id, aggregate = fals
       const state = sessions.binding(sessionId)?.session.getSnapshot()
       return Boolean(state && !commandUnavailable(state))
     }
-    // 两个入口与侧栏共用创建权限和导航，由 DSH 选择工作区并处理已有草稿。
-    const newSession = { icon: IconNewChatOutlineRegular, access: 'session/create', run: () => scope.uiWorkspace.startSession() }
+    const newSession = {
+      icon: IconNewChatOutlineRegular, access: 'session/create',
+      run({ sessionId }) {
+        // 聚合工作区可能已有其他来源的草稿，和侧栏一样在原生导航选择草稿前指定来源。
+        if (draftPicker) draftPicker.start(scope.uiWorkspace, draftPicker.sourceForSession(sessionId).id)
+        else scope.uiWorkspace.startSession()
+      },
+    }
     const commands = [
       { name: 'new', ...newSession },
       { name: 'clear', ...newSession },

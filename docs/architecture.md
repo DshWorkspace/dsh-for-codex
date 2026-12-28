@@ -562,7 +562,7 @@ MCP 服务查询、OAuth 登录和插件 App 状态查询共用设置面板的�
 
 ### 命令执行与状态投影
 
-Codex 会话在 DSH 命令菜单提供 `/new`、`/clear`、`/status`、`/goal`、`/ps`、`/rename`、`/compact`、`/review`、`/plan` 和 `/export`。`/new` 和 `/clear` 共用侧栏的 `session/create` 权限和 `uiWorkspace.startSession()` 操作。状态读取 `thread/read`，后台终端读取 `thread/backgroundTerminals/list`，改名复用原生会话弹窗。
+Codex 会话在 DSH 命令菜单提供 `/new`、`/clear`、`/status`、`/goal`、`/ps`、`/rename`、`/compact`、`/review`、`/plan` 和 `/export`。`/new` 和 `/clear` 共用侧栏的 `session/create` 权限和 `uiWorkspace.startSession()` 操作。聚合页由侧栏的来源选择器按发起命令的会话传入 `agentPreset`，避免复用同一工作区中其他来源的草稿。状态读取 `thread/read`，后台终端读取 `thread/backgroundTerminals/list`，改名复用原生会话弹窗。
 
 命令提交复用按线程串行的同源流程。`/compact` 和 `/review` 在原生空闲线程上开启轮次，历史投影复用 DSH 压缩行和 Markdown。冷恢复前读取原生待发队列，发现待发项则交由用户处理。`/plan` 直接切换协作模式，沿用 `collaborationMode/list` 和 `thread/settings/update`。输入栏标签跟随原生设置通知和已落盘的检查点。
 
