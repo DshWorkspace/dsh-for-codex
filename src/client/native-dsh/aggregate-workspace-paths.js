@@ -7,6 +7,31 @@ import { readWorkspaceCache, writeWorkspaceCache, workspaceCacheKey } from './wo
 const freshMs = 60_000
 const absolute = path => typeof path === 'string' && isAbsoluteWorkspacePath(path)
 
+/** 外部项目没有可写的 DSH 环境。原生编辑器用行路径显示只读主目录，仍可单独改名。 */
+export function externalWorkspaceDirectories() {
+  const unavailableDirectories = createSnapshotStore(new Set())
+  return {
+    environments: createSnapshotStore([]),
+    unavailableDirectories,
+    async updateEnvironment() {
+      throw new Error('外部工作区没有可编辑的 DSH 环境。')
+    },
+    async checkResources(resources) {
+      const paths = [...new Set(resources.map(resource => resource.path).filter(absolute))]
+      const checked = await readWorkspacePathIdentities(paths).catch(() => undefined)
+      if (!checked) return false
+      const previous = unavailableDirectories.getSnapshot()
+      const next = new Set(previous)
+      for (const path of paths) {
+        if (checked[path] === null) next.add(path)
+        else if (absolute(checked[path])) next.delete(path)
+      }
+      if (paths.some(path => next.has(path) !== previous.has(path))) unavailableDirectories.set(next)
+      return true
+    },
+  }
+}
+
 function storedPaths(key) {
   return Object.fromEntries(Object.entries(readWorkspaceCache(key) ?? {})
     .filter(([path, row]) => absolute(path) && absolute(row?.path) && Number.isFinite(row.checkedAt)))

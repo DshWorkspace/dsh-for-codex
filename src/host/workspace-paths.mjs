@@ -9,6 +9,12 @@ export async function isWorkspaceDirectory(cwd) {
   return isAbsolute(cwd) && (await stat(cwd).catch(() => null))?.isDirectory() === true
 }
 
+/** 旧协议只有 workspaceRoot。新协议不可把执行主机的同名路径当成本机目录。 */
+export function localWorkspaceRoot(scope) {
+  if (!scope?.roots) return scope?.workspaceRoot
+  if (scope.roots.length === 1 && scope.roots[0].host.kind === 'local') return scope.roots[0].rootDir
+}
+
 /** 文件预览、候选与终端共用已确认的 ACP 会话目录，未知身份不退回其他来源。 */
 export async function resolveAcpFileScope(sessionId, runtime) {
   const identity = acpScopeIdentity(sessionId)
@@ -21,7 +27,11 @@ export async function resolveAcpFileScope(sessionId, runtime) {
 export async function resolveWorkspaceFileScope(id, readWorkspace) {
   const separator = id.indexOf(':')
   const sessionId = separator < 0 ? id : id.slice(0, separator)
-  if (!isLocalSessionId(sessionId)) return { sessionId: id, workspaceRoot: await readWorkspace(id) }
+  if (!isLocalSessionId(sessionId)) {
+    const workspaceRoot = await readWorkspace(id)
+    if (workspaceRoot && isAbsolute(workspaceRoot)) return { sessionId: id, workspaceRoot }
+    return
+  }
   const cwd = separator < 0 ? '' : id.slice(separator + 1)
   if (await isWorkspaceDirectory(cwd)) return { sessionId, workspaceRoot: cwd }
 }

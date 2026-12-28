@@ -24,6 +24,19 @@ export function installWorkspaceMembership(ctx, native, owns = () => true) {
   ctx.inject(['uiWorkspace', 'sessions', 'workspaces', 'conversation'], scope => {
     const { sessions, workspaces } = native ?? scope
     const { conversation, uiWorkspace } = scope
+    if (native) adaptSlot(scope, 'shell.overlay', entry => entry.options?.id === 'workspace.edit-project', (inject, component) => ({
+      component,
+      inject(...args) {
+        const props = inject(...args)
+        return { ...props, async saveProject(project, change) {
+          await props.saveProject(project, change)
+          // 原生保存按旧行 ID 校正空白会话。主目录或根数量变化会重建聚合行，环境身份保持不变。
+          if (!change.resources || !project.defaultEnvironmentId) return
+          const current = scope.workspaces.list.getSnapshot().items.find(row => row.defaultEnvironmentId === project.defaultEnvironmentId)
+          if (current && current.workspaceId !== project.workspaceId) uiWorkspace.realignBlank(current.workspaceId)
+        } }
+      },
+    }))
     function eligible(id) {
       if (!owns(id)) return false
       const row = sessions.list.getSnapshot().byId[id]

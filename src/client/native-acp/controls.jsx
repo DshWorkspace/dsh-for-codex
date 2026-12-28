@@ -117,7 +117,7 @@ function ResumeQueue({ session, t }) {
   async function resume() {
     setPending(true)
     setError('')
-    const result = await session.updateQueue(null, { kind: 'resume' })
+    const result = await session.resumeQueue()
     if (!result.ok) setError(result.error.message)
     setPending(false)
   }
@@ -127,13 +127,13 @@ function ResumeQueue({ session, t }) {
   </>
 }
 
-function ConfigControls({ acpSourceSession: session, t, useSession }) {
+function ConfigControls({ acpSourceSession: session, nativeResume, t, useSession }) {
   const directory = session.acpConfigOptions
   const options = useSyncExternalStore(directory.subscribe, directory.getSnapshot)
   const paused = useSession(state => state.queuePaused && !state.subagent)
   const group = acpModelGroup(options)
   return <>
-    {paused && <ResumeQueue session={session} t={t} />}
+    {paused && !nativeResume && <ResumeQueue session={session} t={t} />}
     {options.filter(option => !option.permissionAgent && option.id !== group?.configId && option.id !== group?.effortId
       && (option.type === 'boolean' || option.type === 'select'))
       .map(option => <ConfigOption key={option.id} {...{ option, session, t }} />)}
@@ -186,7 +186,8 @@ export function installAcpControls(ctx, ownsSession) {
       select: ({ pendingInteraction }) => pendingInteraction?.acpPermission ? pendingInteraction : null,
     }, props => props.acpSourceSession ? <PermissionComposer {...props} /> : null))
     scope.slots.inject(configSlot, () => scope.slots.register({
-      name: configSlot, id: 'acp-options', locale, order: 60, inject: sessionProps,
+      name: configSlot, id: 'acp-options', locale, order: 60,
+      inject: id => ({ ...sessionProps(id), nativeResume: typeof scope.get('conversation')?.resumeQueue === 'function' }),
     }, props => props.acpSourceSession ? <ConfigControls {...props} /> : null))
 
     installAcpPermissionPicker(scope, ownsSession)

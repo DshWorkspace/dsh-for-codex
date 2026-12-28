@@ -7,6 +7,7 @@ import { replaceMethod } from '../native-dsh/replace-method.js'
 import { installArchiveView } from '../native-dsh/archive-view.jsx'
 import { renderArchiveOrder } from '../native-dsh/archive-order.js'
 import { renderArchiveSearch } from '../native-dsh/archive-search.js'
+import { searchSidebar } from '../native-dsh/session-search.js'
 import { installMessageEdit } from '../native-dsh/message-edit.jsx'
 import { installMessageSearch } from '../native-dsh/message-search.jsx'
 import { installTurnFork } from '../native-dsh/turn-fork.jsx'
@@ -105,11 +106,7 @@ export function installAcpCatalog(ctx, combined, agents, standalone = false) {
   installMessageSearch(ctx, noThread)
   installTurnFork(ctx)
   installTurnRevert(ctx, noThread)
-  const search = async (query, signal, archivedFilter) => {
-    const result = await combined.sessions.search(query, signal, { archivedFilter })
-    if (!result.ok) throw new Error(result.error.message)
-    return result.value
-  }
+  const search = (query, signal, archivedFilter) => searchSidebar(combined.sessions, query, signal, { archivedFilter })
   adaptSlot(ctx, 'sidebar.workspaces', item => item.locale === 'workspace', (inject, Native) => ({
     inject,
     component: props => renderArchiveOrder(renderArchiveSearch(Native, props, search)),

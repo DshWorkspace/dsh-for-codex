@@ -112,3 +112,23 @@ test('Host 为草稿按工作目录读取启用的技能，不启动或读取会
   assert.equal((await get('relative/path')).status, 400)
   assert.deepEqual(calls, [['skills/list', { cwds: [directory] }]])
 })
+
+test('聚合页的原生技能目录只预热 DSH，会话来自 Codex 或 ACP 时不请求原生权限', async t => {
+  const { installCodexSkills } = await import('../src/client/native-dsh/skills.js')
+  const calls = []
+  const list = async ({ sessionId }) => { calls.push(sessionId); return { ok: true, value: { skills: ['native'] } } }
+  const skills = { list }
+  let restore
+  installCodexSkills({ inject(keys, install) {
+    if (!keys.includes('remote.skills')) return
+    install({ get: () => skills, sessions: { acpSession: id => id.startsWith('agent:') },
+      effect: apply => { restore = apply() } })
+  } }, true)
+  for (const id of ['codex:same', 'agent:same']) {
+    assert.deepEqual((await skills.list({ sessionId: id }, t.signal)).value.skills, [])
+  }
+  assert.deepEqual((await skills.list({ sessionId: 'same' }, t.signal)).value.skills, ['native'])
+  assert.deepEqual(calls, ['same'])
+  restore()
+  assert.strictEqual(skills.list, list)
+})

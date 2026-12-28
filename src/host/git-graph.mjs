@@ -1,7 +1,7 @@
 import { gitGraphDescriptors, gitGraphNamespace, gitGraphPackage } from '../shared/git-graph.js'
 import { acpScopeIdentity } from '../shared/acp-files.js'
 import { codexFileScopePrefix } from '../shared/dual-web-entry.js'
-import { isWorkspaceDirectory } from './workspace-paths.mjs'
+import { isWorkspaceDirectory, localWorkspaceRoot } from './workspace-paths.mjs'
 
 /** 复用已安装的 Git 服务，保留同一份仓库监听、写入互斥和操作校验。 */
 export async function installGitGraphHost(ctx) {
@@ -18,7 +18,7 @@ export async function installGitGraphHost(ctx) {
       }
       const external = sessionId.startsWith(codexFileScopePrefix) || acpScopeIdentity(sessionId)
       const files = external && await this.ctx.typert.lookups.get('workspaceFileScope')?.resolve(sessionId)
-      const cwd = files?.workspaceRoot
+      const cwd = localWorkspaceRoot(files)
       if (!cwd || !await isWorkspaceDirectory(cwd)) {
         throw new RemoteError('gitGraph/workspace-unavailable', '当前会话的 Git 工作目录不可用。', {})
       }

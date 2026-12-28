@@ -1527,7 +1527,8 @@ test('DSH 目录的模型使用官方拟标题提供方，沿用 Codex 标题历
   const initialName = '推进会话聚合计划'
   const nextName = '验收会话队列恢复'
   ctx.provide('sessions', {})
-  ctx.provide('agentDefaultModel', { currentSelection: () => ({ provider, model, reasoningEffort: 'low' }) })
+  const defaultModel = 'default-model'
+  ctx.provide('agentDefaultModel', { currentSelection: () => ({ provider, model: defaultModel, reasoningEffort: 'low' }) })
   const native = { register() { assert.fail('隔离的提供方不应注册到原生 DSH 标题服务') } }
   ctx.provide('sessionTitle', native)
   ctx.provide('llm', {
@@ -1551,7 +1552,7 @@ test('DSH 目录的模型使用官方拟标题提供方，沿用 Codex 标题历
   const title = await titleFixture(t, { dshTitles })
   const listed = await (await title.get('/api/codex/title-models')).json()
   assert.deepEqual(listed.groups, [{ id: provider, name: 'DeepSeek API', models: [{ id: model, name: 'DeepSeek Flash' }] }])
-  assert.deepEqual(listed.default, { provider, model })
+  assert.deepEqual(listed.default, { provider, model: defaultModel })
   assert.equal((await (await title.get('/api/codex/title-settings')).json()).useDshTitleService, false)
   const selection = { provider: 'custom', model: 'title-only-model', reasoningEffort: 'medium' }
   const settings = await postCodex(title.get, 'title-settings', { selection, useDshTitleService: true, follow: true, showHistory: true })
@@ -1579,7 +1580,8 @@ test('DSH 目录的模型使用官方拟标题提供方，沿用 Codex 标题历
   const payload = JSON.parse(requests[1].messages[0].content[0].text.split('\n').at(-1))
   assert.equal(payload.currentTitle, initialName)
   assert.deepEqual(payload.messages.map(({ text }) => text), ['推进 DSH 会话聚合的实现和验收工作', newTask])
-  assert.deepEqual(routes, [{ provider, model }, { provider, model }])
+  assert.deepEqual(routes, [{ provider, model: defaultModel }, { provider, model }])
+  assert.deepEqual(requests.map(request => request.model), [defaultModel, model])
   assert.deepEqual(requests.map(request => request.reasoningEffort), ['off', 'off'])
   assert.equal(title.inferenceCount(), 0)
   assert.equal(ctx.get('sessionTitle'), native)

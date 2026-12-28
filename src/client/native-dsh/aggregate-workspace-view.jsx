@@ -4,6 +4,7 @@ import { cloneElement, createElement, isValidElement, useCallback, useLayoutEffe
 import { toggleWorkspaceAgent, workspaceSessionFilter } from './aggregate-workspace-filter.js'
 import { preserveAbsentSessionOrder } from './aggregate-workspace-groups.js'
 import { adaptChildren } from './element-tree.js'
+import { searchSidebar } from './session-search.js'
 import { SourceMark } from './source-brand.jsx'
 
 const allAgents = 'aggregate/agents-all'
@@ -102,11 +103,9 @@ export function withWorkspaceFilters(Native, combined, sources, t, showExec) {
       const visible = useMemo(() => active ? { ...list, ids: list.ids.filter(includesSource) } : list, [list, active, includesSource])
       return select(visible)
     }, [props.useSessions, active, includesSource])
-    const searchSessions = useCallback(async (query, signal) => {
-      const result = await sessions.search(query, signal, combined ? { sourceIds, archivedFilter } : archivedFilter)
-      if (!result.ok) throw new Error(result.error.message)
-      return result.value
-    }, [sourceIds, archivedFilter, filter.showExec])
+    const searchSessions = useCallback((query, signal) =>
+      searchSidebar(sessions, query, signal, combined ? { sourceIds, archivedFilter } : archivedFilter),
+    [sourceIds, archivedFilter, filter.showExec])
     const browser = { ...props, searchSessions }
     return typeof Native === 'function'
       ? renderWorkspaceFilter(Native(browser), filter, sources, t, workspaceAgents, showExec, useSearchSessions)

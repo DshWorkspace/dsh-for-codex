@@ -10,7 +10,8 @@ export function createWorkspaceMembershipRoute(ctx) {
     const header = sessions.get(sessionId)?.header ?? (await sessionPersistence.stat(sessionId))?.header
     if (!header?.cwd || header.origin === 'subagent' || header.origin === 'side' || !await isWorkspaceDirectory(header.cwd)) return false
     if (workspaceRegistry.list().some(row => row.sessionIds.includes(sessionId))) return true
-    // 原生注册表按真实目录串行创建或复用，挂接时还会校验会话头，保留已有顺序。
+    // 允许多个项目共享主目录的宿主上，不能按注册顺序替用户决定归属。
+    if ((await workspaceRegistry.findByMainDirectory?.(header.cwd))?.length > 1) return false
     const workspace = await workspaceRegistry.create(header.cwd)
     await workspace.attachSession(sessionId)
     return true

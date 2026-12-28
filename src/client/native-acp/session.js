@@ -69,7 +69,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
   let plans = new Map()
   const address = acpSubagentAddress(info)
   const state = createSnapshotStore({
-    sessionId, blank, running: false, subagent: address ? { address } : null, removed: false, pendingSubmissions: [],
+    sessionId, cwd, blank, running: false, subagent: address ? { address } : null, removed: false, pendingSubmissions: [],
     ...(address && { canAcceptDirectInput: false }),
     openState: 'loading', openError: null, hasMore: false, historyWasPartial: false, loadingOlder: false,
     historyLoadStatus: 'idle', promptError: null, lastAgentError: null, promptAttempted: false, awaitingFirstTurn: false,
@@ -176,6 +176,7 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     publishInput(next => {
       // Grok 的原生接收回执可以早于首条消息回显。
       next.blank &&= snapshot.info.blank !== false && !entries.length
+      next.cwd = snapshot.info.cwd ?? cwd
       next.acpManagement = snapshot.acpManagement
       next.agyProgress = snapshot.agyProgress
       next.agyToolLabels = snapshot.agyToolLabels
@@ -282,6 +283,8 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
 
   const session = {
     sessionId, getSnapshot: state.getSnapshot, subscribe: state.subscribe,
+    workingDirectory: () => state.getSnapshot().cwd,
+    executionWorkingDirectory: () => state.getSnapshot().cwd,
     projections: { faceOf: key => projections.get(key) ?? absentProjection },
     planMarkdown: (_, id) => plans.get(id),
     readPlanMarkdown: async (_, id) => plans.get(id),
@@ -374,6 +377,9 @@ export function createAcpSession(ctx, ownerSignal, agentId, info, publish, open,
     async readAttachment({ attachmentId }) {
       const value = attachments.get(attachmentId)
       return value ? { ok: true, value: { attachment: value.attachment, data: value.data } } : unsupported()
+    },
+    resumeQueue() {
+      return session.updateQueue(null, { kind: 'resume' })
     },
     async updateQueue(itemId, change) {
       if (state.getSnapshot().acpCapabilities?.opencode) {

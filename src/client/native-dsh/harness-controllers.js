@@ -1,4 +1,5 @@
 import { combineSnapshots } from './combine-snapshots.js'
+import { searchSource, streamHarnessSearch } from './session-search.js'
 import { workspaceSidebarFilter } from './aggregate-workspace-filter.js'
 import { codexFileScopePrefix, standaloneExternalWorkspacePrefix } from '../../shared/dual-web-entry.js'
 import { aggregateDirectoryWorkspaceId, projectAggregateWorkspaceGroups } from './aggregate-workspace-groups.js'
@@ -85,6 +86,21 @@ function sameWorkspaceSummary(a, b) {
     && a.origin === b.origin && a.blank === b.blank && a.updatedAt === b.updatedAt)
 }
 
+// 环境流可早于工作区行更新主目录。创建和复用草稿也必须读同一份目录。
+function workspaceRows({ list, environments }) {
+  if (!environments) return list
+  return combineSnapshots([list, environments], ([snapshot, saved]) => {
+    if (!saved.length) return snapshot
+    const resources = new Map(saved.map(row => [row.environmentId, row.resources]))
+    const items = snapshot.items.map(row => {
+      const folders = resources.get(row.defaultEnvironmentId)
+      if (!folders?.length) return row
+      return { ...row, path: folders[0].path, ...(folders.length > 1 && { roots: folders.map(dir => dir.path) }) }
+    })
+    return { ...snapshot, items }
+  })
+}
+
 function projectWorkspace(workspace, sessionId, showWorkspaceId = sessionId) {
   if (workspace?.workspaceId === undefined) return workspace
   const workspaceId = showWorkspaceId(workspace.workspaceId)
@@ -130,6 +146,7 @@ export function createHarnessControllers(sources, restore, baseId,
   const rawBase = namespaceBase ? null : baseId
   const owners = new Map(sources.map(source => [source.id, { ...source,
     summaries: new WeakMap(),
+    workspaceRows: workspaceRows(source.workspaces),
     sessionId: id => harnessSessionId(source.id, id, rawBase),
     workspaceId: id => baseId === 'codex' && source.id !== baseId
       ? standaloneExternalWorkspacePrefix + harnessSessionId(source.id, id, rawBase) : harnessSessionId(source.id, id, rawBase),
@@ -199,7 +216,7 @@ export function createHarnessControllers(sources, restore, baseId,
     }
   })
 
-  const workspaceStores = all.map(source => source.workspaces.list)
+  const workspaceStores = all.map(source => source.workspaceRows)
   const sessionSummaries = all.map(({ sessions: { list } }) => {
     let summary
     let previous
@@ -265,7 +282,7 @@ export function createHarnessControllers(sources, restore, baseId,
   function workspaceFor(source, id, namedSession) {
     if (id === undefined || !source) return undefined
     const entry = workspaceProjection.getSnapshot().index.get(id)
-    const rows = source.workspaces.list.getSnapshot().items
+    const rows = source.workspaceRows.getSnapshot().items
     if (!entry) {
       const identity = legacyWorkspaceIdentity(id)
       return identity.sourceId === source.id ? rows.find(row => row.workspaceId === identity.nativeId) : undefined
@@ -319,6 +336,7 @@ export function createHarnessControllers(sources, restore, baseId,
     return source.workspaces[action](raw, ...parameters)
   }
 
+  const searchSources = ids => ids === undefined ? all : all.filter(source => ids.has(source.id))
   const sessions = {
     list: sessionList,
     acpSession(id) {
@@ -379,7 +397,8 @@ export function createHarnessControllers(sources, restore, baseId,
       const blank = reuseBlank(source, workspace, directory, namedOwner === source ? namedId : undefined, preset)
       const created = await source.sessions.create({
         ...(targetWorkspaceId !== undefined && { workspaceId: targetWorkspaceId }),
-        ...(source.kind === 'acp' && entry?.group.row.roots?.length > 1 && { additionalDirectories: entry.group.row.roots }),
+        ...(source.kind === 'acp' && entry?.group.primary.sourceId === 'codex' && entry.group.row.roots?.length > 1
+          && { additionalDirectories: entry.group.row.roots }),
         ...((cwd !== undefined || targetWorkspaceId === undefined) && directory !== undefined && { cwd: directory }),
         ...(blank !== undefined && { sessionId: blank }),
         ...(preset !== undefined && { agentPreset: preset }),
@@ -387,13 +406,15 @@ export function createHarnessControllers(sources, restore, baseId,
       return source.sessionId(created)
     },
     searchResultLimit: all.reduce((sum, source) => sum + source.sessions.searchResultLimit, 0),
+    searchStream(request, signal, sourceIds) {
+      return streamHarnessSearch(searchSources(sourceIds), sessionIdentity, request, signal)
+    },
     async search(query, signal, { sourceIds, archivedFilter } = {}) {
       signal?.throwIfAborted()
-      const candidates = sourceIds === undefined ? all : all.filter(source => sourceIds.has(source.id))
+      const candidates = searchSources(sourceIds)
       if (!candidates.length) return { ok: true, value: { items: [], hasMore: false } }
       const results = await Promise.allSettled(candidates.map(async source => {
-        const result = (source.id === 'codex' || source.kind === 'acp') && archivedFilter !== undefined
-          ? await source.sessions.search(query, signal, archivedFilter) : await source.sessions.search(query, signal)
+        const result = await searchSource(source, query, signal, archivedFilter)
         if (!result.ok) return result
         return { ok: true, value: { ...result.value, items: result.value.items.map(item => ({
           ...item, sessionId: source.sessionId(item.sessionId),
@@ -419,6 +440,12 @@ export function createHarnessControllers(sources, restore, baseId,
 
   const workspaces = {
     list: workspaceList,
+    ...(native.workspaces.environments && {
+      environments: native.workspaces.environments,
+      unavailableDirectories: native.workspaces.unavailableDirectories,
+      checkResources: resources => native.workspaces.checkResources(resources),
+      updateEnvironment: (id, resources) => native.workspaces.updateEnvironment(id, resources),
+    }),
     async initializeDefault(signal) {
       return visibleWorkspace(await native.workspaces.initializeDefault(signal), native)
     },

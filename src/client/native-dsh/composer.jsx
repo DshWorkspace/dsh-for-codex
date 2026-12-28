@@ -78,6 +78,7 @@ function ComposerBar({ Native, commandsLabel, unarchiveLabel, skillHint, goalDra
   const renderSendingSlot = (name, owner, ...args) =>
     renderSlot(name, name === attachmentsSlot ? { ...owner, attachments: [] } : owner, ...args)
   return <Native {...props} accessory={accessory} placeholder={placeholder} stop={canStop ? props.stop : undefined}
+    resumeQueue={archived ? undefined : props.resumeQueue}
     renderSlot={sending ? renderSendingSlot : renderSlot}
     t={(key, ...args) => {
       if (key === 'input.commands' && toggleCommandMenu) return commandsLabel
@@ -94,12 +95,13 @@ function composerUnavailable(state) {
     : openState === 'loading' ? 'loading' : openState !== 'open' ? 'unavailable' : undefined
 }
 
-function ContinueQueue({ useSession, useProjection, startQueue, t }) {
+function ContinueQueue({ useSession, useProjection, startQueue, nativeResume, t }) {
   const archived = useSession(state => state.archived)
   const ready = useSession(state => !composerUnavailable(state) && ['idle', 'notLoaded'].includes(state.live?.status?.type))
   const queued = useProjection('inbox', inbox => Boolean(inbox?.['next-turn']?.length))
   const [starting, setStarting] = useState(false)
-  if (!startQueue || !ready || !queued) return null
+  // 新输入栏可原生继续队列。归档时仍须明确告知同时取消归档。
+  if (!startQueue || !ready || !queued || (nativeResume && !archived)) return null
   return <Button size="sm" variant="outline" disabled={starting} onClick={async () => {
     setStarting(true)
     try {
@@ -174,7 +176,8 @@ export function installComposer(ctx, catalog, ownsSession = () => true) {
     adaptSubagentNotice(scope, t)
     scope.slots.inject(dock, () => scope.slots.register({
       name: dock, id: 'codex-continue-queue', order: 50, locale,
-      inject: sessionId => ({ startQueue: ownsSession(sessionId) ? scope.sessions.binding(sessionId)?.session.startQueue : undefined }),
+      inject: sessionId => ({ startQueue: ownsSession(sessionId) ? scope.sessions.binding(sessionId)?.session.startQueue : undefined,
+        nativeResume: typeof scope.get('conversation')?.resumeQueue === 'function' }),
     }, ContinueQueue))
   })
 

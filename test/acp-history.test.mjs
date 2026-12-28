@@ -1079,6 +1079,7 @@ test('AIR 目录分页、订阅与批量正文按原生工作目录解析，删�
   assert.equal(f.record.info.title, 'external')
   const found = await f.act('search', { query: 'needle', filter: 'only' })
   assert.equal(found.items[0].snippet, 'needle')
+  assert.deepEqual((await f.act('search', { query: 'needle', filter: 'only', seen: [sessionId] })).items, [])
   assert.equal((await f.act('unarchive')).session.archived, false)
   assert.equal((await f.act('rename', { title: 'changed' })).session.title, 'changed')
   watch.abort()

@@ -1,6 +1,6 @@
 import { isAbsolute } from 'node:path'
 import { json, requestSignal } from './json-route.mjs'
-import { isWorkspaceDirectory } from './workspace-paths.mjs'
+import { isWorkspaceDirectory, localWorkspaceRoot } from './workspace-paths.mjs'
 
 const maximumWorkspaces = 8
 const refreshInterval = 5_000
@@ -43,7 +43,7 @@ export function createFileReferenceRoute(readScope, createSearch, ownerSignal, s
       const signal = requestSignal(request, ownerSignal)
       try {
         // 原生会话继续按已有作用域查找。空草稿使用目录选择器提供的 Host 路径。
-        const root = threadId ? (await readScope(threadId))?.workspaceRoot
+        const root = threadId ? localWorkspaceRoot(await readScope(threadId))
           : await isWorkspaceDirectory(cwd) ? cwd : undefined
         signal.throwIfAborted()
         if (!isAbsolute(root ?? '')) {

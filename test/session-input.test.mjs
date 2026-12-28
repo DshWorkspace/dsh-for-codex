@@ -472,7 +472,7 @@ test('归档草稿的模型和权限随提交传递，遇到失败或空队列�
   assert.equal((await input.startQueue()).ok, true)
   assert.deepEqual(modelDraft.getSnapshot(), model)
   assert.equal(permissionDraft.getSnapshot(), profileId)
-  assert.equal((await input.startQueue()).ok, true)
+  assert.equal((await input.resumeQueue()).ok, true)
   assert.equal(modelDraft.getSnapshot(), undefined)
   assert.equal(permissionDraft.getSnapshot(), undefined)
   assert.deepEqual(projection.permission, confirmed)

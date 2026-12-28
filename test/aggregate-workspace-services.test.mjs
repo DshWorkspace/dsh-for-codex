@@ -41,6 +41,18 @@ test('共存文件查询保留 DSH 的原身份，Codex 草稿用自己的目录
   assert.equal(files.list, original)
 })
 
+test('新版文件协议按声明封装外部路径，保留原生执行主机及 Host 的越权检查', t => {
+  const files = { list: (...args) => args }
+  const typert = { remotes: { get: () => ({ parameters: [{}, { wire: 'location' }] }) } }
+  installCodexFileScope({ inject(_keys, apply) {
+    apply({ remote: { workspaceFiles: files }, sessions, typert, effect: install => t.after(install()) })
+  } }, true, true)
+  const location = { path: '/repo', hostId: 'ssh' }
+  assert.deepEqual(files.list(displayDraft, cwd, t.signal), [[displayDraft, cwd].join(':'), { path: cwd }, t.signal])
+  assert.deepEqual(files.list(sessionId, location, t.signal), [sessionId, location, t.signal])
+  assert.deepEqual(files.list(displayId, location, t.signal), [displayId, location, t.signal])
+})
+
 function terminalFixture(t, services = {}) {
   const mounted = Promise.withResolvers()
   const calls = []

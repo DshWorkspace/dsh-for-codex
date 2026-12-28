@@ -35,7 +35,7 @@ export async function installCodexHost(ctx, signal, profile, standalone, registe
       AbortSignal.any([operationSignal, signal]))
     return thread.cwd
   }
-  const readCodexFileScope = id => resolveWorkspaceFileScope(id, readWorkspace)
+  const readCodexFileScope = id => !id.startsWith(acpScopePrefix) && resolveWorkspaceFileScope(id, readWorkspace)
   if (standalone) {
     // 独立实例通过会话头适配原生文件服务。无法解析的草稿保持无作用域，避免退回默认目录。
     ctx.provide('sessions', { get: () => undefined })
@@ -77,17 +77,21 @@ export async function installCodexHost(ctx, signal, profile, standalone, registe
     excludedDirectories: DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES }
   ctx.inject(['workspaceFiles', 'typert'], scope => {
     const workspaceFileScope = scope.typert.lookups.get('workspaceFileScope')
-    const readFileScope = standalone
-      ? threadId => workspaceFileScope?.resolve(threadId)
-      : readCodexFileScope
-    if (!standalone && workspaceFileScope) {
-      // 来源标记只用于浏览器的 Codex 文件请求，原生 DSH 会话继续按自己的规则解析。
-      scope.typert.lookups.configure('workspaceFileScope', sessionId => {
-        if (sessionId.startsWith(acpScopePrefix)) return readAcpFileScope(sessionId)
-        if (!sessionId.startsWith(codexFileScopePrefix)) return workspaceFileScope.resolve(sessionId)
-        if (codexAvailable()) return readFileScope(sessionId.slice(codexFileScopePrefix.length))
+    const usesLocation = () => scope.typert.local.get('workspaceFiles/readBytes')?.parameters[1].wire === 'location'
+    // 外部会话只有一个经来源确认的本机目录。聚合项目的其他根和客户端的 hostId 都不授予权限。
+    async function readFileScope(id, read = readCodexFileScope) {
+      const files = await read(id)
+      if (!files) return
+      return usesLocation() ? { sessionId: files.sessionId, roots: [{ host: { kind: 'local' }, rootDir: files.workspaceRoot }] } : files
+    }
+    if (workspaceFileScope) {
+      scope.typert.lookups.configure('workspaceFileScope', id => {
+        if (id.startsWith(acpScopePrefix)) return readFileScope(id, readAcpFileScope)
+        if (standalone) return readFileScope(id)
+        if (!id.startsWith(codexFileScopePrefix)) return workspaceFileScope.resolve(id)
+        if (codexAvailable()) return readFileScope(id.slice(codexFileScopePrefix.length))
       })
-      scope.inject(['gitGraph'], installGitGraphHost)
+      if (!standalone) scope.inject(['gitGraph'], installGitGraphHost)
     }
     const search = cwd => new WorkspaceFileSearch(cwd, searchConfig)
     const references = createFileReferenceRoute(readFileScope, search, signal)
@@ -95,7 +99,7 @@ export async function installCodexHost(ctx, signal, profile, standalone, registe
     const preview = createVisualizeRoute(async (threadId, path, signal) => {
       const files = await readFileScope(threadId)
       if (!files) throw new Error('找不到 Visualize 引用的工作区。')
-      const { data } = await scope.workspaceFiles.readBytes(files, path, {
+      const { data } = await scope.workspaceFiles.readBytes(files, files.roots ? { path } : path, {
         range: { offset: 0, length: visualizeMaxBytes + 1 },
       }, signal)
       return data

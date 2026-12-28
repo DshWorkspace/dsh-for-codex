@@ -288,6 +288,17 @@ export function createSessionInput(ctx, threadId, history, modelDraft, permissio
     }
   }
 
+  function startQueue() {
+    const model = modelDraft.getSnapshot()
+    const profileId = permissionDraft?.getSnapshot()
+    const before = permissionSnapshot(profileId)
+    return control('queue', { operation: 'start', modelDraft: model, permissionDraft: profileId,
+      ...(session.getSnapshot().archived && { unarchive: true }) }, 'send', result => {
+      if (result?.queueEmpty) return
+      acceptSubmittedSettings(model, profileId, before, result)
+    })
+  }
+
   return {
     acceptSubmittedSettings,
     changePlanMode,
@@ -481,15 +492,7 @@ export function createSessionInput(ctx, threadId, history, modelDraft, permissio
         return failure(error)
       }
     },
-    startQueue() {
-      const model = modelDraft.getSnapshot()
-      const profileId = permissionDraft?.getSnapshot()
-      const before = permissionSnapshot(profileId)
-      return control('queue', { operation: 'start', modelDraft: model, permissionDraft: profileId,
-        ...(session.getSnapshot().archived && { unarchive: true }) }, 'send', result => {
-        if (result?.queueEmpty) return
-        acceptSubmittedSettings(model, profileId, before, result)
-      })
-    },
+    startQueue,
+    resumeQueue: startQueue,
   }
 }

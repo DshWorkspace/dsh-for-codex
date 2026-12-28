@@ -266,7 +266,7 @@ Linux 默认仅限本机访问。需要在可信局域网使用时，在用户�
 
 极简网页默认显示 Codex 和已启用的 ACP 来源。「Web 模式」菜单提供聚合、Codex 和每个已启用 ACP 的独立入口，选择后刷新会保留该标签页模式。极简网页提供 DSH 的插件管理和热更新、快捷键设置、选中文本引用、消息凭据遮罩及远程设备配对。「插件 → 添加插件」管理当前 DSH Profile，「设置 → Codex 插件」管理 Codex 插件。设备配对使用当前实例的访问地址和监听设置。
 
-需要 DSH 0.3.0-rc.2、pnpm 和 Node.js 24.22.3 或更新的 24.x，或 Node.js 26.13.1 及以上版本。运行时依赖已登录的 Codex 和本机共享 App Server，插件使用 App Server 0.177.1 验证。若共享服务尚未启动，可运行 `codex app-server daemon start`。
+需要 DSH 0.3.x（从 0.3.0-rc.2 起）或 0.4.x、pnpm 和 Node.js 24.22.3 或更新的 24.x，或 Node.js 26.13.1 及以上版本。运行时依赖已登录的 Codex 和本机共享 App Server，插件使用 App Server 0.177.1 验证。若共享服务尚未启动，可运行 `codex app-server daemon start`。
 
 选择带 `-min` 的包，把示例中的包路径换成实际的绝对路径。下面用 `codex` 作为 Profile 名称。DSH 会在安装时创建尚不存在的 Profile。
 

@@ -141,11 +141,13 @@ export function installProjectWorkspaces(ctx, catalog, aggregate = false, combin
     adaptSlot(ctx, sidebar, item => item.locale === 'workspace', (inject, Native) => {
       function CodexWorkspaceBrowser(props) {
         // DSH 将同一个翻译函数传给所有工作区行，切换会话时保持这个引用稳定。
-        const t = useCallback((key, ...args) => key === 'delete.desc'
+        const t = useCallback((key, ...args) => codexArchive && key === 'delete.desc'
           ? translate('remove', ...args) : props.t(key, ...args), [props.t])
-        return renderArchiveOrder(renderArchiveSearch(Native, { ...props, t }))
+        const view = renderArchiveSearch(Native, { ...props, t }, undefined,
+          id => !combined || combined.sessionIdentity(id).sourceId !== 'dsh')
+        return codexArchive ? renderArchiveOrder(view) : view
       }
-      const browser = withPreview(codexArchive ? CodexWorkspaceBrowser : Native)
+      const browser = withPreview(CodexWorkspaceBrowser)
       const filtered = withWorkspaceFilters(browser, combined, sources, translate, catalog.showExec)
       const WorkspaceBrowser = combined
         ? withWorkspaceSourceMenu(withAggregateWorkspaceView(filtered, combined), draftPicker)

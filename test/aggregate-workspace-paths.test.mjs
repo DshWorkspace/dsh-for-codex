@@ -22,7 +22,7 @@ async function fixture(t) {
       builder.onResolve({ filter: /^@deepseek-ai\/dsh-client-store$/ }, () => ({ path: storeModule, external: true }))
     } }],
   })
-  const { createAggregateWorkspacePaths } = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].text).toString('base64'))
+  const { createAggregateWorkspacePaths, externalWorkspaceDirectories } = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].text).toString('base64'))
   const { createSnapshotStore } = await import(storeModule)
   const workspace = (...paths) => ({ items: paths.map(path => ({ path })) })
   const original = { document: globalThis.document, window: globalThis.window }
@@ -47,8 +47,28 @@ async function fixture(t) {
     const paths = createAggregateWorkspacePaths(lifetime.signal, stores, 'fixture')
     return { paths, lifetime }
   }
-  return { workspace, createSnapshotStore, requests, open }
+  return { workspace, createSnapshotStore, requests, open, externalWorkspaceDirectories }
 }
+
+test('外部项目只读主目录，目录重新可用时解除提示，检查失败时沿用原状态', async t => {
+  const { requests, externalWorkspaceDirectories } = await fixture(t)
+  const controller = externalWorkspaceDirectories()
+  const folders = [{ kind: 'dir', path: '/repo' }]
+  assert.deepEqual(controller.environments.getSnapshot(), [])
+  await assert.rejects(controller.updateEnvironment('native', folders))
+  const check = async response => {
+    const task = controller.checkResources(folders)
+    requests.at(-1).resolve(response)
+    return task
+  }
+  assert.equal(await check(Response.json({ paths: { '/repo': null } })), true)
+  const missing = controller.unavailableDirectories.getSnapshot()
+  assert.ok(missing.has('/repo'))
+  assert.equal(await check(new Response(null, { status: 503 })), false)
+  assert.strictEqual(controller.unavailableDirectories.getSnapshot(), missing)
+  assert.equal(await check(Response.json({ paths: { '/repo': '/real' } })), true)
+  assert.equal(controller.unavailableDirectories.getSnapshot().size, 0)
+})
 
 test('目录变化取消旧的 Host 核对，保留已确认的别名', async t => {
   const { workspace, createSnapshotStore, requests, open } = await fixture(t)

@@ -122,7 +122,7 @@ export function projectAggregateWorkspaceGroups(sources, workspaceSnapshots, ses
       const identity = Object.hasOwn(confirmedPaths, path) ? confirmedPaths[path] : undefined
       const canonicalPath = identity ?? path
       // 多根项目的首根仅用于显示，整个项目不能用这一个路径标识。
-      const directoryId = codexProject && row.roots?.length > 1 ? undefined : aggregateDirectoryWorkspaceId(canonicalPath)
+      const directoryId = row.roots?.length > 1 ? undefined : aggregateDirectoryWorkspaceId(canonicalPath)
       const member = { sourceId: source.id, nativeId, displayId: source.workspaceId(nativeId), path, registered,
         ...(implicit && { implicit: true }) }
       const sessions = [...new Set(row.sessionIds)].map(id => {

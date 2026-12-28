@@ -42,15 +42,24 @@ function alignHistoryAnchor(scope, column, { anchorKey, anchorTop }, row) {
   if (Math.abs(delta) > 0.5) scroller.scrollTop += delta
 }
 
-/** ChatView 先恢复缓存会话，外层宽度控件随后才应用实际列宽。等本次同步布局完成后校正一次。 */
+/** ChatView 先恢复缓存会话，正文和右栏随后应用列宽。只跟随本次恢复带来的布局过渡。 */
 export function restoreHistoryPosition(scope, chatScroll, signal) {
   const position = chatScroll.read()
   if (!position) return
+  let interrupted = false
   queueMicrotask(() => {
     if (signal.aborted || chatScroll.read() !== position) return
     const column = historyColumn(scope)
-    if (column) alignHistoryAnchor(scope, column, position)
+    if (!column) return
+    function align() {
+      if (interrupted || signal.aborted || !column.isConnected) return
+      // 过渡期间 DSH 会采样中间宽度下的滚动位置。始终按起始锚点补偿，直到原生布局撤掉动画标记。
+      alignHistoryAnchor(scope, column, position)
+      if (column.closest('[data-animating]')) requestAnimationFrame(align)
+    }
+    align()
   })
+  return () => { interrupted = true }
 }
 
 /** 记录这一批发布前的原生聊天位置，在同一次布局中补偿旧内容的位移。 */
@@ -78,9 +87,9 @@ export function useHistoryViewport(session, chatScroll) {
   useLayoutEffect(() => {
     if (!session) return
     const listeners = new AbortController()
-    restoreHistoryPosition(scope.current, chatScroll, listeners.signal)
+    const stopRestore = restoreHistoryPosition(scope.current, chatScroll, listeners.signal)
     let busyUntil = 0
-    const input = () => { busyUntil = performance.now() + 150 }
+    const input = () => { stopRestore?.(); busyUntil = performance.now() + 150 }
     // 输入栏和侧栏不在聊天列内。只观察实际用户输入，避免自动滚动和锚点补偿反复延后补页。
     for (const type of ['keydown', 'input', 'wheel', 'touchmove', 'pointerdown']) {
       window.addEventListener(type, input, { capture: true, passive: true, signal: listeners.signal })

@@ -3,12 +3,14 @@ import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import { observe, projectCatalog, remoteFailure } from './catalog.js'
 import { combineSnapshots } from './combine-snapshots.js'
 import { workspaceSidebarFilter } from './aggregate-workspace-filter.js'
+import { externalWorkspaceDirectories } from './aggregate-workspace-paths.js'
 import { createCodexHistory } from './session-events.js'
 import { createSessionInput } from './session-input.js'
 import { subagentAddress } from './subagents.js'
 import { directoryTitle, writeConversationAction, writeThreadAction } from '../api.js'
 import { workspaceProjectId } from '../workspaces.js'
 import { searchResultLimit } from '../thread-search.js'
+import { streamSessionSearch } from './session-search.js'
 import { isLocalSessionId, worktreeSelection } from '../../shared/local-session.js'
 import { codexDisplaySessionId } from './codex-session-id.js'
 import { usingSession } from './harness-controllers.js'
@@ -198,9 +200,10 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
       if (!localSession(id)) return catalog.loadChildren(id, true)
     },
     searchResultLimit,
-    async search(query, signal, archivedFilter) {
+    searchStream: streamSessionSearch,
+    async search(query, signal, archivedFilter, seen) {
       try {
-        return { ok: true, value: await catalog.search(query, signal, archivedFilter) }
+        return { ok: true, value: await catalog.search(query, signal, archivedFilter, seen) }
       } catch (error) {
         return { ok: false, error: remoteFailure(error.message) }
       }
@@ -301,6 +304,7 @@ export function createCodexControllers(ctx, catalog, withForkFeedback, moveSideb
   const execFilter = combineSnapshots([catalog.showExec, observe(projected, state => state.workspaces.execSessionIds)],
     ([showExec, ids]) => ({ showExec, ids: new Set(ids.map(displaySessionId)) }))
   const workspaces = {
+    ...externalWorkspaceDirectories(),
     execFilter,
     ...(!aggregate && { sidebarFilter: workspaceSidebarFilter(execFilter) }),
     list: observe(projected, state => state.workspaces),

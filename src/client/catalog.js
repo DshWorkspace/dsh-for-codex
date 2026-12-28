@@ -440,9 +440,9 @@ export function createHistoryCatalog(signal, open) {
         throw error
       }
     },
-    async search(searchTerm, searchSignal, archiveFilter) {
+    async search(searchTerm, searchSignal, archiveFilter, seen) {
       const requestSignal = AbortSignal.any([signal, searchSignal])
-      const { data, hasMore, workspacePaths } = await searchCodexThreads(searchTerm, requestSignal, archiveFilter, showExec.getSnapshot())
+      const { data, hasMore, workspacePaths } = await searchCodexThreads(searchTerm, requestSignal, archiveFilter, showExec.getSnapshot(), seen)
       requestSignal.throwIfAborted()
       store.update(state => {
         // DSH 只显示已知会话的搜索结果。快速清单补齐期间保留搜索新发现的线程。

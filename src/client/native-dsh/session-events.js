@@ -35,6 +35,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   const address = subagentAddress(thread)
   const state = createSnapshotStore({
     sessionId: thread.id,
+    cwd: thread.cwd,
     forkedFromId: thread.forkedFromId,
     historyMode: thread.historyMode,
     ...(thread.localDraft && { localDraft: true }),
@@ -602,6 +603,7 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
   }
 
   function publishThreadSummary(summary) {
+    if (summary.cwd && summary.cwd !== state.getSnapshot().cwd) state.update(current => { current.cwd = summary.cwd })
     if (summary.forkedFromId) state.update(current => { current.forkedFromId = summary.forkedFromId })
     // 线程读取不会报告归档筛选的标签。保留目录已确认的归档状态。
     catalog?.acceptThread({ ...summary, ...(state.getSnapshot().archived && { archived: true }) })
@@ -1027,6 +1029,8 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     if (signal.aborted) return
     const snapshot = visibleCatalog?.getSnapshot()
     const child = snapshot?.childThreads?.[thread.id]
+    const current = child ?? (snapshot?.selected?.id === thread.id ? snapshot.selected : undefined)
+    if (current?.cwd && current.cwd !== state.getSnapshot().cwd) state.update(next => { next.cwd = current.cwd })
     const capability = child?.canAcceptDirectInput ?? null
     if (child && capability !== catalogCapability) {
       // 目录收到加载或卸载通知后会重新读取原生摘要，当前视图复用同一份能力值。
@@ -1117,6 +1121,8 @@ export function createCodexHistory(ctx, thread, catalog, retention, open) {
     session: {
       getSnapshot: state.getSnapshot,
       subscribe: state.subscribe,
+      workingDirectory: () => state.getSnapshot().cwd,
+      executionWorkingDirectory: () => state.getSnapshot().cwd,
       loadOlder,
       startEarlier,
       attachHistoryView,

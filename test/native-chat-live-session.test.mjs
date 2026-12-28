@@ -426,10 +426,12 @@ test('回退换文件清空上下文后，dsh-context 可继续读取保留的�
 
 test('子会话按原生能力开启输入、插话和继续队列，保留父子地址', async t => {
   const source = mockTransport(t)
-  const child = { id: 'child', parentThreadId: 'parent', status: { type: 'idle' },
+  const child = { id: 'child', cwd: '/child', parentThreadId: 'parent', status: { type: 'idle' },
     source: { subAgent: { thread_spawn: { agent_path: '/root/check' } } } }
   const store = createSnapshotStore({ selected: child, childThreads: { child } })
   const { session } = createCodexHistory({ effect: install => t.after(install()) }, child, { store, setStatus() {} })
+  assert.equal(session.workingDirectory(), child.cwd)
+  assert.equal(session.executionWorkingDirectory(), child.cwd)
   await Promise.resolve()
   const emit = frame => source().onmessage({ data: JSON.stringify(frame) })
   const snapshot = fields => emit({ type: 'snapshot', mode: 'live', status: child.status, page: { data: [] }, ...fields })

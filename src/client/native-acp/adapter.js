@@ -11,9 +11,11 @@ import { acpRequest } from './transport.js'
 import { createAcpAccountQuota } from './account-quota.js'
 import { attachAcpHistory } from './history.js'
 import { searchResultLimit } from '../thread-search.js'
+import { streamSessionSearch } from '../native-dsh/session-search.js'
 import { acpHistorySupport } from '../../shared/acp-history.js'
 import { waitForRead } from '../../shared/wait-for-read.js'
 import { usingSession } from '../native-dsh/harness-controllers.js'
+import { externalWorkspaceDirectories } from '../native-dsh/aggregate-workspace-paths.js'
 import { retentionFor, retainSession } from '../native-dsh/session-retention.js'
 import { savedAntigravitySessions } from './antigravity-extension/drafts.js'
 
@@ -387,12 +389,14 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     // 完整目录已随列表下发，不为每个子级重新请求所有分页。
     refreshProjections: async () => { if (phase === 'pending') await refresh() },
     searchResultLimit,
-    async search(query, requestSignal, filter = 'default') {
+    searchStream: streamSessionSearch,
+    async search(query, requestSignal, filter = 'default', seen) {
       try {
         const combined = requestSignal ? AbortSignal.any([requestSignal, signal]) : signal
         const nativeArchive = acpHistorySupport(capabilities.getSnapshot()).archive
         const result = await acpRequest('action', {}, combined, {
-          agentId: agent.id, action: 'search', query, filter, ...(!nativeArchive && { archived: archived.getSnapshot() }),
+          agentId: agent.id, action: 'search', query, filter, ...(seen?.length && { seen }),
+          ...(!nativeArchive && { archived: archived.getSnapshot() }),
         })
         let changed = false
         const items = []
@@ -426,6 +430,7 @@ export function createAcpAdapter(ctx, signal, agent, nativeWorkspaces, open) {
     using: usingSession,
   }
   const workspaces = {
+    ...externalWorkspaceDirectories(),
     list: workspaceList, initializeDefault: async () => undefined,
     async create({ path }) {
       if (typeof path !== 'string' || !isAbsoluteWorkspacePath(path)) throw new Error('请先选择新会话的工作目录。')

@@ -117,10 +117,17 @@
       name: '@deepseek-ai/dsh-client-ui-user-questions'
     - id: ui-approval
       name: '@deepseek-ai/dsh-client-ui-approval'
+    # 只加载当前 Web 组合声明的独立模块，旧组合由 UI 模块直接提供服务。
+    - id: input-trigger
+      name: '@deepseek-ai/dsh-client-input-trigger'
+      disabled: !!js "!process.getBuiltinModule('node:module').createRequire(ctx.profileContext.installAnchor)('@deepseek-ai/dsh-web-app/package.json').dependencies['@deepseek-ai/dsh-client-input-trigger']"
     - id: ui-input-trigger
       name: '@deepseek-ai/dsh-client-ui-input-trigger'
     - id: ui-reference
       name: '@deepseek-ai/dsh-client-ui-reference'
+    - id: client-commands
+      name: '@deepseek-ai/dsh-client-commands'
+      disabled: !!js "!process.getBuiltinModule('node:module').createRequire(ctx.profileContext.installAnchor)('@deepseek-ai/dsh-web-app/package.json').dependencies['@deepseek-ai/dsh-client-commands']"
     - id: ui-commands
       name: '@deepseek-ai/dsh-client-ui-commands'
     - id: ui-chat

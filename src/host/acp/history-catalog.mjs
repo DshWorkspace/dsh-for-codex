@@ -190,6 +190,7 @@ export async function searchHistory(transport, catalog, records, request, signal
   const limit = 20
   let offset = 0
   const local = new Set(Array.isArray(request.archived) ? request.archived : [])
+  const seen = new Set(!inputs && Array.isArray(request.seen) ? request.seen : [])
   const matchesFilter = row => request.filter === 'show'
     || (row.archived ?? local.has(row.sessionId)) === (request.filter === 'only')
   // 原生全文返回的摘要不标角色。输入查询使用只读历史中已合并的消息。
@@ -198,6 +199,7 @@ export async function searchHistory(transport, catalog, records, request, signal
       signal.throwIfAborted()
       const page = await grokRequest(transport, 'session/search', { query, includeContent: true, limit, offset }, signal)
       for (const hit of page.results) {
+        if (seen.has(hit.sessionId)) continue
         const info = catalog.get(hit.sessionId) ?? catalogInfo({ ...hit, title: hit.summary })
         if (!matchesFilter(info)) continue
         items.set(hit.sessionId, { sessionId: hit.sessionId, snippet: hit.snippet || hit.summary, info })
@@ -222,7 +224,7 @@ export async function searchHistory(transport, catalog, records, request, signal
     const record = records.get(sessionId)
     if (!catalog.has(sessionId) && !record?.created && !record?.running) continue
     const info = record?.info ?? catalog.get(sessionId)
-    if (info.parentId || items.has(sessionId) || !matchesFilter(info)) continue
+    if (info.parentId || seen.has(sessionId) || items.has(sessionId) || !matchesFilter(info)) continue
     const match = !inputs && info.title?.toLowerCase().includes(term) ? info.title
       : matchText(loadedMessages(record?.snapshot.log))
     if (match) add(info, match)

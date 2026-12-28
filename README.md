@@ -28,6 +28,6 @@ Codex 持有项目、会话历史、模型、权限和执行状态。网页通�
 
 - **Codex App Server** `0.177.1`、`0.180.0`
 - **OpenCode** `2.6.7`（Linux，原生共享服务）
-- **DeepSeek Harness（DSH）** `0.3.0-rc.2`
+- **DeepSeek Harness（DSH）** `0.3.0-rc.2`、`0.4.0-rc.1`（标准包与极简包）
 
 [安装与使用](manual/guide.md) · [给 AI 助手的安装指南](manual/ai-install.md) · [架构](https://github.com/DshWorkspace/dsh-for-codex/blob/master/docs/architecture.md)

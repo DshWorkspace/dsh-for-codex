@@ -36,6 +36,9 @@ test('Git Graph 通过原插件服务读写会话目录，先核对所有者，�
     hostTypeSymbol: 'fixture#scope', wireTypeSymbol: 'fixture#id',
     resolve(id) {
       reads.push(id)
+      if (id === 'codex:remote') return { sessionId: id, workspaceRoot: process.cwd(),
+        roots: [{ host: { kind: 'exec-host', id: 'ssh' }, rootDir: process.cwd() }] }
+      if (id === 'acp:first:same') return { sessionId: id, roots: [{ host: { kind: 'local' }, rootDir: import.meta.dirname }] }
       return resolveWorkspaceFileScope(id, key => directories.get(key))
     },
   })
@@ -59,6 +62,7 @@ test('Git Graph 通过原插件服务读写会话目录，先核对所有者，�
   await assert.rejects(invoke('same', 'main'), { code: 'gitGraph/workspace-unavailable' })
   assert.deepEqual(reads, [])
   await assert.rejects(invoke('codex:missing', 'main'), { code: 'gitGraph/workspace-unavailable' })
+  await assert.rejects(invoke('codex:remote', 'main'), { code: 'gitGraph/workspace-unavailable' })
   assert.deepEqual(calls, [])
   assert.equal(await invoke('codex:same', 'main', 'owner', 'repositories'), process.cwd())
   assert.equal(await invoke('acp:first:same', 'next'), import.meta.dirname)

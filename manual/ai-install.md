@@ -14,7 +14,7 @@ codex app-server daemon version
 ```
 
 - **Node.js** 需要 24.22.3 或更新的 24.x，或 26.13.1 及以上版本。
-- **DSH 和 pnpm** 需要在当前终端可用。安装使用 DSH 0.3.0-rc.2。
+- **DSH 和 pnpm** 需要在当前终端可用。DSH 0.3.x（从 0.3.0-rc.2 起）与 0.4.x 共用同一套插件包，已验证 0.3.0-rc.2 和 0.4.0-rc.1。
 - **从 DSH 0.2 升级** 时，先备份现有 Profile，核对其他插件要求的 DSH 版本。若另装了官方 `@deepseek-ai/dsh-subagent-codex`，同步更新到匹配 Host 的版本。它是独立的子智能体插件。
 - **Codex** 需要已登录，运行插件时需要本机共享 App Server。插件使用 App Server 0.177.1 验证。已登录且 daemon 尚未运行时，可执行 `codex app-server daemon start`。
 - **OpenCode（可选）** 在 DSH Host 的用户环境里核对 `opencode --version` 为 2.x。在「设置 → ACP Agents → 添加 Agent」选择 OpenCode，默认使用原生服务。首次使用时按需启动，保留现有登录和禁用设置。详见 [OpenCode 终端与网页同步](guide.md#opencode-终端与网页同步)。

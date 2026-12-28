@@ -355,6 +355,8 @@ test('OpenCode 会话以原生 inbox 标识撤回和转插话，保留模型、�
   const queued = { itemId: 'inq_one', requestId: 'client-id', content: [{ type: 'text', text: '补充' }] }
   await emit([], 'running', { capabilities: caps, queue: [queued], configOptions })
   const { session } = await ref.ready
+  assert.equal(session.workingDirectory(), cwd)
+  assert.equal(session.executionWorkingDirectory(), cwd)
   assert.deepEqual(session.acpConfigOptions.getSnapshot(), configOptions)
   const [row] = session.projections.faceOf('inbox').getSnapshot()['next-turn']
   assert.equal(row.id, queued.itemId)
@@ -372,7 +374,7 @@ test('OpenCode 会话以原生 inbox 标识撤回和转插话，保留模型、�
   assert.deepEqual(session.projections.faceOf('inbox').getSnapshot()['next-turn'], [row])
   assert.equal((await session.prompt([{ type: 'text', text: '追加' }], 'queue')).ok, true)
   assert.equal(session.getSnapshot().running, false)
-  assert.equal((await session.updateQueue(null, { kind: 'resume' })).ok, true)
+  assert.equal((await session.resumeQueue()).ok, true)
   assert.deepEqual(calls.at(-1)[1], { agentId: 'work', sessionId: rawId, cwd, action: 'queue', itemId: row.id, change: { kind: 'resume' } })
 })
 

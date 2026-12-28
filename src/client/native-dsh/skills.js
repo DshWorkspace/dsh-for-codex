@@ -1,6 +1,7 @@
 import { readPage } from '../api.js'
 import { sessionReadScope } from './catalog.js'
 import { codexNativeSessionId } from './codex-session-id.js'
+import { replaceMethod } from './replace-method.js'
 
 function skillHit(draft, caret, draftRev) {
   const match = /(?<![\p{L}\p{M}\p{N}_$\\])\$([\p{L}\p{M}\p{N}_:-]*)$/u.exec(draft.slice(0, caret))
@@ -16,6 +17,17 @@ function skillHit(draft, caret, draftRev) {
 /** 将 Codex 的 $ 输入交给 DSH 原生候选菜单和编辑器选取流程。 */
 export function installCodexSkills(ctx, aggregate = false) {
   const native = id => aggregate ? codexNativeSessionId(id) : id
+  // 聚合页的 / 菜单还会预热 DSH 原生技能目录，不能用外部显示 ID 查找原生会话。
+  if (aggregate) ctx.inject(['remote.skills', 'sessions'], scope => scope.effect(() => {
+    const skills = scope.get('remote.skills')
+    const list = skills.list
+    return replaceMethod(skills, 'list', function (request, signal) {
+      if (request.sessionId && (native(request.sessionId) !== undefined || scope.sessions.acpSession(request.sessionId))) {
+        return Promise.resolve({ ok: true, value: { skills: [] } })
+      }
+      return list.call(this, request, signal)
+    })
+  }))
   return installSkillSource(ctx, aggregate ? 'codex-skill' : 'skill', aggregate ? id => native(id) !== undefined : null,
     async (sessions, id, signal) => {
       const target = sessionReadScope(sessions, id, undefined, native(id))

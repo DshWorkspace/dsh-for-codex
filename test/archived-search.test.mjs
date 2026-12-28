@@ -46,3 +46,21 @@ test('同时搜索两组结果时保持最近顺序、去重和已有结果上�
   assert.deepEqual(result.workspacePaths, { '/active': '/Active', '/archive': '/Archive' })
   assert.equal(result.hasMore, true)
 })
+
+test('续页跳过已见结果，用各自的游标继续查询普通与归档线程', async t => {
+  const { searchCodexThreads } = await import('../src/client/thread-search.js')
+  const previous = globalThis.document
+  globalThis.document = { baseURI: 'http://localhost/' }
+  t.after(() => { globalThis.document = previous })
+  t.mock.method(globalThis, 'fetch', async url => {
+    const group = url.searchParams.has('archived') ? 'archived' : 'active'
+    const cursor = url.searchParams.get('cursor')
+    if (cursor === null) return Response.json({ data: [hit(group, 4)], nextCursor: 'page-' + group })
+    assert.equal(cursor, 'page-' + group)
+    return Response.json({ data: [hit(group + '-more', group === 'archived' ? 3 : 2)] })
+  })
+  const page = await searchCodexThreads('word', t.signal, 'show', false, ['active', 'archived'])
+  assert.deepEqual(page.data.map(item => item.thread.id), ['archived-more', 'active-more'])
+  assert.equal(page.data[0].thread.archived, true)
+  assert.equal(page.hasMore, false)
+})

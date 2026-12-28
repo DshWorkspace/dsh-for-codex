@@ -74,6 +74,30 @@ test('原生草稿发送被拒未登记，确认晚于来源切换时仍只登�
   assert.equal(held.size, 0)
 })
 
+test('编辑环境后按原环境身份校正聚合草稿，旧路径留给其他项目时不会选错行', async t => {
+  const original = { workspaceId: 'old', defaultEnvironmentId: 'native' }
+  const next = { ...original, workspaceId: 'new' }
+  const list = store({ items: [original] })
+  const aligned = []
+  const edit = { options: { id: 'workspace.edit-project' }, component() {}, inject: () => ({
+    async saveProject(project, change) {
+      assert.strictEqual(project, original)
+      if (change.resources) list.set({ items: [{ workspaceId: 'old', defaultEnvironmentId: 'other' }, next] })
+    },
+  }) }
+  const scope = {
+    workspaces: { list }, conversation: { sendSession() {} },
+    uiWorkspace: { realignBlank: id => aligned.push(id) },
+    slots: { entries: name => name === 'shell.overlay' ? [edit] : [] },
+    on: () => () => {}, effect: install => t.after(install()), inject: (_, use) => use(scope),
+  }
+  installWorkspaceMembership(scope, { sessions: {}, workspaces: {} })
+  await edit.inject().saveProject(original, { title: '改名' })
+  assert.deepEqual(aligned, [])
+  await edit.inject().saveProject(original, { resources: [{ kind: 'dir', path: '/new' }] })
+  assert.deepEqual(aligned, ['new'])
+})
+
 test('原生摘要滞后时重新核对已打开的会话，空白占位不归入', async t => {
   const { states, open, calls } = fixture(t)
   const state = states.get('b')
@@ -145,6 +169,10 @@ test('Host 从单个会话头核对工作目录，复用已有工作区且不迁
   assert.deepEqual(await (await post('missing')).json(), { attached: false })
   assert.deepEqual(await (await post('child')).json(), { attached: false })
   assert.deepEqual(rows.map(row => row.sessionIds), [['a']])
+  ctx.workspaceRegistry.findByMainDirectory = async () => [rows[0], { sessionIds: [] }]
+  assert.deepEqual(await (await post('b')).json(), { attached: false })
+  assert.deepEqual(rows[0].sessionIds, ['a'])
+  ctx.workspaceRegistry.findByMainDirectory = async () => rows
   await post('b')
   assert.deepEqual(rows.map(row => row.sessionIds), [['a', 'b']])
 })

@@ -557,3 +557,75 @@ test('外部子会话的地址和分叉结果使用同一展示身份', async ()
   assert.equal(fork, 'codex:fork')
   assert.deepEqual(codex.calls.slice(-2), [['refreshProjections', 'child'], ['fork', { sessionId: 'same', atSeq: 7, allowMigration: false }]])
 })
+
+test('环境先于工作区更新主目录时，新建不复用旧草稿，多根 DSH 不与同目录 Codex 合并', async () => {
+  const dsh = source('dsh'), codex = source('codex')
+  dsh.workspace.defaultEnvironmentId = 'native'
+  const environments = observable([])
+  const unavailableDirectories = observable(new Set(['/offline']))
+  Object.assign(dsh.workspaces, {
+    environments, unavailableDirectories,
+    checkResources(resources) { return resources.some(row => this.unavailableDirectories.getSnapshot().has(row.path)) },
+    async updateEnvironment(environmentId, resources) { this.environments.set([{ environmentId, resources }]) },
+  })
+  const { sessions, workspaces } = createHarnessControllers([dsh, codex])
+  assert.equal(workspaces.list.getSnapshot().items.length, 1)
+  const folders = [{ kind: 'dir', path: '/project' }, { kind: 'dir', path: '/offline' }]
+  await workspaces.updateEnvironment('native', folders)
+  assert.strictEqual(workspaces.environments, environments)
+  assert.strictEqual(workspaces.unavailableDirectories, unavailableDirectories)
+  assert.equal(await workspaces.checkResources(folders), true)
+  assert.equal(workspaces.list.getSnapshot().items.length, 2)
+  await workspaces.updateEnvironment('native', [{ kind: 'dir', path: '/new' }, ...folders])
+  const row = workspaces.list.getSnapshot().items.find(item => item.defaultEnvironmentId === 'native')
+  assert.equal(row.path, '/new')
+  assert.equal(await sessions.create({ workspaceId: row.workspaceId }), 'new')
+  assert.deepEqual(dsh.calls.at(-1), ['create', { workspaceId: 'dsh-project' }])
+  assert.equal(dsh.workspace.path, '/project')
+  assert.deepEqual(codex.calls, [])
+})
+
+test('聚合搜索同时消费 DSH 流与外部结果，保留进度、来源隔离和旧查询入口', async t => {
+  const dsh = source('dsh'), codex = source('codex')
+  delete dsh.sessions.search
+  const ready = Promise.withResolvers()
+  dsh.sessions.searchStream = async function* (request, signal) {
+    assert.equal(signal, t.signal)
+    dsh.calls.push(request)
+    await ready.promise
+    yield { type: 'matches', items: [{ sessionId: 'same', snippet: 'DSH', highlights: [], field: 'prompt' }] }
+    yield { type: 'done', complete: false, available: true, hasMore: true, progress: { state: 'indexing' } }
+  }
+  codex.sessions.search = async (query, signal, filter, seen) => {
+    codex.calls.push([query, filter, seen])
+    return { ok: true, value: { items: [{ sessionId: 'hidden', snippet: 'skip' }, { sessionId: 'same', snippet: '中[X]' }], hasMore: false } }
+  }
+  const { sessions } = createHarnessControllers([dsh, codex])
+  const request = { query: '[x]', archived: 'only', seen: ['codex:hidden', 'hidden2'], continuation: true, expanded: true }
+  const stream = sessions.searchStream(request, t.signal)
+  const first = await stream.next()
+  assert.deepEqual(codex.calls, [['[x]', 'only', ['hidden']]])
+  assert.deepEqual(dsh.calls[0], { ...request, seen: ['hidden2'] })
+  assert.deepEqual(first.value.items.map(item => [item.sessionId, item.highlights]), [['codex:same', [{ start: 1, end: 4 }]]])
+  ready.resolve()
+  const remaining = await Array.fromAsync(stream)
+  assert.equal(remaining[0].items[0].sessionId, 'same')
+  assert.deepEqual(remaining.slice(1), [{ type: 'done', complete: false, available: true, hasMore: true, progress: { state: 'indexing' } }])
+  const legacy = await sessions.search('word', t.signal, { sourceIds: new Set(['dsh']), archivedFilter: 'show' })
+  assert.ok(legacy.ok && legacy.value.hasMore)
+  assert.deepEqual(dsh.calls.at(-1), { query: 'word', archived: 'include' })
+  assert.deepEqual(legacy.value.items.map(item => item.sessionId), ['same'])
+})
+
+test('流式搜索允许单个来源失败，遵循来源筛选并传播取消', async () => {
+  const dsh = source('dsh', 'pending'), codex = source('codex')
+  const { sessions } = createHarnessControllers([dsh, codex])
+  const controller = new AbortController()
+  const search = ids => Array.fromAsync(sessions.searchStream({ query: 'word' }, controller.signal, ids))
+  const results = await search()
+  assert.deepEqual(results[0].items.map(item => item.sessionId), ['codex:same'])
+  await assert.rejects(search(new Set(['dsh'])), /来源断开/)
+  assert.equal(codex.calls.length, 1)
+  controller.abort()
+  await assert.rejects(search(), { name: 'AbortError' })
+})

@@ -80,6 +80,38 @@ test('切回会话后按最终列宽恢复原生消息在视口内的位置，�
   assert.equal(scroller.scrollTop, 52)
 })
 
+test('侧栏过渡中的重新换行保留最初阅读锚点，完成或用户接手后停止补偿', async t => {
+  const original = globalThis.requestAnimationFrame
+  t.after(() => { globalThis.requestAnimationFrame = original })
+  for (const interrupt of [false, true]) {
+    const frames = []
+    globalThis.requestAnimationFrame = run => frames.push(run)
+    const { scope, scroller, row } = viewport()
+    const column = scope.querySelector()
+    let animating = true
+    const closest = column.closest
+    column.closest = selector => selector === '[data-animating]' && animating ? {} : closest(selector)
+    const current = row('reply', 123)
+    let position = { anchorKey: 'reply', anchorTop: -7, scrollTop: 100 }
+    const stop = restoreHistoryPosition(scope, { read: () => position }, t.signal)
+    await Promise.resolve()
+    // 原生 scrollend 在侧栏宽度变化中途会采样另一个段落。
+    position = { anchorKey: 'other', anchorTop: 12, scrollTop: 100 }
+    current.position += 180
+    frames.shift()?.()
+    assert.equal(current.getBoundingClientRect().top, 23)
+    if (interrupt) {
+      stop()
+      scroller.scrollTop = 190
+    }
+    animating = false
+    current.position -= 48
+    frames.shift()?.()
+    assert.equal(scroller.scrollTop, interrupt ? 190 : 232)
+    assert.equal(frames.length, 0)
+  }
+})
+
 test('切回会话后不覆盖新跳转、底部跟随或已释放的视图，也不借用其他消息', async () => {
   for (const change of ['navigate', 'tail', 'unmount', 'missing']) {
     const { scope, scroller, row } = viewport()
