@@ -12,7 +12,7 @@ const fixtures = {
   '@deepseek-ai/dsh-client-ui-primitives': `export const Button = 'button', Input = 'input', Modal = 'modal', PathLabel = 'path', Pill = 'pill', Toast = 'toast',
     Tooltip = 'tooltip', IconCloseOutlineRegular = 'icon', IconGoalOutlineRegular = 'icon', IconWarningOutlineRegular = 'icon',
     IconCodeOutlineRegular = 'icon', IconDownloadOutlineRegular = 'icon', IconEditOutlineRegular = 'icon',
-    IconFlatListOutlineRegular = 'icon', IconInfoOutlineRegular = 'icon', IconPlanOutlineRegular = 'icon',
+    IconFlatListOutlineRegular = 'icon', IconInfoOutlineRegular = 'icon', IconNewChatOutlineRegular = 'icon', IconPlanOutlineRegular = 'icon',
     IconSearchOutlineRegular = 'icon', IconCopyOutlineRegular = 'icon', IconCloseCircleFillRegular = 'icon',
     Menu = 'menu', Switch = 'switch', Checkbox = 'checkbox', StateDot = 'dot', InlineEditor = 'editor',
     CodeBlock = 'code', DiffBlock = 'diff', DisclosureRow = 'row', FileTypeIcon = 'icon', fileSizeText = String,
@@ -56,6 +56,8 @@ async function setup(t, agent) {
   const directoryCalls = []
   const executeCalls = []
   const requestCalls = []
+  const startSession = t.mock.fn()
+  const consumed = []
   const id = 'same'
   const external = 'codex:same'
   const state = { openState: 'open', goalRevision: 7, goal: { objective: 'previous', createdAt: 12, status: 'active' } }
@@ -91,7 +93,8 @@ async function setup(t, agent) {
     }
     const bindings = new Map([[id, { session: { getSnapshot: () => state } }], [external, { session: codexSession, ctx }]])
     if (agent) bindings.set(agent.sessionId, { session: agent, ctx })
-    const sessions = { binding: sessionId => bindings.get(sessionId), subagentAddress: () => undefined,
+    const sessions = { binding: sessionId => bindings.get(sessionId), scope: sessionId => bindings.get(sessionId)?.ctx,
+      subagentAddress: () => undefined,
       list: { getSnapshot: () => ({ byId: { [external]: { displayTitle: 'Codex' } } }) },
       using: (sessionId, _options, action) => action({ binding: bindings.get(sessionId) }),
     }
@@ -100,8 +103,13 @@ async function setup(t, agent) {
     ctx.provide('remote', { $on() {}, commands })
     ctx.provide('remote.commands', commands)
     ctx.provide('conversation', {})
+    ctx.provide('uiWorkspace', { startSession })
+    ctx.on('slash/input-consume-token', ({ guard }) => { consumed.push(guard) })
     ctx.provide('contextMenus', { register(item) { menu.set(item.id, item); return () => menu.delete(item.id) } })
-    ctx.provide('remoteAccess', { source: () => ({ getSnapshot: () => true }) })
+    ctx.provide('remoteAccess', {
+      source: () => ({ getSnapshot: () => true }),
+      whenAccess(action, register) { if (action === 'session/create') return ctx.effect(register) },
+    })
     ctx.provide('locale', { bind: () => key => key, register: () => () => {} })
     ctx.provide('slots', {
       entries: name => name === 'conversation.input.dock' ? [dock, queue] : name === 'conversation.input.plan' ? [nativePlan] : [],
@@ -118,8 +126,24 @@ async function setup(t, agent) {
   await page
   t.after(() => page.dispose())
   return { slash, dock, queue, nativePlan, original, directoryCalls, executeCalls, requestCalls, menu, registrations, state, id, external,
-    commandUi: page.ctx.get('commandUi') }
+    startSession, consumed, commandUi: page.ctx.get('commandUi') }
 }
+
+test('Codex 的 /new 和 /clear 回车后只调用原生新建会话，保留其他来源的命令处理', async t => {
+  const { slash, id, external, startSession, consumed, executeCalls, requestCalls } = await setup(t)
+  const target = { sessionId: external }
+  const rows = await slash.candidates(target, { query: '', position: 'leading', signal: t.signal })
+  const enter = (session, text) => slash.matchEnter(session, text, t.signal, { attachments: 0 })
+  for (const name of ['new', 'clear']) {
+    assert.equal(rows.filter(row => row.name === name).length, 1)
+    assert.equal(await enter(target, '/' + name), 'handled')
+    assert.equal(await enter(target, '/' + name + ' 正文'), undefined)
+    assert.equal(await enter({ sessionId: id }, '/' + name), undefined)
+  }
+  assert.deepEqual(consumed, [{ kind: 'bare-token', token: '/new' }, { kind: 'bare-token', token: '/clear' }])
+  assert.deepEqual(startSession.mock.calls.map(call => call.arguments), [[], []])
+  assert.deepEqual([executeCalls, requestCalls], [[], []])
+})
 
 test('同 ID 的 DSH 命令从原目录领取并执行，Codex 菜单使用自己的命令', async t => {
   const { slash, directoryCalls, executeCalls, registrations, id, external } = await setup(t)

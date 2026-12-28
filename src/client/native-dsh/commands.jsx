@@ -1,7 +1,7 @@
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import {
   IconCodeOutlineRegular, IconDownloadOutlineRegular, IconEditOutlineRegular, IconFlatListOutlineRegular, IconGoalOutlineRegular,
-  IconInfoOutlineRegular, IconPlanOutlineRegular, IconSearchOutlineRegular,
+  IconInfoOutlineRegular, IconNewChatOutlineRegular, IconPlanOutlineRegular, IconSearchOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useEffect, useSyncExternalStore } from 'react'
 import { CommandDetails, CompactChip } from './command-details.jsx'
@@ -18,6 +18,8 @@ const modeSlot = 'conversation.input.plan'
 const locale = 'codex.commands'
 export const commandLabels = {
   zh: {
+    new: '新建会话', 'new.description': '打开新会话，保留当前会话历史',
+    clear: '新建会话', 'clear.description': '与 /new 相同，保留当前会话历史',
     status: '会话状态', 'status.description': '查看会话配置和上下文占用',
     goal: '目标', 'goal.description': '将下一条输入提交为 Codex 目标',
     compact: '压缩上下文', 'compact.description': '压缩当前会话，可在 /compact 后附上待发送的消息',
@@ -58,6 +60,8 @@ export const commandLabels = {
     'goal.completed': '已在 {seconds}s 内达成目标',
   },
   en: {
+    new: 'New session', 'new.description': 'Start a new session and keep the current history',
+    clear: 'New session', 'clear.description': 'Alias for /new. Keeps the current history.',
     status: 'Session status', 'status.description': 'View session configuration and context usage',
     goal: 'Goal', 'goal.description': 'Submit the next input as a Codex goal',
     compact: 'Compact context', 'compact.description': 'Compact context or use /compact message to send a follow-up',
@@ -146,7 +150,7 @@ export function installCommands(ctx, nativeThreadId = id => id, aggregate = fals
   installComposerModeLabel(ctx)
   installSessionExport(ctx, t, nativeThreadId)
 
-  ctx.inject(['commandUi', 'sessions', 'conversation', 'contextMenus', 'remoteAccess'], scope => {
+  ctx.inject(['commandUi', 'sessions', 'conversation', 'contextMenus', 'remoteAccess', 'uiWorkspace'], scope => {
     const { commandUi, sessions } = scope
     const controls = new WeakMap()
     function controlsFor(sessionId) {
@@ -170,7 +174,11 @@ export function installCommands(ctx, nativeThreadId = id => id, aggregate = fals
       const state = sessions.binding(sessionId)?.session.getSnapshot()
       return Boolean(state && !commandUnavailable(state))
     }
+    // 两个入口与侧栏共用创建权限和导航，由 DSH 选择工作区并处理已有草稿。
+    const newSession = { icon: IconNewChatOutlineRegular, access: 'session/create', run: () => scope.uiWorkspace.startSession() }
     const commands = [
+      { name: 'new', ...newSession },
+      { name: 'clear', ...newSession },
       { name: 'status', icon: IconInfoOutlineRegular },
       { name: 'goal', icon: IconGoalOutlineRegular, available: modeAvailable, async run({ sessionId }) {
         const { session, planAction, focus } = controlsFor(sessionId)
@@ -224,11 +232,13 @@ export function installCommands(ctx, nativeThreadId = id => id, aggregate = fals
         return descriptor?.input === undefined ? undefined : this.leadingClaim(descriptor, session, name)
       })
     })
-    for (const { name, icon, available: canRun = available, run = ({ sessionId }) => controlsFor(sessionId)?.commandRequest.set({ command: name }) } of commands) {
-      scope.effect(() => commandUi.register({
+    for (const { name, icon, access, available: canRun = available, run = ({ sessionId }) => controlsFor(sessionId)?.commandRequest.set({ command: name }) } of commands) {
+      const register = () => commandUi.register({
         name, icon, label: () => t(name), description: () => t(`${name}.description`), available: canRun,
         ui: { kind: 'action', run },
-      }))
+      })
+      if (access) scope.remoteAccess.whenAccess(access, register)
+      else scope.effect(register)
     }
     scope.slots.inject(overlay, () => scope.slots.register({
       name: overlay, id: 'codex-command-details', order: 30, locale,
