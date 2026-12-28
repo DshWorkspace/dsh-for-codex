@@ -12,6 +12,8 @@ DSH Codex 可以加入已有的 DSH Web，也可以单独启动提供 Codex 和�
 
 构建以 `0.3.0-rc.2` 为基线，同一产物在 `0.3.0-rc.2` 和 `0.4.0-rc.1` 验证。标准包继承官方 Web 组合。极简包按宿主 Web 组合声明加载独立的输入触发器和命令模块，旧版继续由 UI 模块提供。两种包都由 Host 提供共享浏览器模块。
 
+独立 ACP 服务和任务 MCP 没有 Web Host 的模块解析环境。Profile 关闭了 peer 自动安装，插件显式依赖 `dsh-atomic-write` 和它运行时导入的 `dsh-error`，供共享模块和 MCP 的模型偏好写入使用。ACP 通过宿主的 `installAnchor` 加载同一套 `dsh-subprocess` 和 `dsh-subprocess-local`，OpenCode 启动命令沿用该版本的 `scrubbedParentEnv`。
+
 聚合页沿用 DSH 的环境、主目录和目录可用性检查。多根工作区不按首个目录合并。Codex 和 ACP 沿用来源自己的目录和改名操作，没有 DSH 可编辑环境。文件请求按 Typert 声明传入路径或 `WorkspaceLocation`，外部会话只授权来源确认的本机根目录。
 
 侧栏按请求形式调用 `search` 或 `searchStream`。聚合层按来源还原续页 ID，分别交付命中，最后合并索引状态。外部会话的 `resumeQueue` 复用已有的继续队列操作，归档 Codex 会话保留取消归档提示。
@@ -265,6 +267,8 @@ Build 工作流在分支和 tag 推送时测试、打包并上传产物。版本
 发版时将本版中文更新说明写入 `.github/releases/v<版本>.md`，随版本号一并提交。GitHub Release 正文取自标签对应提交中的这份文件。文件缺失或仅含空白时，标签构建失败，GitHub Release 和 npm 均不发布。
 
 本地反复安装测试时运行 `npm run package:dev`。命令在 `artifacts/dev/` 生成普通版和极简版测试包，两包共用本次版本。例如正式版为 `0.1.3` 时，npm 依次生成 `0.1.4-dev.0`、`0.1.4-dev.1`。编号记录在本地 `.runtime/`，删除测试归档后仍会接着编号。仓库版本和锁文件保持原值，测试目录保留最近四次构建。使用 `dsh plugin --profile <名称> add <测试包路径>` 安装或更新同一 Profile。
+
+验证发行包时先运行 `npm run package:plugin`，再对每个 DSH 版本运行 `node scripts/check-installed-plugin.mjs <dsh 可执行文件路径>`。在 Linux 上将 `TMPDIR` 指向仓库外的独立临时目录。脚本用 pnpm 禁用依赖安装脚本，分别安装两包并启动 Web，检查任务 MCP 工具清单、模拟模型选择的私有文件、ACP 会话读取和 OpenCode 启动环境。测试结束后清理隔离目录。
 
 ### 定时任务
 

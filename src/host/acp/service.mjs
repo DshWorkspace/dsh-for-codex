@@ -13,6 +13,7 @@ import { AcpHostError, publicAcpError } from './errors.mjs'
 // 独立进程没有插件加载器。通过 DSH 提供的安装位置复用宿主及 Web 组合自带的同版模块。
 const host = createRequire(process.argv[3])
 const { Context } = host('@deepseek-ai/cordis')
+const { scrubbedParentEnv } = host('@deepseek-ai/dsh-subprocess')
 const { LocalSubprocessRuntime } = host('@deepseek-ai/dsh-subprocess-local')
 const { withFileLock } = host('@deepseek-ai/dsh-atomic-write')
 const reference = host('@deepseek-ai/dsh-session-reference')
@@ -69,7 +70,7 @@ async function serve(profile, location) {
     if (isDeepStrictEqual(next, draining)) return
     draining = next
     for (const stream of observers) stream.write(JSON.stringify(next) + '\n')
-  }, location)
+  }, { ...location, scrubbedParentEnv })
   const routes = new Map(runtime.routes.map(route => [route.path, route]))
 
   function idle() {

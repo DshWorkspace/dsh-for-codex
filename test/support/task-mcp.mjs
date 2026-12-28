@@ -10,7 +10,7 @@ import { codexTaskToolsConfig, codexTaskToolsServerName } from '../../src/host/c
 
 const unknownMethod = { code: -32601, message: 'Method not found' }
 
-export async function taskMcp(t, handler, { initializeDelay = 0, caller, prepare } = {}) {
+export async function taskMcp(t, handler, { initializeDelay = 0, caller, prepare, toolsConfig = codexTaskToolsConfig, env } = {}) {
   await mkdir('.runtime', { recursive: true })
   const directory = await mkdtemp(join(process.cwd(), '.runtime', 'task-mcp-'))
   const socketPath = join(directory, 'app.sock')
@@ -38,8 +38,8 @@ export async function taskMcp(t, handler, { initializeDelay = 0, caller, prepare
   http.listen(socketPath)
   await once(http, 'listening')
   const profile = await prepare?.(directory, socketPath) ?? directory
-  const { command, args } = codexTaskToolsConfig(socketPath, profile)['mcp_servers.' + codexTaskToolsServerName]
-  const child = spawn(command, args)
+  const { command, args } = toolsConfig(socketPath, profile)['mcp_servers.' + codexTaskToolsServerName]
+  const child = spawn(command, args, { env })
   const childClosed = once(child, 'exit')
   let stderr = ''
   child.stderr.on('data', bytes => { stderr += bytes })

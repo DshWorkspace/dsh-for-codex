@@ -41,7 +41,7 @@ function directory(value) {
   return value
 }
 
-function createAgent(ownerSignal, subprocess, remove, changed, location, hubs, fileLink) {
+function createAgent(ownerSignal, subprocess, remove, changed, service, hubs, fileLink) {
   const records = new Map()
   const discovered = new Map()
   const changes = new EventTarget()
@@ -113,16 +113,17 @@ function createAgent(ownerSignal, subprocess, remove, changed, location, hubs, f
       source = acpAgentSource(next)
       const { command, args = [], env = {}, connection, mcpServers } = next
       startup = { command, args, env, ...(mcpServers && { mcpServers }),
-        ...(connection === 'agent-host' && { connection, profileId: location?.id, sourceId: next.id }),
-        ...(['web-ui', 'opencode'].includes(connection) && { connection }) }
+        ...(connection === 'agent-host' && { connection, profileId: service?.id, sourceId: next.id }),
+        ...(connection === 'web-ui' && { connection }),
+        ...(connection === 'opencode' && { connection, scrubbedParentEnv: service.scrubbedParentEnv }) }
     }
     if (source) hubs.configure(source.id, startup)
     if (!isDeepStrictEqual(previous, startup)) {
       sampling?.abort()
       calibration = undefined
-      if (startup?.connection === 'web-ui' && location?.directory) {
+      if (startup?.connection === 'web-ui' && service?.directory) {
         sampling = new AbortController()
-        calibration = createAntigravityCalibration(location.directory, source.id, startup, AbortSignal.any([ownerSignal, sampling.signal]))
+        calibration = createAntigravityCalibration(service.directory, source.id, startup, AbortSignal.any([ownerSignal, sampling.signal]))
       }
     }
     const hasQuota = (source?.brand && source.brand !== 'opencode') || (current?.quota && !outdated())
@@ -375,7 +376,7 @@ function createAgent(ownerSignal, subprocess, remove, changed, location, hubs, f
 }
 
 /** 通过 DSH 同源路由公布 Agent 名称及原生操作。订阅提供 Host 保存的完整列表和解除订阅函数。 */
-export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgents, referenceTools, changed, location) {
+export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgents, referenceTools, changed, service) {
   const runtimes = new Map()
   const hubs = createAntigravityHubs(subprocess, ownerSignal,
     (home, id) => Array.from(runtimes.values()).some(source => source.home === home && source.history.writing(id)),
@@ -393,7 +394,7 @@ export function createAcpRuntime(agents, ownerSignal, subprocess, subscribeAgent
     }
     for (const [id, configuration] of next) {
       const runtime = runtimes.get(id) ?? createAgent(ownerSignal, subprocess, () => runtimes.delete(id),
-        changed, location, hubs, referenceTools?.fileLink)
+        changed, service, hubs, referenceTools?.fileLink)
       runtimes.set(id, runtime)
       runtime.setConfiguration(configuration)
     }

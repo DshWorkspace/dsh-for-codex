@@ -5,6 +5,7 @@ import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import test from 'node:test'
+import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 import { openCodeClient } from '../src/host/acp/opencode/service.mjs'
 
 async function fixture(t) {
@@ -49,7 +50,7 @@ async function fixture(t) {
     else console.log(process.env.DISABLED)
     process.exit(0)
   `)
-  const config = { command: process.execPath, args: ['acp'], env: {
+  const config = { command: process.execPath, args: ['acp'], scrubbedParentEnv, env: {
     HOME: dir, XDG_STATE_HOME: state, NODE_OPTIONS: '--import=' + pathToFileURL(script).href,
     DISABLED: 'false', FILE: file, COMMANDS: commands, REGISTRATION: JSON.stringify(registration),
   } }

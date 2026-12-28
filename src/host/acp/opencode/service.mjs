@@ -3,7 +3,6 @@ import { lstat, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 import { OpenCode } from '@opencode/client'
 import { Service } from '@opencode/client/service'
 import { AcpHostError } from '../errors.mjs'
@@ -37,7 +36,7 @@ async function command(config, signal, ...args) {
     // LocalSubprocessRuntime 在 owner 释放时也会结束已经分离的后代。只等待官方启动命令，
     // 复用 DSH 的凭据过滤，后台归 OpenCode 所有，独立于插件和 Profile 的生存期。
     const { stdout } = await run(config.command, ['service', ...args], {
-      env: { ...scrubbedParentEnv(), ...config.env }, signal, windowsHide: true,
+      env: { ...config.scrubbedParentEnv(), ...config.env }, signal, windowsHide: true,
     })
     return stdout.trim()
   } catch {
